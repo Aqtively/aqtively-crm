@@ -599,3 +599,14 @@ html.dim .chip.on{background:#3a2622;color:var(--red)}
 body:has(.dialbar) .queuebar{bottom:140px}
 
 .dialnotice{margin:10px 0 0;padding:8px 10px;border:1px solid #e6b450;background:rgba(230,180,80,.12);border-radius:8px;font-size:12px;line-height:1.45}
+
+.okbox{color:var(--green);font-weight:650;font-size:12.5px;line-height:1.45}
+.method-row{display:flex;gap:6px;align-items:center;margin-top:6px}
+.method-row select{flex:0 0 110px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--ink);padding:5px 6px;font-size:12px}
+.method-row input{flex:1 1 auto;min-width:0}
+.method-add{margin:0 0 10px}
+.emailhist-list{display:flex;flex-direction:column;gap:10px}
+.emailhist{border:1px solid var(--line);border-radius:9px;padding:9px 10px}
+.emailhist-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.emailhist-meta{font-size:11.5px;margin:3px 0 4px}
+.emailbody{margin:8px 0 0;padding:8px 10px;border-radius:8px;background:rgba(127,127,127,.08);font-family:inherit;font-size:12.5px;white-space:pre-wrap;word-break:break-word}

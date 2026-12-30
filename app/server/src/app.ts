@@ -14,7 +14,7 @@ import {
 } from './auth.js';
 import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
   dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema,
-  contactUpdateSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
+  contactUpdateSchema, leadEmailSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
   leadIdsSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, dialPhoneSchema, dialCallSchema,
@@ -52,7 +52,7 @@ import { updateLeadContact } from './contacts.js';
 import {
   addEmailMailbox, cancelEmailCampaign, claimEmailJob, completeEmailJob, createEmailCampaign, deleteEmailMailbox,
   emailWorkerAuthorized, getEmailOverview, getEmailSettings, listEmailCampaigns, listEmailMailboxes, recordEmailEvent,
-  unsubscribeByToken, updateEmailMailbox, updateEmailSettings,
+  sendLeadEmail, unsubscribeByToken, updateEmailMailbox, updateEmailSettings,
 } from './email.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -785,6 +785,23 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
       return await withTenant(config.tenantId, (c) => updateLeadContact(c, config.tenantId, id, parsed.data, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Email one lead from the lead record (queued through the same worker as email blasts).
+  app.post('/api/leads/:id/emails', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = leadEmailSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => sendLeadEmail(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;

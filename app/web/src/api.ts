@@ -144,9 +144,38 @@ export interface LeadHousehold {
   zip: string | null;
 }
 
+export interface ContactMethodPayload {
+  label?: string | null;
+  value: string;
+}
+
+export interface ContactMethod {
+  id: string | null;
+  value: string;
+  label: string | null;
+  primary: boolean;
+}
+
+export interface LeadEmailHistory {
+  id: string;
+  subject: string;
+  body: string;
+  status: string;
+  recipient_email: string;
+  created_at: string;
+  sent_at: string | null;
+  error: string | null;
+  campaign_id: string | null;
+  from_email: string | null;
+}
+
 export interface LeadContactPayload {
   first_name?: string;
   last_name?: string;
+  email?: string | null;
+  phone?: string | null;
+  additional_emails?: ContactMethodPayload[];
+  additional_phones?: ContactMethodPayload[];
   contact_type?: 'residential' | 'business';
   company_name?: string | null;
   job_title?: string | null;
@@ -290,6 +319,9 @@ export interface LeadDetailResponse {
   household?: LeadHousehold | null;
   referred_by?: (LeadReferral & { deleted?: boolean }) | null;
   referrals?: LeadReferral[];
+  emails?: ContactMethod[];
+  phones?: ContactMethod[];
+  email_history?: LeadEmailHistory[];
   scripts?: LeadScript[];
   qualification?: SavedQualification | null;
   attributions: {
@@ -1150,6 +1182,11 @@ export const api = {
     request<{ status: DialerStatus }>('/api/dialer/pause', { method: 'POST', body: JSON.stringify({ paused }) }),
   updateLeadContact: (id: string, payload: LeadContactPayload) =>
     request<{ ok: boolean }>(`/api/leads/${id}/contact`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  sendLeadEmail: (id: string, payload: { mailbox_id: string; subject: string; body: string; to?: string | null }) =>
+    request<{ job_id: string; campaign_id: string; status: string; recipient_email: string }>(
+      `/api/leads/${id}/emails`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
   emailOverview: () => request<EmailOverview>('/api/email/overview'),
   emailUpdateSettings: (payload: Partial<Pick<EmailSettings, 'from_name' | 'physical_address' | 'reply_to' | 'footer_text' | 'unsubscribe_base_url' | 'warmup_enabled'>>) =>
     request<EmailSettings>('/api/email/settings', { method: 'PATCH', body: JSON.stringify(payload) }),

@@ -309,9 +309,17 @@ export const voiceBookSchema = z.object({
 });
 export type VoiceBookInput = z.infer<typeof voiceBookSchema>;
 
+export const contactMethodSchema = z.object({
+  label: optionalText(40),
+  value: z.string().trim().min(1).max(320),
+});
 export const contactUpdateSchema = z.object({
   first_name: optionalText(120),
   last_name: optionalText(120),
+  email: optionalText(320),
+  phone: optionalText(40),
+  additional_emails: z.array(contactMethodSchema).max(20).optional(),
+  additional_phones: z.array(contactMethodSchema).max(20).optional(),
   contact_type: z.enum(CONTACT_TYPES).optional(),
   company_name: optionalText(160),
   job_title: optionalText(120),
@@ -360,6 +368,14 @@ export const emailCampaignSchema = z.object({
   limit: z.number().int().min(1).max(2000).optional(),
 });
 export type EmailCampaignInput = z.infer<typeof emailCampaignSchema>;
+
+export const leadEmailSchema = z.object({
+  subject: z.string().trim().min(1).max(200),
+  body: z.string().trim().min(10).max(20000),
+  mailbox_id: z.string().trim().min(1).max(64),
+  to: optionalText(320),
+});
+export type LeadEmailInput = z.infer<typeof leadEmailSchema>;
 
 export const emailWorkerClaimSchema = z.object({ worker_id: z.string().trim().max(80).optional() });
 export const emailWorkerCompleteSchema = z.object({

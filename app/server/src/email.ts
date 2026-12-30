@@ -9,6 +9,7 @@ import type {
   EmailMailboxUpdateInput,
   EmailSettingsInput,
   EmailWorkerCompleteInput,
+  LeadEmailInput,
 } from './schemas.js';
 
 /**
@@ -477,7 +478,7 @@ export async function createEmailCampaign(
 
   const limit = Math.min(input.limit ?? DEFAULT_MAX_RECIPIENTS, DEFAULT_MAX_RECIPIENTS);
   const recipients = await client.query(
-    `select l.id as lead_id, p.first_name, p.last_name, p.email, p.email_normalized
+    `select l.id as lead_id, p.id as person_id, p.first_name, p.last_name, p.email, p.email_normalized
        from leads l join persons p on p.id = l.person_id
       where l.tenant_id = $1
         and l.deleted_at is null
@@ -519,11 +520,12 @@ export async function createEmailCampaign(
     const last = String(r.last_name ?? '');
     const token = crypto.randomBytes(24).toString('hex');
     await client.query(
-      `insert into email_jobs (id, tenant_id, kind, status, mailbox_id, campaign_id, recipient_email, recipient_name, subject, body, token, created_at, updated_at)
-       values ($1, $2, 'blast', 'queued', $3, $4, $5, $6, $7, $8, $9, $10, $10)`,
+      `insert into email_jobs (id, tenant_id, kind, status, mailbox_id, campaign_id, recipient_email, recipient_name, subject, body, token, created_at, updated_at, lead_id, person_id)
+       values ($1, $2, 'blast', 'queued', $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)`,
       [
         uuid(), tenantId, input.mailbox_id, campaignId, email, `${first} ${last}`.trim() || null,
         fill(input.subject, first, last, email), fill(input.body, first, last, email), token, now,
+        r.lead_id, r.person_id,
       ],
     );
   }
@@ -533,6 +535,99 @@ export async function createEmailCampaign(
     [tenantId, userId, campaignId, JSON.stringify({ recipients: list.length, mailbox_id: input.mailbox_id }), ip ?? null],
   );
   return { campaign_id: campaignId, recipients: list.length, status: 'sending' };
+}
+
+/** Queue one email to one lead from the lead record. Uses the same worker queue as a blast. */
+export async function sendLeadEmail(
+  client: Db,
+  tenantId: string,
+  leadId: string,
+  input: LeadEmailInput,
+  userId: string,
+  ip?: string | null,
+) {
+  if (!UUID_RE.test(leadId)) throw new DomainError('not_found', 404, 'Lead not found.');
+  const settings = await getSettingsRow(client, tenantId);
+  if (!String(settings.physical_address ?? '').trim()) {
+    throw new DomainError('settings_required', 422, 'Add the physical postal address in Email settings before you send an email.');
+  }
+  if (!UUID_RE.test(input.mailbox_id)) throw new DomainError('mailbox_not_found', 404, 'Sender mailbox not found.');
+  const mbRes = await client.query('select * from email_mailboxes where id = $1 and tenant_id = $2 limit 1', [input.mailbox_id, tenantId]);
+  const mailbox = mbRes.rows[0];
+  if (!mailbox || mailbox.role !== 'sender') throw new DomainError('mailbox_not_found', 404, 'Sender mailbox not found.');
+  if (mailbox.paused) throw new DomainError('mailbox_paused', 409, 'This sender mailbox is paused.');
+  const replyNorm = normalizeEmail(settings.reply_to ?? null);
+  if (replyNorm && !isEmail(replyNorm)) throw new DomainError('invalid_email', 422, 'Reply-to email is not valid.');
+
+  const leadRes = await client.query(
+    `select l.id, l.person_id, p.first_name, p.last_name, p.email, p.email_normalized
+       from leads l join persons p on p.id = l.person_id
+      where l.id = $1 and l.tenant_id = $2 and l.deleted_at is null limit 1`,
+    [leadId, tenantId],
+  );
+  const lead = leadRes.rows[0];
+  if (!lead) throw new DomainError('not_found', 404, 'Lead not found.');
+
+  const identRes = await client.query(
+    "select value_normalized from person_identities where person_id = $1 and tenant_id = $2 and kind = 'email'",
+    [lead.person_id, tenantId],
+  );
+  const allowed = new Set<string>();
+  if (lead.email_normalized) allowed.add(String(lead.email_normalized).toLowerCase());
+  for (const r of identRes.rows) allowed.add(String(r.value_normalized).toLowerCase());
+
+  let email: string | null;
+  if (input.to !== undefined && input.to !== null && String(input.to).trim()) {
+    const norm = normalizeEmail(input.to);
+    if (!norm || !isEmail(input.to)) throw new DomainError('invalid_email', 422, 'Email is not valid.');
+    if (!allowed.has(norm)) throw new DomainError('email_not_on_lead', 422, 'Choose an email that belongs to this contact.');
+    email = norm;
+  } else {
+    email = lead.email_normalized ? String(lead.email_normalized) : null;
+  }
+  if (!email) throw new DomainError('no_email', 422, 'This contact has no email address.');
+
+  const sup = await client.query(
+    "select 1 from suppression_list where tenant_id = $1 and kind = 'email' and value_normalized = $2 limit 1",
+    [tenantId, email],
+  );
+  if (sup.rows[0]) throw new DomainError('suppressed', 422, 'This email is on the suppression list.');
+  const active = await client.query(
+    "select id from email_jobs where tenant_id = $1 and kind = 'blast' and recipient_email = $2 and status in ('queued', 'claimed') limit 1",
+    [tenantId, email],
+  );
+  if (active.rows[0]) throw new DomainError('already_queued', 409, 'An email to this address is already queued.');
+
+  const first = String(lead.first_name ?? '');
+  const last = String(lead.last_name ?? '');
+  const fill = (text: string) =>
+    text
+      .replace(/\{\{\s*first_name\s*\}\}/gi, first)
+      .replace(/\{\{\s*last_name\s*\}\}/gi, last)
+      .replace(/\{\{\s*email\s*\}\}/gi, email ?? '');
+  const campaignId = uuid();
+  const jobId = uuid();
+  const token = crypto.randomBytes(24).toString('hex');
+  const now = new Date().toISOString();
+  await client.query(
+    `insert into email_campaigns (id, tenant_id, mailbox_id, subject, body, status, total, sent, failed, created_by, created_at, updated_at)
+     values ($1, $2, $3, $4, $5, 'sending', 1, 0, 0, $6, $7, $7)`,
+    [campaignId, tenantId, input.mailbox_id, input.subject, input.body, userId, now],
+  );
+  await client.query(
+    `insert into email_jobs (id, tenant_id, kind, status, mailbox_id, campaign_id, recipient_email, recipient_name, subject, body, token, created_at, updated_at, lead_id, person_id)
+     values ($1, $2, 'blast', 'queued', $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)`,
+    [
+      jobId, tenantId, input.mailbox_id, campaignId, email, `${first} ${last}`.trim() || null,
+      fill(input.subject), fill(input.body), token, now, leadId, lead.person_id,
+    ],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'email.lead_queued', 'lead', $3, $4, $5)`,
+    [tenantId, userId, leadId, JSON.stringify({ job_id: jobId, campaign_id: campaignId, mailbox_id: input.mailbox_id }), ip ?? null],
+  );
+  return { job_id: jobId, campaign_id: campaignId, status: 'queued', recipient_email: email };
 }
 
 export async function listEmailCampaigns(client: Db, tenantId: string) {

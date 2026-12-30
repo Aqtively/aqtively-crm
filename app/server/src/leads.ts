@@ -466,7 +466,8 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     `select l.id, l.status, l.score, l.score_reasons, l.product_interest, l.language, l.next_step_label,
             l.next_step_at, l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.source_detail,
             l.person_id, l.referred_by_lead_id,
-            p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.zip,
+            p.first_name, p.last_name, p.email, p.email_normalized, p.phone_e164, p.phone_normalized,
+            p.city, p.state, p.zip,
             p.contact_type, p.job_title, p.phone_type, p.dnc, p.household_id, p.company_id,
             ls.label as source_label, ls.source_key as source_key, ls.channel as source_channel,
             u.full_name as owner_name
@@ -499,6 +500,46 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
         )
       ).rows[0] ?? null
     : null;
+
+  // All emails and phones for the contact: primary first, then extra methods with labels.
+  const identRes = await client.query(
+    `select id, kind, value_normalized, label from person_identities
+      where person_id = $1 and tenant_id = $2 order by created_at asc, id asc`,
+    [leadRow.person_id, tenantId],
+  );
+  const emailMethods: { id: string | null; value: string; label: string | null; primary: boolean }[] = [];
+  const phoneMethods: { id: string | null; value: string; label: string | null; primary: boolean }[] = [];
+  if (leadRow.email) emailMethods.push({ id: null, value: leadRow.email, label: null, primary: true });
+  if (leadRow.phone_e164) phoneMethods.push({ id: null, value: leadRow.phone_e164, label: null, primary: true });
+  for (const row of identRes.rows as { id: string; kind: string; value_normalized: string; label: string | null }[]) {
+    if (row.kind === 'email') {
+      if (row.value_normalized === leadRow.email_normalized || emailMethods.some((m) => m.value === row.value_normalized)) continue;
+      emailMethods.push({ id: row.id, value: row.value_normalized, label: row.label ?? null, primary: false });
+    } else if (row.kind === 'phone') {
+      if (row.value_normalized === leadRow.phone_normalized || phoneMethods.some((m) => m.value === row.value_normalized)) continue;
+      phoneMethods.push({ id: row.id, value: row.value_normalized, label: row.label ?? null, primary: false });
+    }
+  }
+
+  // Email history: jobs linked to this lead, plus older jobs sent to any of the contact's emails.
+  const historyParams: unknown[] = [tenantId, leadId];
+  let historyMatch = 'j.lead_id = $2';
+  const emailValues = emailMethods.map((m) => m.value.toLowerCase());
+  if (emailValues.length > 0) {
+    const placeholders = emailValues.map((v) => {
+      historyParams.push(v);
+      return `$${historyParams.length}`;
+    });
+    historyMatch += ` or (j.lead_id is null and lower(j.recipient_email) in (${placeholders.join(', ')}))`;
+  }
+  const emailHistory = await client.query(
+    `select j.id, j.subject, j.body, j.status, j.recipient_email, j.created_at, j.sent_at, j.error,
+            j.campaign_id, m.email_address as from_email
+       from email_jobs j left join email_mailboxes m on m.id = j.mailbox_id
+      where j.tenant_id = $1 and j.kind = 'blast' and (${historyMatch})
+      order by j.created_at desc limit 100`,
+    historyParams,
+  );
 
   const attributions = await client.query(
     `select id, source_key, campaign_key, utm_source, utm_medium, utm_campaign, utm_term,
@@ -545,6 +586,9 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     household,
     referred_by: referredBy,
     referrals: referrals.rows,
+    emails: emailMethods,
+    phones: phoneMethods,
+    email_history: emailHistory.rows,
     attributions: attributions.rows,
     consents: consents.rows,
     activities: activities.rows,

@@ -316,6 +316,66 @@ describe('email blasts', () => {
     expect(overview.campaigns.find((c: { id: string }) => c.id === campaignId).status).toBe('canceled');
   });
 
+  it('sends an email to one lead and records it in the contact email history', async () => {
+    const sender = await setupSender();
+    const leadId = await addLead({ email: 'single@example.com', first_name: 'Ana', last_name: 'Ruiz' });
+    const extra = await app.inject({
+      method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie },
+      payload: { additional_emails: [{ label: 'work', value: 'ana.work@example.com' }] },
+    });
+    expect(extra.statusCode).toBe(200);
+
+    const sent = await app.inject({
+      method: 'POST', url: `/api/leads/${leadId}/emails`, headers: { cookie },
+      payload: { mailbox_id: sender.id, subject: 'Your coverage review', body: 'Hi {{first_name}}, this is a note about your coverage.' },
+    });
+    expect(sent.statusCode, JSON.stringify(sent.json())).toBe(201);
+    expect(sent.json()).toMatchObject({ status: 'queued', recipient_email: 'single@example.com' });
+
+    const detail = (await app.inject({ method: 'GET', url: `/api/leads/${leadId}`, headers: { cookie } })).json();
+    expect(detail.email_history).toHaveLength(1);
+    expect(detail.email_history[0]).toMatchObject({
+      subject: 'Your coverage review', status: 'queued', recipient_email: 'single@example.com', from_email: 'walter@aqtively.com',
+    });
+    expect(detail.email_history[0].body).toBe('Hi Ana, this is a note about your coverage.');
+    expect(detail.emails.map((m: { value: string }) => m.value)).toEqual(['single@example.com', 'ana.work@example.com']);
+
+    // The worker claims it and marks it sent; the history shows the new status.
+    const job = (await claim()).json().job;
+    expect(job).toMatchObject({ to: 'single@example.com', subject: 'Your coverage review' });
+    await complete(job.id, true);
+    const afterSent = (await app.inject({ method: 'GET', url: `/api/leads/${leadId}`, headers: { cookie } })).json();
+    expect(afterSent.email_history[0]).toMatchObject({ status: 'sent' });
+    expect(afterSent.email_history[0].sent_at).toBeTruthy();
+
+    // Send to the extra work email too.
+    const alt = await app.inject({
+      method: 'POST', url: `/api/leads/${leadId}/emails`, headers: { cookie },
+      payload: { mailbox_id: sender.id, to: 'ana.work@example.com', subject: 'Second note', body: 'A second message to your work email.' },
+    });
+    expect(alt.statusCode).toBe(201);
+    expect(alt.json().recipient_email).toBe('ana.work@example.com');
+    const all = (await app.inject({ method: 'GET', url: `/api/leads/${leadId}`, headers: { cookie } })).json();
+    expect(all.email_history.map((h: { subject: string }) => h.subject).sort()).toEqual(['Second note', 'Your coverage review']);
+
+    // Only emails that belong to this contact are allowed.
+    const wrong = await app.inject({
+      method: 'POST', url: `/api/leads/${leadId}/emails`, headers: { cookie },
+      payload: { mailbox_id: sender.id, to: 'stranger@example.com', subject: 'Hello', body: 'A message that should not go out.' },
+    });
+    expect(wrong.statusCode).toBe(422);
+    expect(wrong.json().error).toBe('email_not_on_lead');
+
+    // A contact without an email cannot be emailed until one is added.
+    const noEmailLead = await addLead({ email: null });
+    const noEmail = await app.inject({
+      method: 'POST', url: `/api/leads/${noEmailLead}/emails`, headers: { cookie },
+      payload: { mailbox_id: sender.id, subject: 'Hello', body: 'A message to a contact with no email.' },
+    });
+    expect(noEmail.statusCode).toBe(422);
+    expect(noEmail.json().error).toBe('no_email');
+  });
+
   it('fails a job when the worker reports an error', async () => {
     const sender = await setupSender();
     await addLead({ email: 'fail@example.com' });

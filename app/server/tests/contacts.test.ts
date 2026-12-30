@@ -144,6 +144,83 @@ describe('residential and business contacts', () => {
     expect(blank.json().error).toBe('name_required');
   });
 
+  it('edits primary email and phone and manages extra emails and phones with labels', async () => {
+    const leadId = await createLead({
+      first_name: 'Eva', last_name: 'Stone', phone: '+18135550180', email: 'eva@example.com',
+    });
+    const otherId = await createLead({
+      first_name: 'Other', last_name: 'Person', phone: '+18135550181', email: 'other@example.com',
+    });
+    expect(otherId).toBeTruthy();
+
+    // Emails and phones already on another contact cannot be added here.
+    const emailTaken = await app.inject({
+      method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie }, payload: { email: 'other@example.com' },
+    });
+    expect(emailTaken.statusCode).toBe(409);
+    expect(emailTaken.json().error).toBe('email_in_use');
+    const phoneTaken = await app.inject({
+      method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie },
+      payload: { additional_phones: [{ label: 'home', value: '+18135550181' }] },
+    });
+    expect(phoneTaken.statusCode).toBe(409);
+    expect(phoneTaken.json().error).toBe('phone_in_use');
+    const badEmail = await app.inject({
+      method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie }, payload: { additional_emails: [{ label: 'work', value: 'nope' }] },
+    });
+    expect(badEmail.statusCode).toBe(422);
+    expect(badEmail.json().error).toBe('invalid_email');
+    const badPhone = await app.inject({
+      method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie }, payload: { phone: '12' },
+    });
+    expect(badPhone.statusCode).toBe(422);
+    expect(badPhone.json().error).toBe('invalid_phone');
+
+    const saved = await app.inject({
+      method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie },
+      payload: {
+        email: 'eva.primary@example.com', phone: '+18135550182',
+        additional_emails: [{ label: 'work', value: 'Eva.Work@example.com' }, { label: 'personal', value: 'eva.home@example.com' }],
+        additional_phones: [{ label: 'work', value: '+18135550183' }, { label: 'home', value: '(813) 555-0184' }],
+      },
+    });
+    expect(saved.statusCode, JSON.stringify(saved.json())).toBe(200);
+    const detail = (await app.inject({ method: 'GET', url: `/api/leads/${leadId}`, headers: { cookie } })).json();
+    expect(detail.lead).toMatchObject({ email: 'eva.primary@example.com', phone_e164: '+18135550182' });
+    expect(detail.emails[0]).toMatchObject({ value: 'eva.primary@example.com', primary: true });
+    expect(detail.emails.slice(1).map((m: { value: string }) => m.value).sort()).toEqual([
+      'eva.home@example.com', 'eva.work@example.com',
+    ]);
+    expect(detail.emails.find((m: { label: string | null }) => m.label === 'work')).toMatchObject({ primary: false });
+    expect(detail.phones[0]).toMatchObject({ value: '+18135550182', primary: true });
+    expect(detail.phones.slice(1).map((m: { value: string }) => m.value).sort()).toEqual([
+      '+18135550183', '+18135550184',
+    ]);
+    expect(detail.phones.find((m: { label: string | null }) => m.label === 'home')).toMatchObject({ value: '+18135550184', primary: false });
+
+    // The list shows the new primary email and phone.
+    const list = (await app.inject({ method: 'GET', url: '/api/leads?tab=all', headers: { cookie } })).json().leads as { id: string; email: string; phone_e164: string }[];
+    expect(list.find((l) => l.id === leadId)).toMatchObject({ email: 'eva.primary@example.com', phone_e164: '+18135550182' });
+
+    // Removing extra methods keeps the primary ones.
+    const cleared = await app.inject({
+      method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie },
+      payload: { additional_emails: [], additional_phones: [] },
+    });
+    expect(cleared.statusCode).toBe(200);
+    const afterClear = (await app.inject({ method: 'GET', url: `/api/leads/${leadId}`, headers: { cookie } })).json();
+    expect(afterClear.emails).toHaveLength(1);
+    expect(afterClear.phones).toHaveLength(1);
+
+    // A contact must keep at least one email or phone.
+    const none = await app.inject({
+      method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie },
+      payload: { email: null, phone: null, additional_emails: [], additional_phones: [] },
+    });
+    expect(none.statusCode).toBe(422);
+    expect(none.json().error).toBe('contact_required');
+  });
+
   it('keeps a DNC lead out of the call list and the dialer queue', async () => {
     process.env.VOICE_WEBHOOK_TOKEN = 'voice_test_token_123456';
     const okLead = await createLead({ first_name: 'Call', last_name: 'Me', phone: '+18135550170', contact_type: 'residential', phone_type: 'mobile' });

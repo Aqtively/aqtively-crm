@@ -14,9 +14,10 @@ import { NewLeadModal } from '../components/NewLeadModal';
 import { ImportLeadsModal } from '../components/ImportLeadsModal';
 import { MessageComposerModal } from '../components/MessageComposerModal';
 import { CarrierMatchApp } from '../components/CarrierMatchApp';
-import { DIAL_PROVIDERS, LEAD_DIALED_EVENT, getDialProvider, setDialProvider, type DialProvider } from '../dial';
+import { DIAL_PROVIDERS, LEAD_DIALED_EVENT, getDialProvider, prettyPhone, setDialProvider, type DialProvider } from '../dial';
 import { callWindowOpen, localTimeLabel, useNow, type LeadSort } from '../callWindow';
 import { DialButton } from '../components/DialButton';
+import { EmailLeadModal } from '../components/EmailLeadModal';
 
 const TABS = ['all', 'new', 'hot', 'followup', 'appointment'] as const;
 const STAGE_KEYS = [
@@ -769,6 +770,10 @@ function LeadRecord({
   const [textOpen, setTextOpen] = useState(false);
   const [textBody, setTextBody] = useState('');
 
+  // Email composer and open email history item
+  const [emailOpen, setEmailOpen] = useState(false);
+  const [openEmail, setOpenEmail] = useState<string | null>(null);
+
   // Delete lead (owner and admin only)
   const [deleteOpen, setDeleteOpen] = useState(false);
 
@@ -1125,7 +1130,7 @@ function LeadRecord({
             <div className="actions">
               <button type="button" className="btn amber" disabled title={t('detail.phase2Title')}>{t('detail.call')}</button>
               <button type="button" className="btn" onClick={openText}>{t('detail.text')}</button>
-              <button type="button" className="btn" disabled title={t('detail.phase2Title')}>{t('detail.emailBtn')}</button>
+              <button type="button" className="btn" onClick={() => setEmailOpen(true)}>{t('detail.emailBtn')}</button>
               <button type="button" className="btn" onClick={() => noteRef.current?.focus()}>{t('detail.note')}</button>
               <button type="button" className="btn primary" onClick={() => setQualifyOpen(true)}>{t('qualify.title')}</button>
             </div>
@@ -1183,7 +1188,32 @@ function LeadRecord({
                       {langError && <span className="err"> {t('detail.languageError')}</span>}
                     </dd>
                     <dt>{t('detail.email')}</dt>
-                    <dd>{lead.email ?? <span className="muted">{t('leads.noEmail')}</span>}</dd>
+                    <dd>
+                      {lead.email ?? <span className="muted">{t('leads.noEmail')}</span>}
+                      {(detail?.emails ?? []).filter((m) => !m.primary).map((m) => {
+                        const lbl = m.label ? t(`contact.label.${m.label}`) : '';
+                        return (
+                          <div key={m.value} className="muted" style={{ fontWeight: 400 }}>
+                            {m.value}{lbl && !lbl.startsWith('contact.label.') ? ` · ${lbl}` : ''}
+                          </div>
+                        );
+                      })}
+                    </dd>
+                    {(detail?.phones ?? []).some((m) => !m.primary) && (
+                      <>
+                        <dt>{t('detail.otherPhones')}</dt>
+                        <dd>
+                          {(detail?.phones ?? []).filter((m) => !m.primary).map((m) => {
+                            const lbl = m.label ? t(`contact.label.${m.label}`) : '';
+                            return (
+                              <div key={m.value} style={{ fontWeight: 400 }}>
+                                {prettyPhone(m.value)}{lbl && !lbl.startsWith('contact.label.') ? ` · ${lbl}` : ''}
+                              </div>
+                            );
+                          })}
+                        </dd>
+                      </>
+                    )}
                     <dt>{t('detail.stage')}</dt>
                     <dd><span className={`badge ${stageBadge(lead.status)}`}>{t(`stage.${lead.status}`)}</span></dd>
                     <dt>{t('detail.nextStep')}</dt>
@@ -1277,6 +1307,42 @@ function LeadRecord({
                   <button type="button" className="btn amber sm" style={{ marginTop: 10 }} onClick={() => setQualifyOpen(true)}>
                     {t('qualify.openBtn')}
                   </button>
+                </div>
+              </div>
+
+              <div className="panel">
+                <div className="sec">
+                  <h3>{t('emailHistory.title')}</h3>
+                  {(detail?.email_history?.length ?? 0) === 0 ? (
+                    <div className="muted" style={{ fontSize: 12.5 }}>{t('emailHistory.empty')}</div>
+                  ) : (
+                    <div className="emailhist-list">
+                      {(detail?.email_history ?? []).map((m) => (
+                        <div key={m.id} className="emailhist">
+                          <div className="emailhist-head">
+                            <b>{m.subject}</b>
+                            <span className={`badge ${m.status === 'sent' ? 'b-booked' : m.status === 'failed' || m.status === 'canceled' ? 'b-cancelled' : 'b-new'}`}>
+                              {t(`email.job.${m.status}`)}
+                            </span>
+                          </div>
+                          <div className="muted emailhist-meta">
+                            {t('emailHistory.to')} {m.recipient_email}
+                            {m.from_email ? ` · ${t('emailHistory.from')} ${m.from_email}` : ''}
+                            {' · '}{fmtDateTime(m.sent_at ?? m.created_at)}
+                          </div>
+                          {m.error && <div className="err">{m.error}</div>}
+                          <button
+                            type="button"
+                            className="linkbtn"
+                            onClick={() => setOpenEmail(openEmail === m.id ? null : m.id)}
+                          >
+                            {openEmail === m.id ? t('emailHistory.hide') : t('emailHistory.view')}
+                          </button>
+                          {openEmail === m.id && <pre className="emailbody">{m.body}</pre>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1539,6 +1605,18 @@ function LeadRecord({
               onChanged();
             }}
           />
+          {emailOpen && (
+            <EmailLeadModal
+              leadId={lead.id}
+              leadName={`${lead.first_name} ${lead.last_name}`.trim()}
+              emails={detail?.emails ?? []}
+              onClose={() => setEmailOpen(false)}
+              onDone={() => {
+                setLocalRefresh((r) => r + 1);
+                onChanged();
+              }}
+            />
+          )}
           {deleteOpen && canDelete && (
             <DeleteLeadsModal
               targets={[{ id: lead.id, name: `${lead.first_name} ${lead.last_name}` }]}
@@ -1703,8 +1781,20 @@ function ScriptsCard({ leadId, scripts, onChanged }: { leadId: string; scripts: 
   );
 }
 
-// Residential vs business contact editor: household address for residential,
-// company and full company address for business, phone type and the DNC flag.
+// Full contact editor: names, primary email and phone, extra emails and phones
+// with labels, residential or business address, phone type and the DNC flag.
+const CONTACT_ERROR_KEYS: Record<string, string> = {
+  company_required: 'contact.companyRequired',
+  name_required: 'contact.nameRequired',
+  invalid_email: 'contact.invalidEmail',
+  invalid_phone: 'contact.invalidPhone',
+  email_in_use: 'contact.emailInUse',
+  phone_in_use: 'contact.phoneInUse',
+  contact_required: 'contact.contactRequired',
+};
+const EMAIL_LABELS = ['personal', 'work', 'other'] as const;
+const PHONE_LABELS = ['mobile', 'home', 'work', 'other'] as const;
+
 function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null; onSaved: () => void }) {
   const { t } = useI18n();
   const lead = detail?.lead;
@@ -1716,6 +1806,14 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
   const [open, setOpen] = useState(false);
   const [firstName, setFirstName] = useState(lead?.first_name ?? '');
   const [lastName, setLastName] = useState(lead?.last_name ?? '');
+  const [email, setEmail] = useState(lead?.email ?? '');
+  const [phone, setPhone] = useState(lead?.phone_e164 ?? '');
+  const [extraEmails, setExtraEmails] = useState<{ label: string; value: string }[]>(() =>
+    (detail?.emails ?? []).filter((m) => !m.primary).map((m) => ({ label: m.label ?? 'other', value: m.value })),
+  );
+  const [extraPhones, setExtraPhones] = useState<{ label: string; value: string }[]>(() =>
+    (detail?.phones ?? []).filter((m) => !m.primary).map((m) => ({ label: m.label ?? 'other', value: m.value })),
+  );
   const [contactType, setContactType] = useState<'residential' | 'business'>(initialType);
   const [companyName, setCompanyName] = useState(company?.name ?? '');
   const [jobTitle, setJobTitle] = useState(lead?.job_title ?? '');
@@ -1730,6 +1828,12 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
 
   if (!lead) return null;
 
+  const labelText = (label: string) => {
+    const key = `contact.label.${label}`;
+    const text = t(key);
+    return text === key ? label : text;
+  };
+
   async function save(e: FormEvent) {
     e.preventDefault();
     if (!lead) return;
@@ -1739,6 +1843,14 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
       const payload: LeadContactPayload = {
         first_name: firstName.trim(),
         last_name: lastName.trim(),
+        email: email.trim() || null,
+        phone: phone.trim() || null,
+        additional_emails: extraEmails
+          .map((x) => ({ label: x.label || null, value: x.value.trim() }))
+          .filter((x) => x.value.length > 0),
+        additional_phones: extraPhones
+          .map((x) => ({ label: x.label || null, value: x.value.trim() }))
+          .filter((x) => x.value.length > 0),
         contact_type: contactType,
         company_name: contactType === 'business' ? companyName.trim() : null,
         job_title: jobTitle.trim() || null,
@@ -1753,14 +1865,9 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
       setOpen(false);
       onSaved();
     } catch (err) {
-      const code = (err as { code?: string }).code;
-      setError(
-        code === 'company_required'
-          ? t('contact.companyRequired')
-          : code === 'name_required'
-            ? t('contact.nameRequired')
-            : t('contact.error'),
-      );
+      const code = (err as { code?: string }).code ?? '';
+      const key = CONTACT_ERROR_KEYS[code];
+      setError(key ? t(key) : t('contact.error'));
     } finally {
       setBusy(false);
     }
@@ -1786,6 +1893,92 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
           <input value={lastName} onChange={(e) => setLastName(e.target.value)} required />
         </div>
       </div>
+      <div className="grid2">
+        <div className="field">
+          <span>{t('contact.email')}</span>
+          <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@example.com" />
+        </div>
+        <div className="field">
+          <span>{t('contact.phone')}</span>
+          <input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="(941) 555-0100" />
+        </div>
+      </div>
+      {extraEmails.length > 0 && (
+        <div className="field">
+          <span>{t('contact.otherEmails')}</span>
+          {extraEmails.map((row, i) => (
+            <div className="method-row" key={`email-${i}`}>
+              <select
+                value={row.label}
+                aria-label={t('contact.emailLabel')}
+                onChange={(e) => setExtraEmails((prev) => prev.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))}
+              >
+                {EMAIL_LABELS.map((l) => (
+                  <option key={l} value={l}>{labelText(l)}</option>
+                ))}
+              </select>
+              <input
+                type="email"
+                value={row.value}
+                placeholder={t('contact.emailPh')}
+                onChange={(e) => setExtraEmails((prev) => prev.map((x, j) => (j === i ? { ...x, value: e.target.value } : x)))}
+              />
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setExtraEmails((prev) => prev.filter((_, j) => j !== i))}
+              >
+                {t('contact.remove')}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <button
+        type="button"
+        className="btn sm method-add"
+        onClick={() => setExtraEmails((prev) => [...prev, { label: 'work', value: '' }])}
+      >
+        + {t('contact.addEmail')}
+      </button>
+      {extraPhones.length > 0 && (
+        <div className="field">
+          <span>{t('contact.otherPhones')}</span>
+          {extraPhones.map((row, i) => (
+            <div className="method-row" key={`phone-${i}`}>
+              <select
+                value={row.label}
+                aria-label={t('contact.phoneLabel')}
+                onChange={(e) => setExtraPhones((prev) => prev.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))}
+              >
+                {PHONE_LABELS.map((l) => (
+                  <option key={l} value={l}>{labelText(l)}</option>
+                ))}
+              </select>
+              <input
+                type="tel"
+                value={row.value}
+                placeholder="(941) 555-0100"
+                onChange={(e) => setExtraPhones((prev) => prev.map((x, j) => (j === i ? { ...x, value: e.target.value } : x)))}
+              />
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setExtraPhones((prev) => prev.filter((_, j) => j !== i))}
+              >
+                {t('contact.remove')}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <button
+        type="button"
+        className="btn sm method-add"
+        onClick={() => setExtraPhones((prev) => [...prev, { label: 'home', value: '' }])}
+      >
+        + {t('contact.addPhone')}
+      </button>
       <div className="field">
         <span>{t('contact.type')}</span>
         <select value={contactType} onChange={(e) => setContactType(e.target.value as 'residential' | 'business')}>

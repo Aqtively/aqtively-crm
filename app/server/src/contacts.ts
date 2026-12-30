@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
 import type { Db } from './db.js';
 import { DomainError } from './errors.js';
-import { normalizeState } from './normalize.js';
-import type { ContactProfileInput, ContactUpdateInput } from './schemas.js';
+import { normalizeState, normalizeEmail, normalizePhone, isEmail } from './normalize.js';
+import type { ContactProfileInput, ContactUpdateInput, contactMethodSchema } from './schemas.js';
+import type { z } from 'zod';
+
+type MethodInput = z.infer<typeof contactMethodSchema>;
 
 /**
  * Residential vs business contact model.
@@ -201,11 +204,139 @@ export async function updateLeadContact(
   if (!personId) throw new DomainError('not_found', 404, 'Lead not found.');
 
   const curRes = await client.query(
-    'select contact_type, company_id from persons where id = $1 and tenant_id = $2 limit 1',
+    `select contact_type, company_id, first_name, last_name, email, email_normalized,
+            phone_e164, phone_normalized
+       from persons where id = $1 and tenant_id = $2 limit 1`,
     [personId, tenantId],
   );
-  const cur = curRes.rows[0] as { contact_type: string; company_id: string | null } | undefined;
+  const cur = curRes.rows[0] as {
+    contact_type: string;
+    company_id: string | null;
+    first_name: string;
+    last_name: string;
+    email: string | null;
+    email_normalized: string | null;
+    phone_e164: string | null;
+    phone_normalized: string | null;
+  } | undefined;
   if (!cur) throw new DomainError('not_found', 404, 'Lead not found.');
+
+  // Primary email and phone: undefined keeps the current value, null or empty clears it.
+  let nextEmail: string | null = cur.email_normalized;
+  if (input.email !== undefined) {
+    const raw = str(input.email);
+    const norm = normalizeEmail(raw);
+    if (raw && (!norm || !isEmail(raw))) throw new DomainError('invalid_email', 422, 'Email is not valid.');
+    nextEmail = raw ? norm : null;
+  }
+  let nextPhone: string | null = cur.phone_e164;
+  if (input.phone !== undefined) {
+    const raw = str(input.phone);
+    const norm = normalizePhone(raw);
+    if (raw && !norm) throw new DomainError('invalid_phone', 422, 'Phone number is not valid.');
+    nextPhone = raw ? norm : null;
+  }
+
+  // Additional emails and phones live in person_identities with a label.
+  const identRes = await client.query(
+    `select id, kind, value_normalized, label from person_identities
+      where person_id = $1 and tenant_id = $2 order by created_at asc, id asc`,
+    [personId, tenantId],
+  );
+  const identities = identRes.rows as { id: string; kind: string; value_normalized: string; label: string | null }[];
+
+  async function buildDesired(kind: 'email' | 'phone', primary: string | null, provided: MethodInput[] | undefined, oldPrimary: string | null) {
+    const out = new Map<string, string | null>();
+    const existing = identities.filter((r) => r.kind === kind);
+    if (provided !== undefined) {
+      for (const item of provided) {
+        const raw = str(item.value);
+        if (!raw) continue;
+        if (kind === 'email') {
+          const norm = normalizeEmail(raw);
+          if (!norm || !isEmail(raw)) throw new DomainError('invalid_email', 422, 'Email is not valid.');
+          if (norm === primary) continue;
+          if (!out.has(norm)) out.set(norm, str(item.label));
+        } else {
+          const norm = normalizePhone(raw);
+          if (!norm) throw new DomainError('invalid_phone', 422, 'Phone number is not valid.');
+          if (norm === primary) continue;
+          if (!out.has(norm)) out.set(norm, str(item.label));
+        }
+      }
+    } else {
+      for (const row of existing) {
+        const v = row.value_normalized;
+        if (v === oldPrimary || v === primary) continue;
+        out.set(v, row.label ?? null);
+      }
+    }
+    return out;
+  }
+
+  const extraEmails = await buildDesired('email', nextEmail, input.additional_emails, cur.email_normalized);
+  const extraPhones = await buildDesired('phone', nextPhone, input.additional_phones, cur.phone_normalized);
+  if (!nextEmail && !nextPhone && extraEmails.size === 0 && extraPhones.size === 0) {
+    throw new DomainError('contact_required', 422, 'Provide an email or a phone number.');
+  }
+
+  // One identity value can belong to only one person in the tenant.
+  async function syncKind(kind: 'email' | 'phone', primary: string | null, extras: Map<string, string | null>) {
+    const desired = new Map<string, string | null>();
+    if (primary) desired.set(primary, null);
+    for (const [v, label] of extras) desired.set(v, label);
+    const existing = identities.filter((r) => r.kind === kind);
+    const existingByValue = new Map(existing.map((r) => [r.value_normalized, r]));
+    for (const value of desired.keys()) {
+      const conflict = await client.query(
+        'select person_id from person_identities where tenant_id = $1 and kind = $2 and value_normalized = $3 and person_id <> $4 limit 1',
+        [tenantId, kind, value, personId],
+      );
+      if (conflict.rows[0]) {
+        throw new DomainError(kind === 'email' ? 'email_in_use' : 'phone_in_use', 409,
+          kind === 'email' ? 'This email belongs to another contact.' : 'This phone belongs to another contact.');
+      }
+      const primaryConflict = await client.query(
+        kind === 'email'
+          ? 'select id from persons where tenant_id = $1 and id <> $2 and email_normalized = $3 limit 1'
+          : 'select id from persons where tenant_id = $1 and id <> $2 and phone_normalized = $3 limit 1',
+        [tenantId, personId, value],
+      );
+      if (primaryConflict.rows[0]) {
+        throw new DomainError(kind === 'email' ? 'email_in_use' : 'phone_in_use', 409,
+          kind === 'email' ? 'This email belongs to another contact.' : 'This phone belongs to another contact.');
+      }
+    }
+    for (const row of existing) {
+      if (!desired.has(row.value_normalized)) {
+        await client.query('delete from person_identities where id = $1 and tenant_id = $2', [row.id, tenantId]);
+      } else {
+        const label = desired.get(row.value_normalized) ?? null;
+        if ((row.label ?? null) !== label) {
+          await client.query('update person_identities set label = $3 where id = $1 and tenant_id = $2', [row.id, tenantId, label]);
+        }
+      }
+    }
+    for (const [value, label] of desired) {
+      if (!existingByValue.has(value)) {
+        await client.query(
+          `insert into person_identities (id, tenant_id, person_id, kind, value_normalized, source, label)
+           values ($1, $2, $3, $4, $5, 'manual', $6)`,
+          [uuid(), tenantId, personId, kind, value, label],
+        );
+      }
+    }
+  }
+
+  await syncKind('email', nextEmail, extraEmails);
+  await syncKind('phone', nextPhone, extraPhones);
+
+  await client.query(
+    `update persons set email = $2, email_normalized = $3, phone_e164 = $4, phone_normalized = $5,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      where id = $1 and tenant_id = $6`,
+    [personId, nextEmail, nextEmail, nextPhone, nextPhone, tenantId],
+  );
 
   const nextFirst = input.first_name === undefined ? null : str(input.first_name);
   const nextLast = input.last_name === undefined ? null : str(input.last_name);
@@ -251,7 +382,16 @@ export async function updateLeadContact(
      values ($1, 'user', $2, 'lead.contact_updated', 'lead', $3, $4, $5)`,
     [
       tenantId, userId, leadId,
-      JSON.stringify({ first_name: nextFirst, last_name: nextLast, contact_type: nextType, company_name: companyName, phone_type: input.phone_type ?? null, dnc: input.dnc ?? null }),
+      JSON.stringify({
+        first_name: nextFirst,
+        last_name: nextLast,
+        contact_type: nextType,
+        company_name: companyName,
+        phone_type: input.phone_type ?? null,
+        dnc: input.dnc ?? null,
+        additional_emails: extraEmails.size,
+        additional_phones: extraPhones.size,
+      }),
       ip ?? null,
     ],
   );
