@@ -474,6 +474,69 @@ export const leadLanguageBulkSchema = z.object({
   language: z.enum(['en', 'es']),
 });
 
+// ---------- JDI ringless voicemail and text queue settings ----------
+const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
+export const jdiSettingsSchema = z.object({
+  enabled: z.boolean().optional(),
+  audio_source: z.enum(['own', 'library', 'tts']).optional(),
+  audio_url_en: optionalText(1000),
+  audio_url_es: optionalText(1000),
+  tts_text_en: optionalText(5000),
+  tts_text_es: optionalText(5000),
+  tts_voice_en: optionalText(50),
+  tts_voice_es: optionalText(50),
+  caller_ids: optionalText(500),
+  also_sms: z.boolean().optional(),
+  sms_text_en: optionalText(1600),
+  sms_text_es: optionalText(1600),
+  timezone: z.string().trim().min(1).max(80).optional(),
+  start_time: hhmm.optional(),
+  stop_time: hhmm.optional(),
+  run_days: z.string().regex(/^[0-6](,[0-6])*$/).optional(),
+  start_date: ymd.optional().nullable(),
+  stop_date: ymd.optional().nullable(),
+  throttle: z.number().int().min(1).max(20000).optional(),
+  lead_local_window: z.boolean().optional(),
+  skip_dnc: z.boolean().optional(),
+  skip_not_interested: z.boolean().optional(),
+  cooldown_days: z.number().int().min(0).max(365).optional(),
+  trigger_new_lead: z.boolean().optional(),
+  trigger_new_lead_delay_minutes: z.number().int().min(0).max(43200).optional(),
+  trigger_stage_change: z.boolean().optional(),
+  trigger_stage: z.enum(STAGES).optional(),
+  trigger_stage_delay_minutes: z.number().int().min(0).max(43200).optional(),
+  trigger_appointment: z.boolean().optional(),
+  trigger_appointment_minutes_before: z.number().int().min(0).max(20160).optional(),
+  trigger_missed: z.boolean().optional(),
+  trigger_missed_delay_minutes: z.number().int().min(0).max(43200).optional(),
+});
+export type JdiSettingsInput = z.infer<typeof jdiSettingsSchema>;
+
+export const jdiSendSchema = z.object({
+  lead_ids: z.array(z.string().trim().min(1).max(64)).min(1).max(500),
+  scheduled_at: z.string().datetime().optional().nullable(),
+  channel: z.enum(['voicemail', 'sms', 'both']).optional(),
+});
+export type JdiSendInput = z.infer<typeof jdiSendSchema>;
+
+export const jdiAudioUploadSchema = z.object({
+  language: z.enum(['en', 'es']),
+  filename: z.string().trim().min(1).max(200),
+  data_base64: z.string().min(10).max(14_000_000),
+});
+
+export const jdiTtsSchema = z.object({
+  language: z.enum(['en', 'es']),
+  text: z.string().trim().min(10).max(5000),
+  voice: optionalText(50),
+});
+
+export const jdiSendActionSchema = z.object({
+  action: z.enum(['pause', 'resume', 'stop']),
+});
+
 // ---------- Phase 12: carrier match mini app on the lead record ----------
 export const carrierSchema = z.object({
   name: z.string().trim().min(1).max(120),

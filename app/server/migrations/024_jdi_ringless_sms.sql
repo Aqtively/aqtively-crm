@@ -1,0 +1,67 @@
+-- JDI (Just Deliver It) ringless voicemail integration, automation settings and send log.
+
+CREATE TABLE jdi_settings (
+  tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE RESTRICT,
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  audio_source TEXT NOT NULL DEFAULT 'own' CHECK (audio_source IN ('own', 'library', 'tts')),
+  audio_url_en TEXT,
+  audio_url_es TEXT,
+  tts_text_en TEXT,
+  tts_text_es TEXT,
+  tts_voice_en TEXT,
+  tts_voice_es TEXT,
+  caller_ids TEXT,
+  also_sms INTEGER NOT NULL DEFAULT 0 CHECK (also_sms IN (0, 1)),
+  sms_text_en TEXT,
+  sms_text_es TEXT,
+  timezone TEXT NOT NULL DEFAULT 'America/New_York',
+  start_time TEXT NOT NULL DEFAULT '09:00',
+  stop_time TEXT NOT NULL DEFAULT '20:00',
+  run_days TEXT NOT NULL DEFAULT '1,2,3,4,5',
+  start_date TEXT,
+  stop_date TEXT,
+  throttle INTEGER NOT NULL DEFAULT 600 CHECK (throttle >= 1 AND throttle <= 20000),
+  lead_local_window INTEGER NOT NULL DEFAULT 0 CHECK (lead_local_window IN (0, 1)),
+  skip_dnc INTEGER NOT NULL DEFAULT 1 CHECK (skip_dnc IN (0, 1)),
+  skip_not_interested INTEGER NOT NULL DEFAULT 1 CHECK (skip_not_interested IN (0, 1)),
+  cooldown_days INTEGER NOT NULL DEFAULT 0 CHECK (cooldown_days >= 0 AND cooldown_days <= 365),
+  trigger_new_lead INTEGER NOT NULL DEFAULT 0 CHECK (trigger_new_lead IN (0, 1)),
+  trigger_new_lead_delay_minutes INTEGER NOT NULL DEFAULT 0 CHECK (trigger_new_lead_delay_minutes >= 0 AND trigger_new_lead_delay_minutes <= 43200),
+  trigger_stage_change INTEGER NOT NULL DEFAULT 0 CHECK (trigger_stage_change IN (0, 1)),
+  trigger_stage TEXT NOT NULL DEFAULT 'contact_attempted',
+  trigger_stage_delay_minutes INTEGER NOT NULL DEFAULT 0 CHECK (trigger_stage_delay_minutes >= 0 AND trigger_stage_delay_minutes <= 43200),
+  trigger_appointment INTEGER NOT NULL DEFAULT 0 CHECK (trigger_appointment IN (0, 1)),
+  trigger_appointment_minutes_before INTEGER NOT NULL DEFAULT 60 CHECK (trigger_appointment_minutes_before >= 0 AND trigger_appointment_minutes_before <= 20160),
+  trigger_missed INTEGER NOT NULL DEFAULT 0 CHECK (trigger_missed IN (0, 1)),
+  trigger_missed_delay_minutes INTEGER NOT NULL DEFAULT 0 CHECK (trigger_missed_delay_minutes >= 0 AND trigger_missed_delay_minutes <= 43200),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE jdi_sends (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  lead_id TEXT REFERENCES leads(id) ON DELETE SET NULL,
+  person_id TEXT REFERENCES persons(id) ON DELETE SET NULL,
+  trigger TEXT NOT NULL CHECK (trigger IN ('manual', 'new_lead', 'stage_change', 'appointment', 'missed')),
+  channel TEXT NOT NULL DEFAULT 'voicemail' CHECK (channel IN ('voicemail', 'sms', 'both')),
+  language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'es')),
+  lead_name TEXT,
+  phone TEXT,
+  audio_url TEXT,
+  caller_ids TEXT,
+  status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'queued', 'started', 'paused', 'stopped', 'partial', 'failed', 'canceled')),
+  scheduled_at TEXT NOT NULL,
+  jdi_campaign_id TEXT,
+  jdi_campaign_name TEXT,
+  sms_job_id TEXT,
+  sms_status TEXT,
+  error TEXT,
+  response_json TEXT,
+  dedupe_key TEXT,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX ix_jdi_sends_due ON jdi_sends (tenant_id, status, scheduled_at);
+CREATE INDEX ix_jdi_sends_lead ON jdi_sends (tenant_id, lead_id, created_at DESC);
+CREATE UNIQUE INDEX ux_jdi_sends_dedupe ON jdi_sends (tenant_id, dedupe_key);

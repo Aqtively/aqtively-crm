@@ -10,6 +10,7 @@ import { getQualification } from './carrierMatch.js';
 import { callWindowForState, STATE_TIMEZONE_RANK } from './callWindow.js';
 import { STAGES } from './constants.js';
 import { cancelAppointmentAlerts } from './appointments.js';
+import { triggerJdiNewLead, triggerJdiStageChange } from './jdi.js';
 
 const uuid = () => crypto.randomUUID();
 
@@ -375,6 +376,11 @@ export async function createLead(
     );
   }
 
+  try {
+    await triggerJdiNewLead(client, tenantId, leadId);
+  } catch {
+    // Automatic JDI trigger is best effort; the lead must still be created.
+  }
   return { leadId, personId, score, created: true, idempotent: false, possibleDuplicate, doNotContact };
 }
 
@@ -666,6 +672,13 @@ export async function updateLead(
       ip ?? null,
     ],
   );
+  if (stageChanged) {
+    try {
+      await triggerJdiStageChange(client, tenantId, leadId, nextStatus, userId);
+    } catch {
+      // Automatic JDI trigger is best effort; the stage change must still save.
+    }
+  }
   return { lead_id: leadId, status: nextStatus, language: nextLanguage, not_interested: Boolean(nextNotInterested), next_step_label: nextLabel, next_step_at: nextAt };
 }
 

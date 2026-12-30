@@ -16,6 +16,7 @@ import { MediaStudioPage } from './pages/MediaStudioPage';
 import { LiveCallPage } from './pages/LiveCallPage';
 import { VoiceCallsPage } from './pages/VoiceCallsPage';
 import { DialerPage } from './pages/DialerPage';
+import { JdiPage } from './pages/JdiPage';
 import { EmailPage } from './pages/EmailPage';
 import { DialRetryBar } from './components/DialRetryBar';
 import { BridgeCallBar } from './components/BridgeCallBar';
@@ -86,7 +87,7 @@ function AppointmentAlertHost() {
   );
 }
 
-type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'calls' | 'live' | 'voice' | 'dialer' | 'email' | 'assistant' | 'coach' | 'media' | 'reports' | 'settings' | 'soon';
+type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'calls' | 'live' | 'voice' | 'dialer' | 'jdi' | 'email' | 'assistant' | 'coach' | 'media' | 'reports' | 'settings' | 'soon';
 
 type NavItem = { id: string; view: View; key: string; ic: string; later?: boolean };
 
@@ -101,6 +102,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'live', view: 'live', key: 'nav.live', ic: '◉' },
   { id: 'voice', view: 'voice', key: 'nav.voice', ic: '☏' },
   { id: 'dialer', view: 'dialer', key: 'nav.dialer', ic: '⇶' },
+  { id: 'jdi', view: 'jdi', key: 'nav.jdi', ic: '☏' },
   { id: 'email', view: 'email', key: 'nav.email', ic: '✉' },
   { id: 'assistant', view: 'assistant', key: 'nav.assistant', ic: '✦' },
   { id: 'coach', view: 'coach', key: 'nav.coach', ic: '◎' },
@@ -482,6 +484,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           {view === 'live' && <LiveCallPage />}
           {view === 'voice' && <VoiceCallsPage onOpenBookings={() => setView('bookings')} />}
           {view === 'dialer' && <DialerPage />}
+          {view === 'jdi' && <JdiPage role={user.role} />}
           {view === 'email' && <EmailPage />}
           {view === 'assistant' && <AssistantPage />}
           {view === 'coach' && <CoachPage />}

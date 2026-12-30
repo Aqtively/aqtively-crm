@@ -18,7 +18,12 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
   leadIdsSchema, leadLanguageBulkSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, dialPhoneSchema, dialCallSchema,
-  teamCreateSchema, teamUpdateSchema, calendarEventCreateSchema, calendarEventUpdateSchema } from './schemas.js';
+  teamCreateSchema, teamUpdateSchema, calendarEventCreateSchema, calendarEventUpdateSchema,
+  jdiSettingsSchema, jdiSendSchema, jdiAudioUploadSchema, jdiTtsSchema, jdiSendActionSchema } from './schemas.js';
+import {
+  actOnJdiSend, createJdiSends, generateJdiTts, getJdiStatus, processDueJdiSends, syncJdiMissedTriggers,
+  updateJdiSettings, uploadJdiAudio,
+} from './jdi.js';
 import { createScript, deleteScript, listScripts, renameScript, setLeadScripts } from './scripts.js';
 import { bridgeTwiml, getDialSettings, setDialPhone, startBridgeCall } from './bridgeDial.js';
 import {
@@ -1342,7 +1347,15 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/appointments/missed', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const missed = await withTenant(config.tenantId, (c) => listMissedAppointments(c, config.tenantId));
+    const missed = await withTenant(config.tenantId, async (c) => {
+      try {
+        await syncJdiMissedTriggers(c, config.tenantId);
+        await processDueJdiSends(c, config.tenantId);
+      } catch {
+        // JDI automation is best effort; missed appointments list must still load.
+      }
+      return listMissedAppointments(c, config.tenantId);
+    });
     return { missed };
   });
 
@@ -1818,6 +1831,72 @@ export async function buildApp(): Promise<FastifyInstance> {
     return result;
   });
 
+  // ---------- Phase 25: JDI ringless voicemail and text queue ----------
+  app.get('/api/jdi/status', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    await withTenant(config.tenantId, async (c) => {
+      try {
+        await syncJdiMissedTriggers(c, config.tenantId);
+        await processDueJdiSends(c, config.tenantId);
+      } catch {
+        // Status must load even if the timer work fails.
+      }
+    });
+    return withTenant(config.tenantId, (c) => getJdiStatus(c, config.tenantId));
+  });
+
+  app.patch('/api/jdi/settings', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = jdiSettingsSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', details: parsed.error.flatten() });
+    return withTenant(config.tenantId, (c) => updateJdiSettings(c, config.tenantId, parsed.data, req.ip));
+  });
+
+  app.post('/api/jdi/audio/upload', { bodyLimit: 14 * 1024 * 1024 }, async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = jdiAudioUploadSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    return withTenant(config.tenantId, (c) => uploadJdiAudio(c, config.tenantId, parsed.data));
+  });
+
+  app.post('/api/jdi/audio/tts', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = jdiTtsSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    return withTenant(config.tenantId, (c) => generateJdiTts(c, config.tenantId, parsed.data));
+  });
+
+  app.post('/api/jdi/send', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = jdiSendSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const result = await withTenant(config.tenantId, async (c) => {
+      const out = await createJdiSends(c, config.tenantId, parsed.data.lead_ids, {
+        trigger: 'manual', scheduled_at: parsed.data.scheduled_at ?? null, channel: parsed.data.channel,
+      }, user.id, req.ip);
+      try {
+        await processDueJdiSends(c, config.tenantId);
+      } catch {
+        // Scheduled send stays in the queue if immediate processing fails.
+      }
+      return out;
+    });
+    return result;
+  });
+
+  app.post('/api/jdi/sends/:id/action', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = jdiSendActionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    return withTenant(config.tenantId, (c) => actOnJdiSend(c, config.tenantId, String((req.params as { id: string }).id), parsed.data.action));
+  });
+
   // ---------- Phase 8: texts (SMS) and voice drops ----------
   app.get('/api/messages/status', async (req, reply) => {
     const user = await requireUser(req, reply);
@@ -1944,7 +2023,15 @@ export async function buildApp(): Promise<FastifyInstance> {
   let alertTimer: NodeJS.Timeout | null = null;
   app.addHook('onReady', async () => {
     alertTimer = setInterval(() => {
-      withTenant(config.tenantId, (c) => processDueAppointmentAlerts(c, config.tenantId)).catch(() => {});
+      withTenant(config.tenantId, async (c) => {
+        await processDueAppointmentAlerts(c, config.tenantId);
+        try {
+          await syncJdiMissedTriggers(c, config.tenantId);
+          await processDueJdiSends(c, config.tenantId);
+        } catch {
+          // JDI automation is best effort; appointment alerts must still run.
+        }
+      }).catch(() => {});
     }, 60_000);
     alertTimer.unref?.();
   });

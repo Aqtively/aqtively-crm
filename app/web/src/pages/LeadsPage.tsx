@@ -13,6 +13,7 @@ import { useI18n } from '../i18nContext';
 import { NewLeadModal } from '../components/NewLeadModal';
 import { ImportLeadsModal } from '../components/ImportLeadsModal';
 import { MessageComposerModal } from '../components/MessageComposerModal';
+import { JdiSendModal } from '../components/JdiSendModal';
 import { CarrierMatchApp } from '../components/CarrierMatchApp';
 import { DIAL_PROVIDERS, LEAD_DIALED_EVENT, getDialProvider, prettyPhone, setDialProvider, type DialProvider } from '../dial';
 import { callWindowOpen, localTimeLabel, useNow, type LeadSort } from '../callWindow';
@@ -98,6 +99,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   const [importOpen, setImportOpen] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkChannel, setBulkChannel] = useState<MessageChannel | null>(null);
+  const [jdiOpen, setJdiOpen] = useState(false);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [bulkLang, setBulkLang] = useState<'en' | 'es'>('es');
   const [bulkLangBusy, setBulkLangBusy] = useState(false);
@@ -526,6 +528,9 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
             <button type="button" className="btn sm" onClick={() => setBulkChannel('voice_drop')}>
               {t('messages.voiceDropSelected')}
             </button>
+            <button type="button" className="btn sm" onClick={() => setJdiOpen(true)}>
+              {t('leads.jdiSend')}
+            </button>
             <label className="bulk-lang">
               <span>{t('leads.bulkLanguage')}</span>
               <select
@@ -723,6 +728,20 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
         onClose={() => setImportOpen(false)}
         onImported={() => setRefresh((r) => r + 1)}
       />
+      {jdiOpen && (
+        <JdiSendModal
+          leadIds={[...selected]}
+          onClose={() => setJdiOpen(false)}
+          onDone={(msg) => {
+            setSelected(new Set());
+            setRefresh((r) => r + 1);
+            setBulkLangErr(false);
+            setBulkLangMsg(msg);
+            if (bulkLangTimerRef.current !== null) window.clearTimeout(bulkLangTimerRef.current);
+            bulkLangTimerRef.current = window.setTimeout(() => setBulkLangMsg(null), 8000);
+          }}
+        />
+      )}
       {bulkChannel && (
         <MessageComposerModal
           open={Boolean(bulkChannel)}

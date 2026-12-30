@@ -969,6 +969,77 @@ export interface EmailOverview {
   env: { worker: string };
 }
 
+export interface JdiSettings {
+  tenant_id: string;
+  enabled: boolean;
+  audio_source: 'own' | 'library' | 'tts';
+  audio_url_en: string | null;
+  audio_url_es: string | null;
+  tts_text_en: string | null;
+  tts_text_es: string | null;
+  tts_voice_en: string | null;
+  tts_voice_es: string | null;
+  caller_ids: string | null;
+  also_sms: boolean;
+  sms_text_en: string | null;
+  sms_text_es: string | null;
+  timezone: string;
+  start_time: string;
+  stop_time: string;
+  run_days: string;
+  start_date: string | null;
+  stop_date: string | null;
+  throttle: number;
+  lead_local_window: boolean;
+  skip_dnc: boolean;
+  skip_not_interested: boolean;
+  cooldown_days: number;
+  trigger_new_lead: boolean;
+  trigger_new_lead_delay_minutes: number;
+  trigger_stage_change: boolean;
+  trigger_stage: string;
+  trigger_stage_delay_minutes: number;
+  trigger_appointment: boolean;
+  trigger_appointment_minutes_before: number;
+  trigger_missed: boolean;
+  trigger_missed_delay_minutes: number;
+  updated_at?: string;
+}
+export type JdiSettingsPayload = Partial<Omit<JdiSettings, 'tenant_id' | 'updated_at'>>;
+export interface JdiAudioItem { id: string; name: string; url: string }
+export interface JdiSendRow {
+  id: string;
+  lead_id: string | null;
+  lead_name: string | null;
+  trigger: 'manual' | 'new_lead' | 'stage_change' | 'appointment' | 'missed';
+  channel: 'voicemail' | 'sms' | 'both';
+  language: 'en' | 'es';
+  phone: string | null;
+  status: 'scheduled' | 'queued' | 'started' | 'paused' | 'stopped' | 'partial' | 'failed' | 'canceled';
+  scheduled_at: string;
+  jdi_campaign_id: string | null;
+  jdi_campaign_name: string | null;
+  sms_job_id: string | null;
+  sms_status: string | null;
+  error: string | null;
+  created_at: string;
+}
+export interface JdiStatus {
+  configured: boolean;
+  auth: { configured: boolean; email_set: boolean; base_url: string };
+  connected: boolean;
+  auth_error: string | null;
+  settings: JdiSettings;
+  audio_library: JdiAudioItem[];
+  voices: string[];
+  sends: JdiSendRow[];
+  sms: { configured: boolean; env: string; note: string };
+}
+export interface JdiSendResult {
+  scheduled: { id: string; lead_id: string; lead_name: string; channel: string; language: string; scheduled_at: string }[];
+  skipped: { lead_id: string; name?: string; reason: string }[];
+}
+
 export const api = {
   me: () => request<{ user: SessionUser }>('/api/auth/me'),
   login: (email: string, password: string) =>
@@ -1248,4 +1319,15 @@ export const api = {
   emailCreateCampaign: (payload: { mailbox_id: string; subject: string; body: string; limit?: number }) =>
     request<{ campaign_id: string; recipients: number; status: string }>('/api/email/campaigns', { method: 'POST', body: JSON.stringify(payload) }),
   emailCancelCampaign: (id: string) => request<{ campaign_id: string; status: string }>(`/api/email/campaigns/${id}/cancel`, { method: 'POST' }),
+  jdiStatus: () => request<JdiStatus>('/api/jdi/status'),
+  jdiUpdateSettings: (payload: JdiSettingsPayload) =>
+    request<JdiSettings>('/api/jdi/settings', { method: 'PATCH', body: JSON.stringify(payload) }),
+  jdiUploadAudio: (payload: { language: 'en' | 'es'; filename: string; data_base64: string }) =>
+    request<{ url: string }>('/api/jdi/audio/upload', { method: 'POST', body: JSON.stringify(payload) }),
+  jdiTts: (payload: { language: 'en' | 'es'; text: string; voice?: string | null }) =>
+    request<{ url: string }>('/api/jdi/audio/tts', { method: 'POST', body: JSON.stringify(payload) }),
+  jdiSend: (payload: { lead_ids: string[]; scheduled_at?: string | null; channel?: 'voicemail' | 'sms' | 'both' }) =>
+    request<JdiSendResult>('/api/jdi/send', { method: 'POST', body: JSON.stringify(payload) }),
+  jdiSendAction: (id: string, action: 'pause' | 'resume' | 'stop') =>
+    request<{ ok: boolean; status: string }>(`/api/jdi/sends/${id}/action`, { method: 'POST', body: JSON.stringify({ action }) }),
 };

@@ -3,6 +3,7 @@ import type { Db } from './db.js';
 import { DomainError } from './errors.js';
 import type { CalendarEventCreateInput, CalendarEventUpdateInput } from './schemas.js';
 import { cancelAppointmentAlerts, isAppointmentEventType, scheduleAppointmentAlerts } from './appointments.js';
+import { triggerJdiAppointment } from './jdi.js';
 
 const uuid = () => crypto.randomUUID();
 
@@ -243,6 +244,11 @@ export async function createLeadEvent(
     await scheduleAppointmentAlerts(client, tenantId, {
       leadId: lead.id, eventId: id, title, startsAt: input.starts_at, userId,
     });
+    try {
+      await triggerJdiAppointment(client, tenantId, lead.id, id, input.starts_at);
+    } catch {
+      // JDI automation is best effort; saving the event must still work.
+    }
   }
   const event = await eventWithLead(client, tenantId, id);
   if (!event) throw new DomainError('not_found', 404, 'Event not found.');
@@ -304,6 +310,11 @@ export async function updateLeadEvent(
       await scheduleAppointmentAlerts(client, tenantId, {
         leadId: row.lead_id, eventId, title: nextTitle, startsAt: nextStart, userId,
       });
+      try {
+        await triggerJdiAppointment(client, tenantId, row.lead_id, eventId, nextStart);
+      } catch {
+        // JDI automation is best effort.
+      }
     }
   } else {
     await cancelAppointmentAlerts(client, tenantId, { eventId, reason: 'Event is no longer an appointment' });
