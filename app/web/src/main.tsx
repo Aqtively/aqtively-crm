@@ -14,3 +14,10 @@ createRoot(document.getElementById('root')!).render(
     </BrandingProvider>
   </React.StrictMode>,
 );
+
+// PWA: the service worker caches the app shell so the home-screen app opens fast and offline.
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  });
+}

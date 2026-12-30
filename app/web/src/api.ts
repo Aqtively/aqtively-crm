@@ -321,6 +321,45 @@ export interface LiveSuggestion {
   model_id: string;
 }
 
+export interface CarrierOption {
+  carrier: string;
+  fit: 'strong' | 'possible' | 'check';
+  why: string;
+  watch_out: string;
+}
+
+export interface CaseReview {
+  summary: string;
+  product_fit: string;
+  carrier_options: CarrierOption[];
+  health_notes: string[];
+  missing_info: string[];
+  next_steps: string[];
+  compliance_notes: string[];
+  sources: KbSource[];
+  model: string;
+  model_id: string;
+}
+
+export interface CaseReviewInput {
+  lead_id?: string | null;
+  age: number;
+  sex?: string | null;
+  state?: string | null;
+  tobacco?: 'no' | 'yes' | 'quit' | null;
+  height?: string | null;
+  weight?: string | null;
+  health_conditions?: string | null;
+  medications?: string | null;
+  coverage_amount?: string | null;
+  budget?: string | null;
+  product_type?: string | null;
+  existing_coverage?: string | null;
+  goal?: string | null;
+  notes?: string | null;
+  model?: string | null;
+}
+
 export interface MediaProviderInfo {
   key: string;
   label: string;
@@ -548,6 +587,11 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   coachProgress: () => request<CoachProgress>('/api/coach/progress'),
+  aiCase: (payload: CaseReviewInput) =>
+    request<CaseReview>('/api/ai/case', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   kbDocuments: () => request<{ documents: KbDocument[]; chunks: number }>('/api/kb/documents'),
   addKbDocument: (payload: { title: string; source?: string | null; text: string }) =>
     request<{ document: KbDocument }>('/api/kb/documents', {

@@ -3,6 +3,7 @@ import type { Db } from './db.js';
 import { DomainError } from './errors.js';
 import type {
   AiAssistantInput,
+  AiCaseInput,
   AiCoachInput,
   AiLiveInput,
   AiScoreInput,
@@ -563,6 +564,20 @@ const SCENARIOS: Record<CoachScenario, string> = {
   referral_ask: 'A 58-year-old existing client who just thanked you for help with a claim. You are happy with the service, but you do not expect a request for referrals.',
   health_hesitation: 'A 51-year-old with high blood pressure and a past knee surgery. You worry about health questions and that you may be declined.',
   follow_up: 'A 44-year-old who asked for a quote three weeks ago and never replied. You are polite but vague and say you have been busy.',
+  objection_spouse: 'A 44-year-old who is interested but says "I need to talk to my spouse first." You will not commit on this call and you want to know what information to bring to the conversation.',
+  objection_trust: 'A 50-year-old who has heard bad stories about insurance companies. You doubt the agent is legitimate and question whether claims really get paid.',
+  objection_timing: 'A 47-year-old who says "I am busy, call me next month." You are polite but you keep delaying and do not want to set a date right now.',
+  objection_group_coverage: 'A 39-year-old who says "I already have life insurance through my job." You think group coverage is enough and do not see the need for a personal policy.',
+  death_claim_service: 'A 60-year-old calling to report the death of a parent who had a policy with your agency. You are grieving, you have questions about the claim process and needed documents, and you want clear, patient answers.',
+  beneficiary_change: 'A 55-year-old existing client who wants to change the beneficiary on a policy after a divorce. You want to know the steps and whether it costs money.',
+  lapse_prevention: 'A 63-year-old client who missed two premium payments. You got a lapse notice and you are worried about losing coverage; you want to know what options you have to catch up.',
+  cash_value_loan: 'A 58-year-old whole life client who asks how much cash value the policy has and whether you can take a loan against it. You want to know how it works and what the risks are.',
+  disability_income: 'A 36-year-old software worker with a mortgage who wants to protect income if a disability stops them from working. You are comparing disability coverage and wonder if it is worth the cost.',
+  business_owner_protection: 'A 49-year-old owner of a small construction business with two partners. You want to protect the business if a partner dies and you want to know about key person coverage and buy-sell.',
+  single_parent: 'A 29-year-old single parent with one child and a tight budget. You want coverage that protects your child if something happens to you, but you are worried you cannot afford it.',
+  aging_parent_policy: 'A 45-year-old who wants to buy a policy for a 74-year-old parent with health problems. You are helping your parent and you worry about cost, health questions and whether it is even possible.',
+  annuity_vs_cd: 'A 66-year-old retiree whose bank certificate of deposit matures soon. You are comparing a fixed annuity with another CD, and you want safety, income and access to your money.',
+  declined_before: 'A 54-year-old who was declined for life insurance three years ago after a cancer diagnosis. You are not sure if you can get coverage now and you are afraid of being rejected again.',
 };
 
 const DIFFICULTY_GUIDE: Record<CoachDifficulty, string> = {
@@ -1100,6 +1115,191 @@ export async function liveSuggest(
     objection: textOf(obj.objection, 300),
     next_question: textOf(obj.next_question, 400),
     why: textOf(obj.why, 400),
+    sources,
+    model: result.model,
+    model_id: result.modelId,
+  };
+}
+
+export interface CarrierOption {
+  carrier: string;
+  fit: 'strong' | 'possible' | 'check';
+  why: string;
+  watch_out: string;
+}
+
+export interface CaseReview {
+  summary: string;
+  product_fit: string;
+  carrier_options: CarrierOption[];
+  health_notes: string[];
+  missing_info: string[];
+  next_steps: string[];
+  compliance_notes: string[];
+  sources: SourceRef[];
+  model: string;
+  model_id: string;
+}
+
+/**
+ * Case assistant: a client profile (age, health, state, goal, budget) becomes
+ * product-fit guidance and carrier options. Carrier suggestions come ONLY from
+ * the knowledge library, so the agent must add carrier underwriting guides there.
+ * It never quotes rates, promises approval, or gives medical advice.
+ */
+export async function caseReview(
+  client: Db,
+  tenantId: string,
+  input: AiCaseInput,
+  userId: string,
+  ip?: string | null,
+): Promise<CaseReview> {
+  let leadLine = '';
+  if (input.lead_id) {
+    const leadRes = await client.query(
+      `select p.first_name, p.last_name, p.city, p.state, l.status, l.product_interest
+         from leads l join persons p on p.id = l.person_id
+        where l.id = $1 and l.tenant_id = $2 limit 1`,
+      [input.lead_id, tenantId],
+    );
+    const l = leadRes.rows[0];
+    if (!l) throw new DomainError('not_found', 404, 'Lead not found.');
+    leadLine =
+      `CRM lead: ${l.first_name} ${l.last_name} (${[l.city, l.state].filter(Boolean).join(', ') || 'location unknown'}). ` +
+      `Stage: ${l.status}. Product interest: ${l.product_interest ?? 'unknown'}.`;
+  }
+
+  const lines: string[] = [`Age: ${input.age}`];
+  if (input.sex) lines.push(`Sex: ${input.sex}`);
+  if (input.state) lines.push(`State: ${String(input.state).toUpperCase()}`);
+  if (input.tobacco) lines.push(`Tobacco use: ${input.tobacco === 'quit' ? 'quit' : input.tobacco === 'yes' ? 'yes' : 'no'}`);
+  if (input.height || input.weight) lines.push(`Height / weight: ${input.height ?? '?'} / ${input.weight ?? '?'}`);
+  if (input.product_type) lines.push(`Product the agent is considering: ${input.product_type}`);
+  if (input.coverage_amount) lines.push(`Coverage amount wanted: ${input.coverage_amount}`);
+  if (input.budget) lines.push(`Monthly budget: ${input.budget}`);
+  if (input.health_conditions) lines.push(`Health conditions: ${input.health_conditions}`);
+  if (input.medications) lines.push(`Medications: ${input.medications}`);
+  if (input.existing_coverage) lines.push(`Existing coverage: ${input.existing_coverage}`);
+  if (input.goal) lines.push(`Client goal: ${input.goal}`);
+  if (input.notes) lines.push(`Agent notes: ${input.notes}`);
+  if (leadLine) lines.push(leadLine);
+  const caseText = lines.join('\n');
+
+  const queryA = [
+    input.state,
+    input.product_type,
+    input.health_conditions,
+    input.goal,
+    'carrier underwriting guidelines eligibility',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const hitsA = await searchKnowledge(client, tenantId, queryA, 4);
+  const hitsB = input.health_conditions || input.medications
+    ? await searchKnowledge(client, tenantId, `${input.health_conditions ?? ''} ${input.medications ?? ''}`, 4)
+    : [];
+  const seen = new Set<string>();
+  const hits = [...hitsA, ...hitsB].filter((h) => {
+    const key = `${h.document_id}:${h.content}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, 6);
+  const sources = formatSources(hits);
+  const kbSection =
+    hits.length > 0
+      ? '\n\nREFERENCE LIBRARY (the ONLY source for carrier names, underwriting rules and product facts):\n' +
+        hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n')
+      : '\n\nREFERENCE LIBRARY: empty for this case. You have no carrier or underwriting facts. Set carrier_options to [] and say what guides to add.';
+
+  const result = await chat(
+    [
+      {
+        role: 'system',
+        content:
+          `${BASE_RULES}\n\nYou help a licensed life insurance agent review ONE client case before an application. ` +
+          'Use ONLY the reference library below for carrier names, underwriting rules, state rules and product details. ' +
+          'Never invent carrier names, rates, approval odds, medical facts or state rules. ' +
+          'If the library does not name carriers or does not cover this profile, return an empty carrier_options list and put the missing guides in missing_info. ' +
+          'Do not give medical advice and do not diagnose. Never promise approval or a rate: say "could fit" or "check with the carrier". ' +
+          'Reply in English unless the client goal or agent notes are clearly in Spanish; then reply in Spanish. ' +
+          'Return ONLY a JSON object with this exact shape: ' +
+          '{"summary": string, "product_fit": string, "carrier_options": [{"carrier": string, "fit": "strong"|"possible"|"check", "why": string, "watch_out": string}], ' +
+          '"health_notes": string[], "missing_info": string[], "next_steps": string[], "compliance_notes": string[]}. ' +
+          'product_fit: 2 to 4 sentences that explain which product types fit this goal and why. ' +
+          'carrier_options: at most 4 carriers, each named in the library only. ' +
+          'health_notes: what the client must disclose and what the agent should verify with the carrier (no medical advice). ' +
+          'missing_info: facts that would sharpen this case, including missing library guides. ' +
+          'next_steps: 3 to 5 concrete actions for the agent. compliance_notes: 1 to 3 short reminders for this case. ' +
+          'Use at most 4 short items per list.' +
+          kbSection,
+      },
+      { role: 'user', content: `CLIENT CASE:\n${caseText}` },
+    ],
+    { temperature: 0.2, maxTokens: 900, modelId: input.model ?? null },
+  );
+
+  let obj: Record<string, unknown> = {};
+  const start = result.text.indexOf('{');
+  const end = result.text.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    try {
+      obj = JSON.parse(result.text.slice(start, end + 1)) as Record<string, unknown>;
+    } catch {
+      obj = {};
+    }
+  }
+  const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const list = (v: unknown, max = 5): string[] =>
+    Array.isArray(v)
+      ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim().slice(0, 400)).slice(0, max)
+      : [];
+  const carrierOptions: CarrierOption[] = [];
+  if (Array.isArray(obj.carrier_options)) {
+    for (const item of obj.carrier_options) {
+      if (carrierOptions.length >= 4) break;
+      if (!item || typeof item !== 'object') continue;
+      const c = item as Record<string, unknown>;
+      const carrier = str(c.carrier, 120);
+      if (!carrier) continue;
+      const fitRaw = str(c.fit, 20).toLowerCase();
+      carrierOptions.push({
+        carrier,
+        fit: fitRaw === 'strong' || fitRaw === 'possible' ? fitRaw : 'check',
+        why: str(c.why, 400),
+        watch_out: str(c.watch_out ?? c.watchOut, 300),
+      });
+    }
+  }
+  const summary = str(obj.summary, 1200) || result.text.trim().slice(0, 1200);
+
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'ai.case_reviewed', $3, $4, $5, $6)`,
+    [
+      tenantId,
+      userId,
+      input.lead_id ? 'lead' : 'user',
+      input.lead_id ?? userId,
+      JSON.stringify({
+        age: input.age,
+        state: input.state ? String(input.state).toUpperCase() : null,
+        product_type: input.product_type ?? null,
+        carriers: carrierOptions.length,
+        sources: sources.length,
+        model_id: result.modelId,
+      }),
+      ip ?? null,
+    ],
+  );
+  return {
+    summary,
+    product_fit: str(obj.product_fit, 1500),
+    carrier_options: carrierOptions,
+    health_notes: list(obj.health_notes),
+    missing_info: list(obj.missing_info),
+    next_steps: list(obj.next_steps),
+    compliance_notes: list(obj.compliance_notes, 3),
     sources,
     model: result.model,
     model_id: result.modelId,

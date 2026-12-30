@@ -114,6 +114,10 @@ export const COACH_SCENARIOS = [
   'final_expense', 'term_life', 'mortgage_protection', 'objection_price', 'objection_no_need',
   'cold_call', 'appointment_setter', 'policy_review', 'term_vs_whole', 'iul_cash_value',
   'retirement_annuity', 'referral_ask', 'health_hesitation', 'follow_up',
+  'objection_spouse', 'objection_trust', 'objection_timing', 'objection_group_coverage',
+  'death_claim_service', 'beneficiary_change', 'lapse_prevention', 'cash_value_loan',
+  'disability_income', 'business_owner_protection', 'single_parent', 'aging_parent_policy',
+  'annuity_vs_cd', 'declined_before',
 ] as const;
 export type CoachScenario = (typeof COACH_SCENARIOS)[number];
 
@@ -181,6 +185,27 @@ export const aiLiveSchema = z.object({
 export type AiLiveInput = z.infer<typeof aiLiveSchema>;
 
 export const inboxSuggestSchema = z.object({ model: aiModelChoiceSchema });
+
+// ---------- AI case assistant: client profile to product and carrier fit ----------
+export const aiCaseSchema = z.object({
+  lead_id: z.string().trim().max(64).optional().nullable(),
+  age: z.number().int().min(18).max(100),
+  sex: z.enum(['male', 'female']).optional().nullable(),
+  state: optionalText(2),
+  tobacco: z.enum(['no', 'yes', 'quit']).optional().nullable(),
+  height: optionalText(20),
+  weight: optionalText(20),
+  health_conditions: optionalText(600),
+  medications: optionalText(400),
+  coverage_amount: optionalText(40),
+  budget: optionalText(40),
+  product_type: z.enum(PRODUCTS).optional().nullable(),
+  existing_coverage: optionalText(300),
+  goal: optionalText(500),
+  notes: optionalText(1200),
+  model: aiModelChoiceSchema,
+});
+export type AiCaseInput = z.infer<typeof aiCaseSchema>;
 
 // ---------- Media Studio ----------
 export const mediaProviderChoice = z.string().trim().max(40).optional().nullable();

@@ -5,6 +5,7 @@ import { buildApp } from '../src/app.js';
 import { client, db, closeDb } from '../src/db.js';
 import { dropAll, runMigrations } from '../src/migrate.js';
 import { hashPassword } from '../src/auth.js';
+import { COACH_SCENARIOS } from '../src/schemas.js';
 
 const TENANT_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const OWNER_EMAIL = 'owner@test.local';
@@ -459,5 +460,122 @@ describe('elite coach: scenarios, rubric scoring and progress', () => {
     expect(other.json().totals.sessions).toBe(0);
     expect(other.json().readiness).toBe('not_ready');
     expect(other.json().drills[0]).toEqual({ scenario: 'cold_call', skill: 'opening', score: null });
+  });
+
+  it('accepts every coach scenario', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ choices: [{ message: { content: 'Tell me more.' } }] })));
+    expect(COACH_SCENARIOS).toHaveLength(28);
+    for (const scenario of COACH_SCENARIOS) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/ai/coach',
+        headers: { cookie },
+        payload: { scenario, message: 'Hello, this is Walter from Aqtively.', history: [] },
+      });
+      expect(res.statusCode, scenario).toBe(200);
+    }
+  });
+});
+
+describe('case assistant', () => {
+  it('reviews a client case against the library and reports carrier options only from it', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    await addDoc({
+      title: 'Carrier Underwriting Guide: Acme Life',
+      source: 'Carrier guide 2026',
+      text:
+        'Acme Life offers final expense whole life coverage for ages 50 to 85 in Florida. ' +
+        'High blood pressure controlled with medicine is usually accepted. ' +
+        'Final expense policies use a short health questionnaire and no medical exam.',
+    });
+    let sentBody: { messages: { role: string; content: string }[] } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        sentBody = JSON.parse(String(init?.body));
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: '62-year-old in Florida with controlled blood pressure.',
+                  product_fit: 'Final expense whole life fits the funeral cost goal.',
+                  carrier_options: [
+                    { carrier: 'Acme Life', fit: 'strong', why: 'Guide accepts controlled blood pressure at ages 50 to 85.', watch_out: 'Confirm state availability.' },
+                  ],
+                  health_notes: ['Ask about all medications and recent hospital visits.'],
+                  missing_info: ['Height and weight'],
+                  next_steps: ['Confirm height and weight', 'Run a carrier check', 'Book the application call'],
+                  compliance_notes: ['Do not promise approval.'],
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/ai/case',
+      headers: { cookie },
+      payload: {
+        age: 62,
+        state: 'fl',
+        tobacco: 'no',
+        health_conditions: 'high blood pressure controlled with medicine',
+        product_type: 'final_expense',
+        coverage_amount: '$15,000',
+        budget: '$70',
+        goal: 'cover funeral costs',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.summary).toContain('62-year-old');
+    expect(body.product_fit).toContain('Final expense');
+    expect(body.carrier_options).toEqual([
+      { carrier: 'Acme Life', fit: 'strong', why: 'Guide accepts controlled blood pressure at ages 50 to 85.', watch_out: 'Confirm state availability.' },
+    ]);
+    expect(body.health_notes).toEqual(['Ask about all medications and recent hospital visits.']);
+    expect(body.missing_info).toEqual(['Height and weight']);
+    expect(body.next_steps).toHaveLength(3);
+    expect(body.compliance_notes).toEqual(['Do not promise approval.']);
+    expect(body.sources).toEqual([{ document_id: expect.any(String), title: 'Carrier Underwriting Guide: Acme Life' }]);
+    expect(body.model).toBe('gpt-4o-mini');
+    expect(sentBody).not.toBeNull();
+    const system = sentBody!.messages[0].content;
+    expect(system).toContain('REFERENCE LIBRARY');
+    expect(system).toContain('ONLY the reference library');
+    expect(system).toContain('carrier_options');
+    const user = sentBody!.messages[1].content;
+    expect(user).toContain('Age: 62');
+    expect(user).toContain('State: FL');
+    expect(user).toContain('high blood pressure');
+
+    const audit = await db.query("select after from audit_events where action = 'ai.case_reviewed'");
+    expect(audit.rowCount).toBe(1);
+    expect(String(audit.rows[0].after)).not.toContain('blood pressure');
+  });
+
+  it('validates input, login and lead ownership', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ choices: [{ message: { content: '{"summary":"OK"}' } }] })));
+
+    expect((await app.inject({ method: 'POST', url: '/api/ai/case', payload: { age: 40 } })).statusCode).toBe(401);
+    expect(
+      (await app.inject({ method: 'POST', url: '/api/ai/case', headers: { cookie }, payload: { age: 17 } })).statusCode,
+    ).toBe(422);
+    expect(
+      (await app.inject({ method: 'POST', url: '/api/ai/case', headers: { cookie }, payload: { age: 40, tobacco: 'maybe' } })).statusCode,
+    ).toBe(422);
+    const missingLead = await app.inject({
+      method: 'POST',
+      url: '/api/ai/case',
+      headers: { cookie },
+      payload: { lead_id: uuid(), age: 40 },
+    });
+    expect(missingLead.statusCode).toBe(404);
   });
 });

@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEv
 import {
   api,
   type AiStatus,
+  type CallLeadItem,
   type CallScore,
+  type CaseReview,
   type CoachProgress,
   type KbDocument,
   type KbSource,
@@ -29,8 +31,36 @@ const SCENARIOS = [
   'referral_ask',
   'health_hesitation',
   'follow_up',
+  'objection_spouse',
+  'objection_trust',
+  'objection_timing',
+  'objection_group_coverage',
+  'death_claim_service',
+  'beneficiary_change',
+  'lapse_prevention',
+  'cash_value_loan',
+  'disability_income',
+  'business_owner_protection',
+  'single_parent',
+  'aging_parent_policy',
+  'annuity_vs_cd',
+  'declined_before',
 ] as const;
 type Scenario = (typeof SCENARIOS)[number];
+
+const PRODUCTS = [
+  'final_expense',
+  'term_life',
+  'iul',
+  'whole_life',
+  'living_benefits',
+  'mortgage_protection',
+  'business_protection',
+  'key_person',
+  'buy_sell',
+  'annuity',
+  'other',
+] as const;
 
 const DIFFICULTIES = ['easy', 'normal', 'hard'] as const;
 type Difficulty = (typeof DIFFICULTIES)[number];
@@ -288,6 +318,254 @@ function ProgressPanel({ onPractice }: { onPractice: (scenario: string) => void 
             ))}
           </ul>
         </>
+      )}
+    </div>
+  );
+}
+
+function CasePanel({ modelChoice }: { modelChoice: string }) {
+  const { t } = useI18n();
+  const [leads, setLeads] = useState<CallLeadItem[]>([]);
+  const [leadId, setLeadId] = useState('');
+  const [age, setAge] = useState('');
+  const [sex, setSex] = useState('');
+  const [stateCode, setStateCode] = useState('');
+  const [tobacco, setTobacco] = useState<'' | 'no' | 'yes' | 'quit'>('');
+  const [height, setHeight] = useState('');
+  const [weight, setWeight] = useState('');
+  const [productType, setProductType] = useState('');
+  const [coverage, setCoverage] = useState('');
+  const [budget, setBudget] = useState('');
+  const [conditions, setConditions] = useState('');
+  const [meds, setMeds] = useState('');
+  const [existing, setExisting] = useState('');
+  const [goal, setGoal] = useState('');
+  const [notes, setNotes] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<CaseReview | null>(null);
+  const resultRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    api.callList().then((r) => setLeads(r.leads)).catch(() => setLeads([]));
+  }, []);
+
+  function pickLead(id: string) {
+    setLeadId(id);
+    const l = leads.find((x) => x.lead_id === id);
+    if (!l) return;
+    if (l.state && !stateCode) setStateCode(l.state);
+    if (l.product_interest && (PRODUCTS as readonly string[]).includes(l.product_interest) && !productType) {
+      setProductType(l.product_interest);
+    }
+  }
+
+  async function run(e: FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    const ageNum = Number(age);
+    if (!Number.isInteger(ageNum) || ageNum < 18 || ageNum > 100) {
+      setError(t('case.ageError'));
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const res = await api.aiCase({
+        lead_id: leadId || null,
+        age: ageNum,
+        sex: sex || null,
+        state: stateCode.trim().toUpperCase() || null,
+        tobacco: tobacco || null,
+        height: height.trim() || null,
+        weight: weight.trim() || null,
+        product_type: productType || null,
+        coverage_amount: coverage.trim() || null,
+        budget: budget.trim() || null,
+        health_conditions: conditions.trim() || null,
+        medications: meds.trim() || null,
+        existing_coverage: existing.trim() || null,
+        goal: goal.trim() || null,
+        notes: notes.trim() || null,
+        model: modelChoice || null,
+      });
+      setResult(res);
+      window.setTimeout(() => resultRef.current?.scrollIntoView({ block: 'start' }), 50);
+    } catch {
+      setError(t('case.error'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="panelpad">
+      <p className="helper" style={{ marginBottom: 10 }}>{t('case.hint')}</p>
+      <form onSubmit={run} className="stack">
+        <div className="grid2">
+          <div className="field">
+            <label htmlFor="case-lead">{t('case.lead')}</label>
+            <select id="case-lead" value={leadId} onChange={(e) => pickLead(e.target.value)}>
+              <option value="">{t('case.noLead')}</option>
+              {leads.map((l) => (
+                <option key={l.lead_id} value={l.lead_id}>
+                  {l.first_name} {l.last_name} · {l.phone_e164 ?? l.state ?? ''}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="case-age">{t('case.age')}</label>
+            <input id="case-age" type="number" min={18} max={100} value={age} onChange={(e) => setAge(e.target.value)} inputMode="numeric" />
+          </div>
+          <div className="field">
+            <label htmlFor="case-sex">{t('case.sex')}</label>
+            <select id="case-sex" value={sex} onChange={(e) => setSex(e.target.value)}>
+              <option value="">{t('case.sex.any')}</option>
+              <option value="male">{t('case.sex.male')}</option>
+              <option value="female">{t('case.sex.female')}</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="case-state">{t('case.state')}</label>
+            <input id="case-state" value={stateCode} onChange={(e) => setStateCode(e.target.value.toUpperCase())} maxLength={2} />
+          </div>
+          <div className="field">
+            <label htmlFor="case-tobacco">{t('case.tobacco')}</label>
+            <select id="case-tobacco" value={tobacco} onChange={(e) => setTobacco(e.target.value as '' | 'no' | 'yes' | 'quit')}>
+              <option value="">{t('case.sex.any')}</option>
+              <option value="no">{t('case.tobacco.no')}</option>
+              <option value="yes">{t('case.tobacco.yes')}</option>
+              <option value="quit">{t('case.tobacco.quit')}</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="case-product">{t('case.product')}</label>
+            <select id="case-product" value={productType} onChange={(e) => setProductType(e.target.value)}>
+              <option value="">{t('case.product.none')}</option>
+              {PRODUCTS.map((p) => (
+                <option key={p} value={p}>{t(`product.${p}`)}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="case-height">{t('case.height')}</label>
+            <input id="case-height" value={height} onChange={(e) => setHeight(e.target.value)} placeholder={t('case.heightPh')} maxLength={20} />
+          </div>
+          <div className="field">
+            <label htmlFor="case-weight">{t('case.weight')}</label>
+            <input id="case-weight" value={weight} onChange={(e) => setWeight(e.target.value)} placeholder={t('case.weightPh')} maxLength={20} />
+          </div>
+          <div className="field">
+            <label htmlFor="case-coverage">{t('case.coverage')}</label>
+            <input id="case-coverage" value={coverage} onChange={(e) => setCoverage(e.target.value)} placeholder={t('case.coveragePh')} maxLength={40} />
+          </div>
+          <div className="field">
+            <label htmlFor="case-budget">{t('case.budget')}</label>
+            <input id="case-budget" value={budget} onChange={(e) => setBudget(e.target.value)} placeholder={t('case.budgetPh')} maxLength={40} />
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor="case-conditions">{t('case.conditions')}</label>
+          <textarea id="case-conditions" value={conditions} onChange={(e) => setConditions(e.target.value)} placeholder={t('case.conditionsPh')} maxLength={600} style={{ minHeight: 58 }} />
+        </div>
+        <div className="grid2">
+          <div className="field">
+            <label htmlFor="case-meds">{t('case.meds')}</label>
+            <textarea id="case-meds" value={meds} onChange={(e) => setMeds(e.target.value)} placeholder={t('case.medsPh')} maxLength={400} style={{ minHeight: 58 }} />
+          </div>
+          <div className="field">
+            <label htmlFor="case-existing">{t('case.existing')}</label>
+            <textarea id="case-existing" value={existing} onChange={(e) => setExisting(e.target.value)} placeholder={t('case.existingPh')} maxLength={300} style={{ minHeight: 58 }} />
+          </div>
+          <div className="field">
+            <label htmlFor="case-goal">{t('case.goal')}</label>
+            <textarea id="case-goal" value={goal} onChange={(e) => setGoal(e.target.value)} placeholder={t('case.goalPh')} maxLength={500} style={{ minHeight: 58 }} />
+          </div>
+          <div className="field">
+            <label htmlFor="case-notes">{t('case.notes')}</label>
+            <textarea id="case-notes" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder={t('case.notesPh')} maxLength={1200} style={{ minHeight: 58 }} />
+          </div>
+        </div>
+        {error && <div className="form-error">{error}</div>}
+        <div className="row">
+          <button type="submit" className="btn primary" disabled={busy || !age.trim()}>
+            {busy ? t('case.running') : t('case.run')}
+          </button>
+        </div>
+      </form>
+
+      {result && (
+        <div ref={resultRef} style={{ marginTop: 16 }}>
+          <div className="scorepanel">
+            <div className="section-title" style={{ marginTop: 0 }}>{t('case.result')}</div>
+            <p style={{ margin: '0 0 8px', fontSize: 14 }}>{result.summary}</p>
+
+            {result.product_fit && (
+              <>
+                <div className="section-title">{t('case.productFit')}</div>
+                <p style={{ margin: '0 0 8px', fontSize: 13 }}>{result.product_fit}</p>
+              </>
+            )}
+
+            <div className="section-title">{t('case.carriers')}</div>
+            {result.carrier_options.length === 0 ? (
+              <p className="helper" style={{ margin: 0 }}>{t('case.noCarriers')}</p>
+            ) : (
+              <div className="stack" style={{ gap: 8 }}>
+                {result.carrier_options.map((c, i) => (
+                  <div key={i} className="scorepanel" style={{ background: 'var(--soft)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'baseline' }}>
+                      <b>{c.carrier}</b>
+                      <span className={`badge ${c.fit === 'strong' ? 'good' : c.fit === 'possible' ? 'mid' : 'low'}`}>
+                        {t(`case.fit.${c.fit}`)}
+                      </span>
+                    </div>
+                    {c.why && <p style={{ margin: '6px 0 0', fontSize: 13 }}>{c.why}</p>}
+                    {c.watch_out && (
+                      <p style={{ margin: '4px 0 0', fontSize: 12 }} className="muted">
+                        {t('case.watchOut')}: {c.watch_out}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {result.health_notes.length > 0 && (
+              <>
+                <div className="section-title">{t('case.healthNotes')}</div>
+                <ul className="steps">{result.health_notes.map((s, i) => <li key={i}>{s}</li>)}</ul>
+              </>
+            )}
+            {result.missing_info.length > 0 && (
+              <>
+                <div className="section-title">{t('case.missing')}</div>
+                <ul className="steps">{result.missing_info.map((s, i) => <li key={i}>{s}</li>)}</ul>
+              </>
+            )}
+            {result.next_steps.length > 0 && (
+              <>
+                <div className="section-title">{t('case.nextSteps')}</div>
+                <ul className="steps">{result.next_steps.map((s, i) => <li key={i}>{s}</li>)}</ul>
+              </>
+            )}
+            {result.compliance_notes.length > 0 && (
+              <>
+                <div className="section-title">{t('case.compliance')}</div>
+                <ul className="steps">{result.compliance_notes.map((s, i) => <li key={i}>{s}</li>)}</ul>
+              </>
+            )}
+            {result.sources.length > 0 && (
+              <>
+                <div className="section-title">{t('case.sources')}</div>
+                <p className="helper" style={{ margin: 0 }}>{result.sources.map((s) => s.title).join(' · ')}</p>
+              </>
+            )}
+            {result.model && <p className="helper" style={{ marginTop: 10 }}>{t('ai.via', { model: result.model })}</p>}
+            <p className="helper" style={{ marginTop: 10 }}>{t('case.disclaimer')}</p>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -556,7 +834,7 @@ function KnowledgePanel() {
 export function CoachPage() {
   const { t, lang } = useI18n();
   const [status, setStatus] = useState<AiStatus | null>(null);
-  const [tab, setTab] = useState<'roleplay' | 'score' | 'progress' | 'study' | 'knowledge'>('roleplay');
+  const [tab, setTab] = useState<'roleplay' | 'score' | 'case' | 'progress' | 'study' | 'knowledge'>('roleplay');
   const [modelChoice, setModelChoice] = useState<string>(() => getAiModel() ?? '');
 
   // Role-play
@@ -784,6 +1062,9 @@ export function CoachPage() {
           <button type="button" className={`tab${tab === 'score' ? ' on' : ''}`} onClick={() => setTab('score')}>
             {t('coach.tab.score')}
           </button>
+          <button type="button" className={`tab${tab === 'case' ? ' on' : ''}`} onClick={() => setTab('case')}>
+            {t('coach.tab.case')}
+          </button>
           <button type="button" className={`tab${tab === 'progress' ? ' on' : ''}`} onClick={() => setTab('progress')}>
             {t('coach.tab.progress')}
           </button>
@@ -966,6 +1247,7 @@ export function CoachPage() {
           </form>
         )}
 
+        {tab === 'case' && <CasePanel modelChoice={modelChoice} />}
         {tab === 'progress' && <ProgressPanel onPractice={practice} />}
         {tab === 'study' && <StudyPanel modelChoice={modelChoice} />}
         {tab === 'knowledge' && <KnowledgePanel />}
