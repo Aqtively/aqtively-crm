@@ -18,7 +18,7 @@ import { DialButton } from './DialButton';
 
 const PRODUCTS = [
   'final_expense', 'term_life', 'iul', 'whole_life', 'living_benefits',
-  'mortgage_protection', 'business_protection', 'key_person', 'buy_sell', 'annuity', 'other',
+  'mortgage_protection', 'business_protection', 'key_person', 'buy_sell', 'annuity', 'will_trust', 'other',
 ] as const;
 
 const HEALTH_CONDITIONS = [

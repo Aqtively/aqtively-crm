@@ -59,6 +59,7 @@ const PRODUCTS = [
   'key_person',
   'buy_sell',
   'annuity',
+  'will_trust',
   'other',
 ] as const;
 

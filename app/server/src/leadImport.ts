@@ -69,6 +69,12 @@ const PRODUCT_ALIASES: Record<string, (typeof PRODUCTS)[number]> = {
   buysellagreement: 'buy_sell',
   annuity: 'annuity',
   annuities: 'annuity',
+  willtrust: 'will_trust',
+  willandtrust: 'will_trust',
+  will: 'will_trust',
+  trust: 'will_trust',
+  livingtrust: 'will_trust',
+  testamento: 'will_trust',
   other: 'other',
 };
 

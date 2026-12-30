@@ -507,6 +507,7 @@ const en: Dict = {
   'product.key_person': 'Key Person',
   'product.buy_sell': 'Buy-Sell',
   'product.annuity': 'Annuity',
+  'product.will_trust': 'Will & Trust',
   'product.other': 'Other',
 
   'source.website_main': 'Website',
@@ -1798,6 +1799,7 @@ const es: Dict = {
   'product.key_person': 'Persona clave',
   'product.buy_sell': 'Compraventa de negocio',
   'product.annuity': 'Anualidad',
+  'product.will_trust': 'Testamento y fideicomiso',
   'product.other': 'Otro',
 
   'source.website_main': 'Sitio web',
