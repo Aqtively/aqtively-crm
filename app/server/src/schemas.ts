@@ -207,6 +207,57 @@ export const aiCaseSchema = z.object({
 });
 export type AiCaseInput = z.infer<typeof aiCaseSchema>;
 
+// ---------- Phase 5: AI voice agents (inbound and outbound calls) ----------
+export const VOICE_CALL_STATUSES = ['ringing', 'in_progress', 'completed', 'failed', 'no_answer', 'voicemail'] as const;
+export type VoiceCallStatus = (typeof VOICE_CALL_STATUSES)[number];
+
+export const voiceTurnSchema = z.object({
+  speaker: z.enum(['agent', 'caller', 'system', 'unknown']).optional(),
+  text: z.string().trim().min(1).max(2000),
+  at: optionalText(40),
+});
+export type VoiceTurn = z.infer<typeof voiceTurnSchema>;
+
+export const voiceEventSchema = z.object({
+  external_id: z.string().trim().min(1).max(200),
+  provider: optionalText(40),
+  direction: z.enum(['inbound', 'outbound']).optional(),
+  status: z.enum(VOICE_CALL_STATUSES).optional(),
+  outcome: z.enum(CALL_OUTCOMES).optional().nullable(),
+  lead_id: optionalText(64),
+  from_number: optionalText(40),
+  to_number: optionalText(40),
+  started_at: z.string().datetime({ offset: true }).optional().nullable(),
+  ended_at: z.string().datetime({ offset: true }).optional().nullable(),
+  duration_seconds: z.number().int().min(0).max(7200).optional().nullable(),
+  transcript: z.union([z.array(voiceTurnSchema).max(400), z.string().max(50000)]).optional(),
+  summary: optionalText(4000),
+  recording_url: optionalText(1000),
+  booking_id: optionalText(64),
+});
+export type VoiceEventInput = z.infer<typeof voiceEventSchema>;
+
+export const voiceAvailabilitySchema = z.object({
+  from: z.string().datetime({ offset: true }).optional().nullable(),
+  to: z.string().datetime({ offset: true }).optional().nullable(),
+  days: z.number().int().min(1).max(31).optional(),
+  timezone: optionalText(80),
+  lead_id: optionalText(64),
+});
+export type VoiceAvailabilityInput = z.infer<typeof voiceAvailabilitySchema>;
+
+export const voiceBookSchema = z.object({
+  start: z.string().datetime({ offset: true }),
+  name: optionalText(120),
+  email: optionalText(320),
+  phone: optionalText(40),
+  timezone: optionalText(80),
+  lead_id: optionalText(64),
+  notes: optionalText(1000),
+  event_title: optionalText(200),
+});
+export type VoiceBookInput = z.infer<typeof voiceBookSchema>;
+
 // ---------- Media Studio ----------
 export const mediaProviderChoice = z.string().trim().max(40).optional().nullable();
 

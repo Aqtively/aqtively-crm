@@ -19,7 +19,7 @@ Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, b
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 47 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video), the knowledge base, study coach, live call copilot and the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant).
+- **Tests:** 47 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering).
 
 ## Phase 2: communications and AI
 
@@ -57,6 +57,17 @@ Two ways to use the CRM on an iPhone:
 
 1. **Home-screen app (ready now, free):** the CRM is a Progressive Web App (`manifest.webmanifest`, service worker `sw.js`, app icons). On iPhone, open `https://crm.aqtively.com` in Safari → Share → **Add to Home Screen**. It opens full-screen with the app icon, and the app shell opens offline. Sign-in and all data need a connection. Updates arrive on the next visit.
 2. **Native app (Capacitor, ready to build on a Mac):** `capacitor.config.ts` and the Xcode project in `app/ios/` wrap the live CRM (`https://crm.aqtively.com`) in a native shell, so cookies, the API and updates work as in the browser. On a Mac with Xcode: `cd app && npm run cap:sync && npm run cap:open`. In Xcode select your iPhone and Run. A free Apple ID installs on your own iPhone for 7 days and must be renewed; the Apple Developer Program (US $99/year) adds TestFlight and the App Store. Android can be added later with `npx cap add android`.
+
+## Phase 6: AI voice agents (inbound and outbound)
+
+CRM side of the phone agents: a call webhook, two booking tools and a **Voice Calls** tab.
+
+- **Call webhook:** `POST /api/voice/events`, header `x-voice-token` (or `Authorization: Bearer <token>`) equal to `VOICE_WEBHOOK_TOKEN`. It stores the call in `voice_calls` (migration `008_voice.sql`): provider, external id, direction, status, outcome, phone numbers, duration, transcript, summary, recording URL and booking id. It finds the lead by `lead_id` or by caller phone, adds an activity on the lead, and moves the stage with the same rules as a manual call log (for example `appointment_set` → Appointment scheduled). A repeat with the same `external_id` updates the same row, so the webhook is safe to retry.
+- **Availability tool:** `POST /api/voice/tools/availability` (same token; body `{ "days": 7 }` or `{ "from", "to" }`). It asks Cal.com API v2 for free slots and removes slots that overlap bookings in the CRM `calendar_bookings` table. Returns ISO start and end times.
+- **Book tool:** `POST /api/voice/tools/book` (same token; body `{ "start", "name", "email", "phone", "lead_id", "notes" }`). It checks the slot is free, creates the booking in Cal.com and stores it in `calendar_bookings` through the normal booking intake, so the lead moves to Appointment scheduled and the booking appears on the Bookings page. It returns `booking_id`, `lead_id`, `start_time`, `end_time` and `meeting_url`. The AI must only offer times from the availability tool and say "booked" only after this call succeeds.
+- **Voice Calls tab (menu: Voice Calls):** call list with type, outcome and duration; detail with summary, transcript, recording link and the linked booking (time, status, join link, Open bookings). `GET /api/voice/calls` and `GET /api/voice/status` need a login. The status route shows which settings are missing and never returns keys. Until the settings exist, the page shows a setup note and an empty list.
+- **Settings:** `VOICE_WEBHOOK_TOKEN`, `VOICE_PROVIDER` (default `dograh`), `CALCOM_API_KEY`, `CALCOM_EVENT_TYPE_ID`, optional `CALCOM_TIMEZONE`, `CALCOM_SLOT_MINUTES`, `CALCOM_API_BASE`, `CALCOM_API_VERSION`. The phone agent (Dograh, Pipecat or other) runs on its own server with a phone provider; the CRM does not place calls itself.
+- **Consent and disclosure:** recordings and transcripts need consent under state law; the agent must disclose that it is an AI assistant, and outbound calls need prior consent. This build stores what the agent sends; it does not screen the Do Not Call list.
 
 ## Quick start (this workspace)
 
@@ -245,6 +256,8 @@ All active API keys work for bookings. No provider allow-list or plan check exis
 | GET | `/api/leads/:id` | Lead, person, attributions, consents, timeline, bookings |
 | POST | `/api/leads/:id/activities` | Add a note (`{ body }`) |
 | GET | `/api/bookings` | Calendar bookings with their leads |
+| GET | `/api/voice/status` | Which voice and calendar settings are set (no keys) |
+| GET | `/api/voice/calls` | AI voice calls with transcript and linked booking |
 | GET | `/api/dashboard` | Counts, stages, source mix |
 | GET | `/api/meta` | States, stages, products |
 | GET | `/api/health` | Health check |

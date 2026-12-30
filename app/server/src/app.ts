@@ -12,7 +12,7 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, kbDocumentSchema, aiStudySchema, aiLiveSchema, aiCaseSchema } from './schemas.js';
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema } from './schemas.js';
 import {
   addNote, createLead, getDashboard, getLeadDetail, listLeads,
 } from './leads.js';
@@ -28,6 +28,7 @@ import {
   mediaStatus, workerAuthorized,
 } from './media.js';
 import { STAGES, PRODUCTS, US_STATES, CONSENT_CHANNELS, CONSENT_PURPOSES } from './constants.js';
+import { ingestVoiceEvent, listVoiceCalls, voiceAuthorized, voiceAvailability, voiceBook, voiceStatus } from './voice.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -472,6 +473,82 @@ export async function buildApp(): Promise<FastifyInstance> {
         logCall(c, config.tenantId, id, parsed.data, user.id, req.ip),
       );
       return reply.code(201).send({ call });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- Phase 5: AI voice agents (webhook and booking tools use a shared token, not a login) ----------
+  const voiceHeaderToken = (req: FastifyRequest): string | null => {
+    const header = req.headers['x-voice-token'];
+    if (typeof header === 'string' && header.trim()) return header.trim();
+    const auth = req.headers.authorization;
+    if (typeof auth === 'string' && /^bearer\s+/i.test(auth)) return auth.replace(/^bearer\s+/i, '').trim() || null;
+    return null;
+  };
+  const voiceGate = (req: FastifyRequest, reply: FastifyReply): boolean => {
+    if (!voiceStatus().webhook_configured) {
+      reply.code(503).send({ error: 'voice_not_configured' });
+      return false;
+    }
+    if (!voiceAuthorized(voiceHeaderToken(req))) {
+      reply.code(401).send({ error: 'voice_unauthorized' });
+      return false;
+    }
+    return true;
+  };
+
+  app.get('/api/voice/status', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return voiceStatus();
+  });
+
+  app.get('/api/voice/calls', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const calls = await withTenant(config.tenantId, (c) => listVoiceCalls(c, config.tenantId));
+    return { calls };
+  });
+
+  app.post('/api/voice/events', async (req, reply) => {
+    if (!voiceGate(req, reply)) return;
+    const parsed = voiceEventSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => ingestVoiceEvent(c, config.tenantId, parsed.data, { ip: req.ip }));
+      return reply.code(result.duplicate ? 200 : 201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/voice/tools/availability', async (req, reply) => {
+    if (!voiceGate(req, reply)) return;
+    const parsed = voiceAvailabilitySchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => voiceAvailability(c, config.tenantId, parsed.data));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/voice/tools/book', async (req, reply) => {
+    if (!voiceGate(req, reply)) return;
+    const parsed = voiceBookSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) =>
+        voiceBook(c, config.tenantId, parsed.data, {
+          ip: req.ip,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        }),
+      );
+      return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;

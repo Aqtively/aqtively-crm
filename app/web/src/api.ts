@@ -490,6 +490,52 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
+export interface VoiceTurn {
+  speaker: 'agent' | 'caller' | 'system' | 'unknown';
+  text: string;
+  at?: string | null;
+}
+
+export interface VoiceCallItem {
+  id: string;
+  provider: string;
+  external_id: string;
+  direction: 'inbound' | 'outbound';
+  status: string;
+  outcome: CallOutcome | null;
+  lead_id: string | null;
+  from_number: string | null;
+  to_number: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  duration_seconds: number | null;
+  transcript: VoiceTurn[];
+  summary: string | null;
+  recording_url: string | null;
+  booking_id: string | null;
+  created_at: string;
+  first_name: string | null;
+  last_name: string | null;
+  email: string | null;
+  phone_e164: string | null;
+  booking_start: string | null;
+  booking_end: string | null;
+  booking_status: string | null;
+  booking_title: string | null;
+  booking_meeting_url: string | null;
+}
+
+export interface VoiceStatus {
+  webhook_configured: boolean;
+  calendar_configured: boolean;
+  provider: string;
+  timezone: string;
+  slot_minutes: number;
+  webhook_path: string;
+  tools: { availability_path: string; book_path: string };
+  env: { webhook: string; calendar: string[] };
+}
+
 export const api = {
   me: () => request<{ user: SessionUser }>('/api/auth/me'),
   login: (email: string, password: string) =>
@@ -633,4 +679,6 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   mediaJobMediaUrl: (id: string) => `/api/media/jobs/${id}/media`,
+  voiceStatus: () => request<VoiceStatus>('/api/voice/status'),
+  voiceCalls: () => request<{ calls: VoiceCallItem[] }>('/api/voice/calls'),
 };
