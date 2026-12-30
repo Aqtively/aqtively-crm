@@ -12,6 +12,7 @@ import { useI18n } from '../i18nContext';
 import { NewLeadModal } from '../components/NewLeadModal';
 import { ImportLeadsModal } from '../components/ImportLeadsModal';
 import { MessageComposerModal } from '../components/MessageComposerModal';
+import { DIAL_PROVIDERS, dialHref, getDialProvider, prettyPhone, setDialProvider, type DialProvider } from '../dial';
 
 const TABS = ['all', 'new', 'hot', 'followup', 'appointment'] as const;
 const STAGE_KEYS = [
@@ -88,6 +89,7 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkChannel, setBulkChannel] = useState<MessageChannel | null>(null);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [dialer, setDialer] = useState<DialProvider>(() => getDialProvider());
 
   // A new search always returns to the lead list.
   useEffect(() => {
@@ -226,7 +228,23 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
               {t(`leads.tabs.${tb}`)}
             </button>
           ))}
-          <span style={{ marginLeft: 'auto', color: 'var(--muted)', fontSize: 11.5 }}>{t('leads.sorted')}</span>
+          <label className="dialpick">
+            <span>{t('leads.dialFrom')}</span>
+            <select
+              value={dialer}
+              aria-label={t('leads.dialFrom')}
+              onChange={(e) => {
+                const p = e.target.value as DialProvider;
+                setDialer(p);
+                setDialProvider(p);
+              }}
+            >
+              {DIAL_PROVIDERS.map((p) => (
+                <option key={p.id} value={p.id}>{p.label}</option>
+              ))}
+            </select>
+          </label>
+          <span style={{ color: 'var(--muted)', fontSize: 11.5 }}>{t('leads.sorted')}</span>
         </div>
 
         {selected.size > 0 && (
@@ -281,6 +299,7 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
                     />
                   </th>
                   <th>{t('leads.table.prospect')}</th>
+                  <th>{t('leads.table.phone')}</th>
                   <th>{t('leads.table.source')}</th>
                   <th>{t('leads.table.interest')}</th>
                   <th>{t('leads.table.stage')}</th>
@@ -331,6 +350,27 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
                           </span>
                         </div>
                       </div>
+                    </td>
+                    <td onClick={(e) => e.stopPropagation()}>
+                      {l.phone_e164 ? (
+                        l.do_not_contact || l.dnc ? (
+                          <span className="phonelink off" title={t('leads.dialBlocked')}>{prettyPhone(l.phone_e164)}</span>
+                        ) : (
+                          <a
+                            className="phonelink"
+                            href={dialHref(l.phone_e164, dialer)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={t('leads.dial')}
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => e.stopPropagation()}
+                          >
+                            {prettyPhone(l.phone_e164)}
+                          </a>
+                        )
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
                     </td>
                     <td>
                       {sourceLabel(l.source_key, l.source_label)}
@@ -747,7 +787,23 @@ function LeadRecord({
                   <dl className="kv">
                     <dt>{t('detail.phone')}</dt>
                     <dd>
-                      {lead.phone_e164 ?? <span className="muted">{t('leads.noPhone')}</span>}
+                      {lead.phone_e164 ? (
+                        lead.do_not_contact || lead.dnc ? (
+                          <span className="phonelink off" title={t('leads.dialBlocked')}>{prettyPhone(lead.phone_e164)}</span>
+                        ) : (
+                          <a
+                            className="phonelink"
+                            href={dialHref(lead.phone_e164, getDialProvider())}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={t('leads.dial')}
+                          >
+                            {prettyPhone(lead.phone_e164)}
+                          </a>
+                        )
+                      ) : (
+                        <span className="muted">{t('leads.noPhone')}</span>
+                      )}
                       {lead.phone_e164 && (
                         <span className="muted" style={{ fontWeight: 400 }}>
                           {' '}· {t(`contact.${lead.phone_type === 'home' ? 'home' : lead.phone_type === 'work' ? 'work' : 'mobile'}`)}

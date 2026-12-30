@@ -18,6 +18,7 @@ export interface LeadListItem {
   first_seen_at: string;
   last_contacted_at: string | null;
   do_not_contact: boolean;
+  dnc?: boolean | number;
   person_id: string;
   first_name: string;
   last_name: string;

@@ -146,6 +146,14 @@ The CRM keeps mailboxes, the warm-up ramp, campaigns, the send queue and the sup
 - **Deleted record:** opening an old link to a deleted lead returns `404`. In a referral lead, the name of a deleted referrer still shows, but the link to open it is hidden.
 - **Endpoints:** `DELETE /api/leads/:id`, `POST /api/leads/bulk-delete` (`{ "lead_ids": ["..."] }`, up to 500 ids) returns `{ deleted, not_found }`. Table change: migration `014_lead_delete.sql`.
 
+## Phase 10: click to dial from the leads list
+
+- **Phone column:** the Leads table shows each lead's phone number as a link (US numbers as `(415) 555-0100`). Click the number to start a call.
+- **Dial from:** the tab bar of the Leads page has a **Dial from** picker. **Google Voice** (default) opens `https://voice.google.com/u/0/calls?a=nc,%2B1...` in a new tab, so Google Voice rings your phones. **Phone app** uses a `tel:` link and opens the dialer of the device. The choice is saved in the browser.
+- **DNC:** if the lead is marked Do Not Contact or has the person DNC flag, the number shows crossed out and is not a link. Calls stay blocked.
+- **No call log:** click to dial only starts the call in the provider. It does not log a call in the CRM. The lead record shows the same clickable phone number.
+- **More providers:** the link builder is `app/web/src/dial.ts` (`dialHref`). A new provider (for example a CRM softphone or Twilio) is one more option there.
+
 ## Quick start (this workspace)
 
 Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.

@@ -407,7 +407,7 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
     select l.id, l.status, l.score, l.product_interest, l.next_step_label, l.next_step_at,
            l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.person_id,
            l.referred_by_lead_id,
-           p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.contact_type,
+           p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.contact_type, p.dnc,
            c.name as company_name,
            trim(coalesce(rp.first_name, '') || ' ' || coalesce(rp.last_name, '')) as referred_by_name,
            ls.label as source_label, ls.source_key as source_key, ls.channel as source_channel,
