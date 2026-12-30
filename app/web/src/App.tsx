@@ -30,6 +30,21 @@ const NAV_ITEMS: NavItem[] = [
 
 const NAV_ORDER_KEY = 'aqtively_nav_order';
 const SIDE_KEY = 'aqtively_side_open';
+const DIM_KEY = 'aqtively_dim';
+
+function loadDim(): boolean {
+  try {
+    const saved = localStorage.getItem(DIM_KEY);
+    if (saved === '0' || saved === '1') return saved === '1';
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
+function applyDim(on: boolean): void {
+  document.documentElement.classList.toggle('dim', on);
+}
 
 function loadOrder(): string[] {
   const known = NAV_ITEMS.map((i) => i.id);
@@ -87,7 +102,7 @@ function BrandMark() {
   );
 }
 
-function LoginPage({ onLogin }: { onLogin: (user: SessionUser) => void }) {
+function LoginPage({ onLogin, dim, onToggleDim }: { onLogin: (user: SessionUser) => void; dim: boolean; onToggleDim: () => void }) {
   const { t, setLang } = useI18n();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -130,7 +145,16 @@ function LoginPage({ onLogin }: { onLogin: (user: SessionUser) => void }) {
         <div className="foot">{t('app.demoBadge')}</div>
       </div>
       <div className="login-side">
-        <div className="login-top">
+        <div className="login-top" style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, alignItems: 'center' }}>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={onToggleDim}
+            aria-pressed={dim}
+            title={t(dim ? 'top.bright' : 'top.dim')}
+          >
+            ◐
+          </button>
           <LanguageSwitch />
         </div>
         <div className="login-box">
@@ -194,7 +218,7 @@ function SoonPage({ onBack }: { onBack: () => void }) {
   );
 }
 
-function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) {
+function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogout: () => void; dim: boolean; onToggleDim: () => void }) {
   const { t, lang } = useI18n();
   const [view, setView] = useState<View>('leads');
   const [query, setQuery] = useState('');
@@ -343,6 +367,15 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
             />
           </div>
           <div className="spacer" />
+          <button
+            type="button"
+            className="btn sm"
+            onClick={onToggleDim}
+            aria-pressed={dim}
+            title={t(dim ? 'top.bright' : 'top.dim')}
+          >
+            ◐
+          </button>
           <LanguageSwitch />
           <button
             type="button"
@@ -370,6 +403,16 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
 
 export function App() {
   const [user, setUser] = useState<SessionUser | null | undefined>(undefined);
+  const [dim, setDim] = useState(loadDim);
+
+  useEffect(() => {
+    applyDim(dim);
+    try {
+      localStorage.setItem(DIM_KEY, dim ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [dim]);
 
   useEffect(() => {
     api
@@ -382,11 +425,13 @@ export function App() {
     return <div className="boot">…</div>;
   }
   if (!user) {
-    return <LoginPage onLogin={setUser} />;
+    return <LoginPage onLogin={setUser} dim={dim} onToggleDim={() => setDim((d) => !d)} />;
   }
   return (
     <Shell
       user={user}
+      dim={dim}
+      onToggleDim={() => setDim((d) => !d)}
       onLogout={async () => {
         try {
           await api.logout();
