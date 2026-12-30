@@ -10,6 +10,7 @@
     "db:copy": "tsx server/scripts/copy-to-turso.ts",
     "migrate": "tsx server/src/migrate.ts",
     "seed": "tsx server/src/seed.ts",
+    "kb:seed": "tsx server/scripts/kb-seed.ts",
     "dev": "tsx server/src/server.ts",
     "dev:web": "vite --config web/vite.config.ts",
     "build": "vite build --config web/vite.config.ts",
