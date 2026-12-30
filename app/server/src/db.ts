@@ -14,8 +14,8 @@ export interface Db {
 
 type Executor = Client | Transaction;
 
-const JSON_COLUMNS = new Set(['score_reasons', 'source_detail', 'metadata', 'raw_payload', 'evidence', 'before', 'after']);
-const BOOLEAN_COLUMNS = new Set(['do_not_contact', 'is_active', 'verified']);
+const JSON_COLUMNS = new Set(['score_reasons', 'source_detail', 'metadata', 'raw_payload', 'evidence', 'before', 'after', 'input_json']);
+const BOOLEAN_COLUMNS = new Set(['do_not_contact', 'is_active', 'verified', 'consent_confirmed']);
 
 function prepValue(v: unknown): unknown {
   if (v === undefined || v === null) return null;

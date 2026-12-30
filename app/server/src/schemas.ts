@@ -145,3 +145,32 @@ export const aiScoreSchema = z.object({
 export type AiScoreInput = z.infer<typeof aiScoreSchema>;
 
 export const inboxSuggestSchema = z.object({ model: aiModelChoiceSchema });
+
+// ---------- Media Studio ----------
+export const mediaProviderChoice = z.string().trim().max(40).optional().nullable();
+
+export const mediaVoiceCloneSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  consent: z.literal(true),
+  sample_mime: z.string().trim().min(3).max(60),
+  sample_audio: z.string().min(10).max(12_000_000),
+  provider: mediaProviderChoice,
+});
+export type MediaVoiceCloneInput = z.infer<typeof mediaVoiceCloneSchema>;
+
+export const mediaSpeechSchema = z.object({
+  voice_id: z.string().trim().min(1).max(64),
+  text: z.string().trim().min(1).max(2000),
+  provider: mediaProviderChoice,
+});
+export type MediaSpeechInput = z.infer<typeof mediaSpeechSchema>;
+
+export const mediaWorkerClaimSchema = z.object({ worker_id: z.string().trim().max(80).optional() });
+
+export const mediaWorkerCompleteSchema = z.object({
+  output_mime: z.string().trim().max(60).optional().nullable(),
+  output_audio: z.string().max(12_000_000).optional().nullable(),
+  model_voice_id: z.string().trim().max(200).optional().nullable(),
+});
+
+export const mediaWorkerFailSchema = z.object({ error: z.string().trim().min(1).max(500) });

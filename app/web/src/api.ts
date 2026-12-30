@@ -249,6 +249,47 @@ export interface CallScore {
   model_id?: string;
 }
 
+export interface MediaProviderInfo {
+  key: string;
+  label: string;
+  kinds: string[];
+  configured: boolean;
+}
+
+export interface MediaStatus {
+  providers: MediaProviderInfo[];
+  planned: { key: string; label: string; kinds: string[] }[];
+  jobs: Record<string, number>;
+  voices: Record<string, number>;
+}
+
+export interface MediaVoice {
+  id: string;
+  name: string;
+  provider: string;
+  status: 'pending' | 'ready' | 'failed';
+  model_voice_id: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MediaJob {
+  id: string;
+  kind: 'voice_clone' | 'speech';
+  status: 'queued' | 'running' | 'done' | 'failed' | 'canceled';
+  provider: string;
+  voice_id: string | null;
+  voice_name: string | null;
+  input_text: string | null;
+  error: string | null;
+  attempts: number;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  has_output: boolean;
+}
+
 export interface ConversationListItem {
   id: string;
   channel: string;
@@ -420,4 +461,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  mediaStatus: () => request<MediaStatus>('/api/media/status'),
+  mediaVoices: () => request<{ voices: MediaVoice[] }>('/api/media/voices'),
+  createVoiceClone: (payload: { name: string; consent: true; sample_mime: string; sample_audio: string }) =>
+    request<{ voice: MediaVoice; job: MediaJob }>('/api/media/voices', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  mediaJobs: () => request<{ jobs: MediaJob[] }>('/api/media/jobs'),
+  createSpeech: (payload: { voice_id: string; text: string }) =>
+    request<{ job: MediaJob }>('/api/media/jobs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  mediaJobAudioUrl: (id: string) => `/api/media/jobs/${id}/audio`,
 };

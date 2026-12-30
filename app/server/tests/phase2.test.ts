@@ -358,6 +358,17 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
     process.env.GROQ_API_KEY = 'groq-key';
     let openrouterLimited = false;
     const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/api/v1/models')) {
+        // Live OpenRouter model list: only free text models become defaults, paid and image models are skipped.
+        return jsonResponse({
+          data: [
+            { id: 'vendor/one:free', name: 'Vendor One (free)', architecture: { output_modalities: ['text'] } },
+            { id: 'vendor/two:free', name: 'Vendor Two (free)', architecture: { output_modalities: ['text'] } },
+            { id: 'vendor/paid', name: 'Vendor Paid', architecture: { output_modalities: ['text'] } },
+            { id: 'vendor/image:free', name: 'Image only', architecture: { output_modalities: ['image'] } },
+          ],
+        });
+      }
       if (String(url).includes('openrouter.ai')) {
         if (openrouterLimited) return jsonResponse({ error: { message: 'rate limit' } }, 429);
         return jsonResponse({ choices: [{ message: { content: 'From OpenRouter' } }] });
@@ -368,8 +379,13 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
 
     const status = await app.inject({ method: 'GET', url: '/api/ai/status', headers: { cookie } });
     expect(status.json().configured).toBe(true);
-    expect(status.json().free_count).toBe(8);
-    expect(status.json().models.some((m: { provider: string; free: boolean }) => m.provider === 'openrouter' && m.free)).toBe(true);
+    expect(status.json().free_count).toBe(4);
+    const ids = (status.json().models as { id: string; free: boolean }[]).map((m) => m.id);
+    expect(ids).toContain('openrouter:vendor/one:free');
+    expect(ids).toContain('openrouter:vendor/two:free');
+    expect(ids).not.toContain('openrouter:vendor/paid');
+    expect(ids).not.toContain('openrouter:vendor/image:free');
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith('/api/v1/models'))).toBe(true);
     const nextBefore = status.json().model as string;
 
     const ask = () =>
@@ -395,7 +411,7 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
       method: 'POST',
       url: '/api/ai/assistant',
       headers: { cookie },
-      payload: { question: 'How many leads?', model: 'openrouter:openai/gpt-oss-20b:free' },
+      payload: { question: 'How many leads?', model: 'openrouter:vendor/two:free' },
     });
     expect(pinned.statusCode).toBe(200);
     expect(String(pinned.json().model_id)).toMatch(/^groq:/);

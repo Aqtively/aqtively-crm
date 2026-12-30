@@ -9,7 +9,7 @@ import { callHistory } from './calls.js';
  * one fails, times out, or hits its free limit (HTTP 429 / 402 / 403).
  *
  * Free-tier keys (add any; more keys = more free models in the rotation):
- *   OPENROUTER_API_KEY  free models on OpenRouter (ChatGPT-OSS, DeepSeek, Qwen, Llama, Mistral)
+ *   OPENROUTER_API_KEY  free models on OpenRouter (the live free list loads automatically)
  *   GROQ_API_KEY        free tier on Groq
  *   GEMINI_API_KEY      free tier on Google Gemini
  * Optional paid keys (selectable in the model picker, not in the free rotation):
@@ -59,6 +59,54 @@ interface ModelEntry {
   provider: ProviderDef;
 }
 
+// Fallback free models for OpenRouter, used only when the live model list cannot be loaded.
+const OPENROUTER_FALLBACK: ModelSpec[] = [
+  { model: 'z-ai/glm-5.3:free', label: 'GLM 5.3 (free)', free: true },
+  { model: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (free)', free: true },
+  { model: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (free)', free: true },
+  { model: 'prime-intellect/intellect-4:free', label: 'INTELLECT-4 (free)', free: true },
+  { model: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning (free)', free: true },
+  { model: 'recursive/flint-v1.1:free', label: 'Flint 1.1 (free)', free: true },
+];
+
+const OPENROUTER_TTL_MS = 60 * 60 * 1000;
+const OPENROUTER_RETRY_MS = 5 * 60 * 1000;
+let openRouterCache: { at: number; models: ModelSpec[] } | null = null;
+
+/**
+ * Load the live free text models from the public OpenRouter model list, so the
+ * defaults cannot go stale. Cached for one hour; on failure, retries in 5 minutes
+ * using the last good list or the fallback list.
+ */
+async function openRouterFreeModels(): Promise<ModelSpec[]> {
+  if (openRouterCache && Date.now() - openRouterCache.at < OPENROUTER_TTL_MS) return openRouterCache.models;
+  try {
+    const res = await fetch('https://openrouter.ai/api/v1/models', {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (!res.ok) throw new Error(`http_${res.status}`);
+    const data = (await res.json()) as {
+      data?: { id?: string; name?: string; architecture?: { output_modalities?: string[] } }[];
+    };
+    const models: ModelSpec[] = (data.data ?? [])
+      .filter((m) => {
+        if (typeof m.id !== 'string' || !m.id.endsWith(':free') || m.id.startsWith('~')) return false;
+        const out = m.architecture?.output_modalities;
+        return Array.isArray(out) ? out.includes('text') : true;
+      })
+      .slice(0, 10)
+      .map((m) => ({ model: m.id as string, label: (m.name ?? (m.id as string)).trim(), free: true }));
+    if (models.length === 0) throw new Error('empty_catalog');
+    openRouterCache = { at: Date.now(), models };
+    return models;
+  } catch {
+    const fallback = openRouterCache?.models ?? OPENROUTER_FALLBACK;
+    openRouterCache = { at: Date.now() - (OPENROUTER_TTL_MS - OPENROUTER_RETRY_MS), models: fallback };
+    return fallback;
+  }
+}
+
 function env(name: string): string {
   return (process.env[name] ?? '').trim();
 }
@@ -80,31 +128,23 @@ function prettyModel(provider: string, model: string): string {
 }
 
 /** Build the list of configured providers from env at call time. */
-function configuredProviders(): ProviderDef[] {
+async function configuredProviders(): Promise<ProviderDef[]> {
   const out: ProviderDef[] = [];
 
   const openrouterKey = env('OPENROUTER_API_KEY');
   if (openrouterKey) {
     const custom = envModels('OPENROUTER_MODELS');
-    // Free model names on OpenRouter change often. Checked live 2026-12-30 against /api/v1/models.
-    // Set OPENROUTER_MODELS to use other or newer free models.
-    const defaults: ModelSpec[] = [
-      { model: 'z-ai/glm-5.3:free', label: 'GLM 5.3 (free)', free: true },
-      { model: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (free)', free: true },
-      { model: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (free)', free: true },
-      { model: 'prime-intellect/intellect-4:free', label: 'INTELLECT-4 (free)', free: true },
-      { model: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning (free)', free: true },
-      { model: 'recursive/flint-v1.1:free', label: 'Flint 1.1 (free)', free: true },
-    ];
+    // Without OPENROUTER_MODELS, load the live free model list automatically.
+    const models: ModelSpec[] = custom
+      ? custom.map((m) => ({ model: m, label: prettyModel('OpenRouter', m), free: m.endsWith(':free') }))
+      : await openRouterFreeModels();
     out.push({
       key: 'openrouter',
       label: 'OpenRouter',
       baseUrl: 'https://openrouter.ai/api/v1',
       apiKey: openrouterKey,
       kind: 'openai',
-      models: custom
-        ? custom.map((m) => ({ model: m, label: m.endsWith(':free') ? `${prettyModel('OpenRouter', m)} · free`.replace(' · free', '') : prettyModel('OpenRouter', m), free: m.endsWith(':free') }))
-        : defaults,
+      models,
     });
   }
 
@@ -193,9 +233,9 @@ function configuredProviders(): ProviderDef[] {
   return out;
 }
 
-function catalog(): ModelEntry[] {
+async function catalog(): Promise<ModelEntry[]> {
   const out: ModelEntry[] = [];
-  for (const p of configuredProviders()) {
+  for (const p of await configuredProviders()) {
     for (const spec of p.models) {
       out.push({
         provider: p,
@@ -222,8 +262,8 @@ function nextModelLabel(entries: ModelEntry[]): string | null {
   return pool.length > 0 ? pool[cursor % pool.length].info.label : null;
 }
 
-export function aiStatus(): AiStatus {
-  const entries = catalog();
+export async function aiStatus(): Promise<AiStatus> {
+  const entries = await catalog();
   const models = entries.map((e) => e.info);
   return {
     configured: models.length > 0,
@@ -331,7 +371,7 @@ async function callAnthropic(
 }
 
 async function chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<ChatResult> {
-  const entries = catalog();
+  const entries = await catalog();
   if (entries.length === 0) {
     throw new DomainError('ai_not_configured', 503, 'Add a free AI key to turn on AI.');
   }

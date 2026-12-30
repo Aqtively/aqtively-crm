@@ -50,3 +50,6 @@ services:
         sync: false
       - key: AI_MODEL
         value: gpt-4o-mini
+      # Optional: Media Studio voice worker. Same value as CRM_WORKER_TOKEN on the worker machine.
+      - key: MEDIA_WORKER_TOKEN
+        sync: false

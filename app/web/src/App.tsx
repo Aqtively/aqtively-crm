@@ -12,8 +12,9 @@ import { CallsPage } from './pages/CallsPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { AssistantPage } from './pages/AssistantPage';
 import { CoachPage } from './pages/CoachPage';
+import { MediaStudioPage } from './pages/MediaStudioPage';
 
-type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'calls' | 'assistant' | 'coach' | 'reports' | 'settings' | 'soon';
+type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'calls' | 'assistant' | 'coach' | 'media' | 'reports' | 'settings' | 'soon';
 
 type NavItem = { id: string; view: View; key: string; ic: string; later?: boolean };
 
@@ -27,6 +28,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'calls', view: 'calls', key: 'nav.calls', ic: '✆' },
   { id: 'assistant', view: 'assistant', key: 'nav.assistant', ic: '✦' },
   { id: 'coach', view: 'coach', key: 'nav.coach', ic: '◎' },
+  { id: 'media', view: 'media', key: 'nav.media', ic: '▶' },
   { id: 'reports', view: 'reports', key: 'nav.reports', ic: '▦' },
   { id: 'applications', view: 'soon', key: 'nav.applications', ic: '▢', later: true },
   { id: 'policies', view: 'soon', key: 'nav.policies', ic: '★', later: true },
@@ -403,6 +405,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           {view === 'calls' && <CallsPage />}
           {view === 'assistant' && <AssistantPage />}
           {view === 'coach' && <CoachPage />}
+          {view === 'media' && <MediaStudioPage />}
           {view === 'reports' && <ReportsPage />}
           {view === 'settings' && <SettingsPage />}
           {view === 'soon' && <SoonPage onBack={() => setView('leads')} />}

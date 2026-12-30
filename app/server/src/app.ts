@@ -12,7 +12,7 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema } from './schemas.js';
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema } from './schemas.js';
 import {
   addNote, createLead, getDashboard, getLeadDetail, listLeads,
 } from './leads.js';
@@ -22,6 +22,10 @@ import { agentReply, getConversation, listConversations, startChat, visitorMessa
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
 import { aiStatus, assistantAsk, coachReply, scoreCall, suggestReply } from './ai.js';
+import {
+  claimJob, completeJob, createSpeechJob, createVoiceClone, failJob, getJob, getJobAudio, listJobs, listVoices, mediaStatus,
+  workerAuthorized,
+} from './media.js';
 import { STAGES, PRODUCTS, US_STATES, CONSENT_CHANNELS, CONSENT_PURPOSES } from './constants.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -484,7 +488,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/ai/status', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return aiStatus();
+    return await aiStatus();
   });
 
   app.post('/api/ai/assistant', async (req, reply) => {
@@ -547,6 +551,122 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
+  // ---------- Phase 3: Media Studio (voice clone, speech, job queue, provider router) ----------
+  app.get('/api/media/status', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => mediaStatus(c, config.tenantId));
+  });
+
+  app.get('/api/media/voices', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const voices = await withTenant(config.tenantId, (c) => listVoices(c, config.tenantId));
+    return { voices };
+  });
+
+  app.post('/api/media/voices', { bodyLimit: 12 * 1024 * 1024 }, async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = mediaVoiceCloneSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => createVoiceClone(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.get('/api/media/jobs', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const jobs = await withTenant(config.tenantId, (c) => listJobs(c, config.tenantId));
+    return { jobs };
+  });
+
+  app.post('/api/media/jobs', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = mediaSpeechSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => createSpeechJob(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.get('/api/media/jobs/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => getJob(c, config.tenantId, id));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.get('/api/media/jobs/:id/audio', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const audio = await withTenant(config.tenantId, (c) => getJobAudio(c, config.tenantId, id));
+      reply.header('Content-Type', audio.mime);
+      reply.header('Content-Disposition', `inline; filename="aqtively-${id}.audio"`);
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.send(audio.buffer);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Worker endpoints: token auth (x-worker-token), no user login.
+  app.post('/api/media/worker/claim', async (req, reply) => {
+    if (!workerAuthorized(req.headers['x-worker-token'])) return reply.code(401).send({ error: 'worker_unauthorized' });
+    const parsed = mediaWorkerClaimSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const job = await claimJob(parsed.data.worker_id || 'worker');
+    return { job };
+  });
+
+  app.post('/api/media/worker/jobs/:id/complete', { bodyLimit: 12 * 1024 * 1024 }, async (req, reply) => {
+    if (!workerAuthorized(req.headers['x-worker-token'])) return reply.code(401).send({ error: 'worker_unauthorized' });
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = mediaWorkerCompleteSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await completeJob(id, parsed.data);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/media/worker/jobs/:id/fail', async (req, reply) => {
+    if (!workerAuthorized(req.headers['x-worker-token'])) return reply.code(401).send({ error: 'worker_unauthorized' });
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = mediaWorkerFailSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await failJob(id, parsed.data.error);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
   // ---------- leads, bookings, settings ----------
 
   app.get('/api/leads', async (req, reply) => {
@@ -597,7 +717,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       lead_ingest_path: '/api/v1/ingest/leads',
       calendar_booking_path: '/api/v1/calendar/bookings',
       chat_widget_path: '/aqtively-chat.js',
-      ai: aiStatus(),
+      ai: await aiStatus(),
     };
   });
 
