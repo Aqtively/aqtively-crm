@@ -459,6 +459,9 @@ function LeadRecord({
   // Delete lead (owner and admin only)
   const [deleteOpen, setDeleteOpen] = useState(false);
 
+  // Expanded card (contact record or notes) shown large over the page
+  const [expanded, setExpanded] = useState<'contact' | 'notes' | null>(null);
+
   useEffect(() => {
     api
       .me()
@@ -497,8 +500,19 @@ function LeadRecord({
     setEditingNext(false);
     setRefOpen(false);
     setDeleteOpen(false);
+    setExpanded(null);
     setStageError(false);
   }, [leadId]);
+
+  // Escape closes the expanded card.
+  useEffect(() => {
+    if (!expanded) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExpanded(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [expanded]);
 
   const productLabel = (key: string | null) => (key ? t(`product.${key}`) : '—');
   const sourceLabel = (key: string, fallback: string) => {
@@ -719,11 +733,17 @@ function LeadRecord({
             </div>
           </div>
 
+          {expanded && <div className="expand-back" onClick={() => setExpanded(null)} />}
           <div className="record">
             <div className="record-main stack">
-              <div className="panel">
+              <div className={`panel${expanded === 'contact' ? ' panel-expanded' : ''}`}>
                 <div className="sec">
-                  <h3>{t('detail.contact')}</h3>
+                  <div className="sec-head">
+                    <h3>{t('detail.contact')}</h3>
+                    <button type="button" className="linkbtn" onClick={() => setExpanded(expanded === 'contact' ? null : 'contact')}>
+                      {expanded === 'contact' ? t('record.collapse') : t('record.expand')}
+                    </button>
+                  </div>
                   <dl className="kv">
                     <dt>{t('detail.phone')}</dt>
                     <dd>
@@ -886,10 +906,15 @@ function LeadRecord({
             </div>
 
             <aside className="record-side stack">
-              <section className="panel notescard" aria-label={t('record.notes')}>
+              <section className={`panel notescard${expanded === 'notes' ? ' panel-expanded' : ''}`} aria-label={t('record.notes')}>
                 <div className="notehead">
                   <h3>{t('record.notes')}</h3>
-                  <span className="notecount">{notes.length}</span>
+                  <div className="notehead-tools">
+                    <span className="notecount">{notes.length}</span>
+                    <button type="button" className="linkbtn" onClick={() => setExpanded(expanded === 'notes' ? null : 'notes')}>
+                      {expanded === 'notes' ? t('record.collapse') : t('record.expand')}
+                    </button>
+                  </div>
                 </div>
                 <form className="noteform" onSubmit={saveNote}>
                   <textarea

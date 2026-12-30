@@ -400,3 +400,13 @@ html.dim .b-referral{background:#2e2a3e;color:#b4a8ef}
 .btn.danger{background:var(--red);border-color:var(--red);color:#fff}
 .btn.danger:hover:not(:disabled){filter:brightness(.92)}
 html.dim .btn.danger{color:#1c1b1a}
+
+/* Expand contact record and notes cards */
+.sec-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
+.sec-head h3{margin:0}
+.notehead-tools{display:flex;align-items:center;gap:10px}
+.expand-back{position:fixed;inset:0;background:rgba(10,20,40,.45);z-index:35}
+html.dim .expand-back{background:rgba(8,7,6,.65)}
+.panel.panel-expanded{position:fixed;z-index:40;inset:24px;margin:auto;width:min(1100px,calc(100vw - 32px));max-height:calc(100vh - 48px);overflow:auto;box-shadow:0 30px 60px -20px rgba(0,0,0,.45);align-self:center}
+.panel.panel-expanded .noteform textarea{min-height:220px}
+.panel.panel-expanded .kv{font-size:13.5px}

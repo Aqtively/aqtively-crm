@@ -178,6 +178,8 @@ const en: Dict = {
   'record.nextStepSave': 'Save',
   'record.nextStepClear': 'Clear',
   'record.nextStepError': 'Could not save the next step.',
+  'record.expand': 'Expand',
+  'record.collapse': 'Collapse',
 
   'referral.badge': 'Referral',
   'referral.referredBy': 'Referred by {name}',
@@ -1261,6 +1263,8 @@ const es: Dict = {
   'record.nextStepSave': 'Guardar',
   'record.nextStepClear': 'Borrar',
   'record.nextStepError': 'No se pudo guardar el próximo paso.',
+  'record.expand': 'Ampliar',
+  'record.collapse': 'Contraer',
 
   'referral.badge': 'Referido',
   'referral.referredBy': 'Referido por {name}',
