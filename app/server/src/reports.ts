@@ -31,7 +31,7 @@ export async function getReports(client: Db, tenantId: string) {
             coalesce(sum(case when l.status in ('appointment_scheduled','appointment_completed','needs_analysis','presentation','application_submitted','underwriting','approved','issued','paid') then 1 else 0 end), 0) as appointments,
             coalesce(sum(case when l.status in ('issued','paid') then 1 else 0 end), 0) as issued
        from leads l join lead_sources ls on ls.id = l.lead_source_id
-      where l.tenant_id = $1
+      where l.tenant_id = $1 and l.deleted_at is null
       group by ls.source_key, ls.label
       order by total desc, ls.label asc`,
     [tenantId],
@@ -39,14 +39,14 @@ export async function getReports(client: Db, tenantId: string) {
 
   const productsRes = await client.query(
     `select product_interest, count(*) as count
-       from leads where tenant_id = $1
+       from leads where tenant_id = $1 and deleted_at is null
       group by product_interest
       order by count desc`,
     [tenantId],
   );
 
   const stagesRes = await client.query(
-    'select status, count(*) as count from leads where tenant_id = $1 group by status',
+    'select status, count(*) as count from leads where tenant_id = $1 and deleted_at is null group by status',
     [tenantId],
   );
   const stageMap = new Map<string, number>();
@@ -90,7 +90,7 @@ export async function getReports(client: Db, tenantId: string) {
 
   const leadsTrend = await client.query(
     `select substr(first_seen_at, 1, 10) as day, count(*) as count
-       from leads where tenant_id = $1 and first_seen_at >= $2
+       from leads where tenant_id = $1 and deleted_at is null and first_seen_at >= $2
       group by substr(first_seen_at, 1, 10)`,
     [tenantId, weekStart],
   );
@@ -120,7 +120,7 @@ export async function getReports(client: Db, tenantId: string) {
     `select
        coalesce(sum(case when first_seen_at >= $2 then 1 else 0 end), 0) as new_leads,
        coalesce(sum(case when status = 'new' and last_contacted_at is null then 1 else 0 end), 0) as not_contacted
-     from leads where tenant_id = $1`,
+     from leads where tenant_id = $1 and deleted_at is null`,
     [tenantId, dayStart],
   );
   const dailyBookings = await client.query(
@@ -132,6 +132,7 @@ export async function getReports(client: Db, tenantId: string) {
     `select l.id as lead_id, l.status, l.next_step_label, l.next_step_at, p.first_name, p.last_name
        from leads l join persons p on p.id = l.person_id
       where l.tenant_id = $1
+        and l.deleted_at is null
         and l.status not in ('lost', 'paid')
         and l.next_step_at is not null
         and l.next_step_at < $2

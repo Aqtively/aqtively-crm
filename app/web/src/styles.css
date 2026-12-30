@@ -395,3 +395,8 @@ html.dim .b-referral{background:#2e2a3e;color:#b4a8ef}
 .refform .check{margin:0 0 10px}
 .refform .grid2{gap:0 10px}
 .refform .field{margin-bottom:9px}
+
+/* Admin-only delete */
+.btn.danger{background:var(--red);border-color:var(--red);color:#fff}
+.btn.danger:hover:not(:disabled){filter:brightness(.92)}
+html.dim .btn.danger{color:#1c1b1a}

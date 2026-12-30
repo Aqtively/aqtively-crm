@@ -405,7 +405,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
         </div>
 
         <div className="view">
-          {view === 'leads' && <LeadsPage query={query} />}
+          {view === 'leads' && <LeadsPage query={query} role={user.role} />}
           {view === 'bookings' && <BookingsPage />}
           {view === 'pipeline' && <PipelinePage />}
           {view === 'dashboard' && <DashboardPage />}

@@ -480,6 +480,7 @@ export async function createEmailCampaign(
     `select l.id as lead_id, p.first_name, p.last_name, p.email, p.email_normalized
        from leads l join persons p on p.id = l.person_id
       where l.tenant_id = $1
+        and l.deleted_at is null
         and l.do_not_contact = 0
         and p.email_normalized is not null and p.email_normalized <> ''
         and not exists (select 1 from suppression_list s

@@ -154,7 +154,7 @@ export interface LeadDetailResponse {
   };
   company?: LeadCompany | null;
   household?: LeadHousehold | null;
-  referred_by?: LeadReferral | null;
+  referred_by?: (LeadReferral & { deleted?: boolean }) | null;
   referrals?: LeadReferral[];
   attributions: {
     id: string;
@@ -801,6 +801,13 @@ export const api = {
     request<{ lead_id: string; status: string; next_step_label: string | null; next_step_at: string | null }>(`/api/leads/${leadId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+  deleteLead: (leadId: string) =>
+    request<{ deleted: string[]; not_found: string[] }>(`/api/leads/${leadId}`, { method: 'DELETE' }),
+  deleteLeads: (leadIds: string[]) =>
+    request<{ deleted: string[]; not_found: string[] }>('/api/leads/bulk-delete', {
+      method: 'POST',
+      body: JSON.stringify({ lead_ids: leadIds }),
     }),
   createReferral: (leadId: string, payload: ReferralPayload) =>
     request<{ referral: LeadReferral & { referred_by_lead_id: string; referred_by_name: string } }>(`/api/leads/${leadId}/referrals`, {

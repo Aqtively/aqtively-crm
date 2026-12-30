@@ -441,3 +441,8 @@ export const messageWorkerCompleteSchema = z.object({
   provider_id: optionalText(120),
 });
 export type MessageWorkerCompleteInput = z.infer<typeof messageWorkerCompleteSchema>;
+
+// ---------- Phase 9: admin-only lead delete ----------
+export const leadIdsSchema = z.object({
+  lead_ids: z.array(z.string().trim().min(1).max(64)).min(1).max(500),
+});

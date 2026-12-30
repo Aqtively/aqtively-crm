@@ -72,9 +72,10 @@ function useDateFmt() {
   };
 }
 
-export function LeadsPage({ query }: { query: string }) {
+export function LeadsPage({ query, role }: { query: string; role: string }) {
   const { t } = useI18n();
   const { fmtDate, fmtTime } = useDateFmt();
+  const canDelete = role === 'owner' || role === 'admin';
   const [leads, setLeads] = useState<LeadListItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -86,6 +87,7 @@ export function LeadsPage({ query }: { query: string }) {
   const [importOpen, setImportOpen] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkChannel, setBulkChannel] = useState<MessageChannel | null>(null);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
 
   // A new search always returns to the lead list.
   useEffect(() => {
@@ -177,6 +179,7 @@ export function LeadsPage({ query }: { query: string }) {
     return (
       <LeadRecord
         leadId={openId}
+        canDelete={canDelete}
         onBack={() => setOpenId(null)}
         onOpenLead={(id) => setOpenId(id)}
         onChanged={() => setRefresh((r) => r + 1)}
@@ -235,6 +238,11 @@ export function LeadsPage({ query }: { query: string }) {
             <button type="button" className="btn sm" onClick={() => setBulkChannel('voice_drop')}>
               {t('messages.voiceDropSelected')}
             </button>
+            {canDelete && (
+              <button type="button" className="btn sm danger" onClick={() => setBulkDeleteOpen(true)}>
+                {t('delete.selected')}
+              </button>
+            )}
             <button type="button" className="btn sm" onClick={() => setSelected(new Set())}>
               {t('messages.clear')}
             </button>
@@ -382,6 +390,17 @@ export function LeadsPage({ query }: { query: string }) {
           }}
         />
       )}
+      {bulkDeleteOpen && canDelete && (
+        <DeleteLeadsModal
+          targets={selectedLeads.map((l) => ({ id: l.id, name: `${l.first_name} ${l.last_name}` }))}
+          onClose={() => setBulkDeleteOpen(false)}
+          onDone={() => {
+            setBulkDeleteOpen(false);
+            setSelected(new Set());
+            setRefresh((r) => r + 1);
+          }}
+        />
+      )}
     </>
   );
 }
@@ -390,11 +409,13 @@ export function LeadsPage({ query }: { query: string }) {
 // Notes and referrals sit in their own panels on the right. Activity is on the left.
 function LeadRecord({
   leadId,
+  canDelete,
   onBack,
   onOpenLead,
   onChanged,
 }: {
   leadId: string;
+  canDelete: boolean;
   onBack: () => void;
   onOpenLead: (id: string) => void;
   onChanged: () => void;
@@ -435,6 +456,9 @@ function LeadRecord({
   const [textOpen, setTextOpen] = useState(false);
   const [textBody, setTextBody] = useState('');
 
+  // Delete lead (owner and admin only)
+  const [deleteOpen, setDeleteOpen] = useState(false);
+
   useEffect(() => {
     api
       .me()
@@ -472,6 +496,7 @@ function LeadRecord({
   useEffect(() => {
     setEditingNext(false);
     setRefOpen(false);
+    setDeleteOpen(false);
     setStageError(false);
   }, [leadId]);
 
@@ -624,6 +649,13 @@ function LeadRecord({
           <button type="button" className="btn sm" onClick={onBack}>← {t('record.back')}</button>
           <h1>{t('record.title')}</h1>
         </div>
+        {canDelete && lead && (
+          <div className="head-actions">
+            <button type="button" className="btn sm danger" onClick={() => setDeleteOpen(true)}>
+              {t('delete.lead')}
+            </button>
+          </div>
+        )}
       </div>
 
       {error ? (
@@ -641,9 +673,11 @@ function LeadRecord({
                 <span>
                   {t('referral.referredBy').replace('{name}', `${referredBy.first_name} ${referredBy.last_name}`)}
                 </span>
-                <button type="button" className="linkbtn" onClick={() => onOpenLead(referredBy.lead_id)}>
-                  {t('referral.openReferrer').replace('{name}', `${referredBy.first_name} ${referredBy.last_name}`)}
-                </button>
+                {!referredBy.deleted && (
+                  <button type="button" className="linkbtn" onClick={() => onOpenLead(referredBy.lead_id)}>
+                    {t('referral.openReferrer').replace('{name}', `${referredBy.first_name} ${referredBy.last_name}`)}
+                  </button>
+                )}
               </div>
             )}
             <div className="dhead">
@@ -966,6 +1000,17 @@ function LeadRecord({
               onChanged();
             }}
           />
+          {deleteOpen && canDelete && (
+            <DeleteLeadsModal
+              targets={[{ id: lead.id, name: `${lead.first_name} ${lead.last_name}` }]}
+              onClose={() => setDeleteOpen(false)}
+              onDone={() => {
+                setDeleteOpen(false);
+                onChanged();
+                onBack();
+              }}
+            />
+          )}
         </>
       )}
     </>
@@ -1092,5 +1137,46 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
         <button type="button" className="btn sm" disabled={busy} onClick={() => setOpen(false)}>{t('contact.cancel')}</button>
       </div>
     </form>
+  );
+}
+
+// Confirm and delete one or more leads. The server only allows owners and admins.
+function DeleteLeadsModal({ targets, onClose, onDone }: { targets: { id: string; name: string }[]; onClose: () => void; onDone: () => void }) {
+  const { t } = useI18n();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const one = targets.length === 1;
+  async function confirm() {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteLeads(targets.map((x) => x.id));
+      onDone();
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      setError(code === 'forbidden' ? t('delete.forbidden') : t('delete.error'));
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="modal-back" role="dialog" aria-modal="true" aria-label={t('delete.lead')} onClick={onClose}>
+      <div className="modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h2>{one ? t('delete.titleOne').replace('{name}', targets[0]?.name ?? '') : t('delete.titleMany').replace('{n}', String(targets.length))}</h2>
+          <button type="button" className="modal-close" onClick={onClose} aria-label={t('messages.close')}>×</button>
+        </div>
+        <div className="modal-body">
+          <p style={{ margin: '0 0 8px', fontSize: 13 }}>{one ? t('delete.bodyOne') : t('delete.bodyMany')}</p>
+          <p className="helper" style={{ margin: 0 }}>{t('delete.note')}</p>
+          {error && <div className="form-error" role="alert" style={{ marginTop: 12, marginBottom: 0 }}>{error}</div>}
+        </div>
+        <div className="modal-foot">
+          <button type="button" className="btn sm" onClick={onClose} disabled={busy}>{t('delete.cancel')}</button>
+          <button type="button" className="btn sm danger" onClick={() => void confirm()} disabled={busy}>
+            {busy ? t('delete.deleting') : one ? t('delete.lead') : t('delete.selected')}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }

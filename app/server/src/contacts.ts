@@ -183,7 +183,7 @@ export async function updateLeadContact(
   ip?: string | null,
 ) {
   if (!UUID_RE.test(leadId)) throw new DomainError('not_found', 404, 'Lead not found.');
-  const lead = await client.query('select person_id from leads where id = $1 and tenant_id = $2 limit 1', [leadId, tenantId]);
+  const lead = await client.query('select person_id from leads where id = $1 and tenant_id = $2 and deleted_at is null limit 1', [leadId, tenantId]);
   const personId = lead.rows[0]?.person_id as string | undefined;
   if (!personId) throw new DomainError('not_found', 404, 'Lead not found.');
 

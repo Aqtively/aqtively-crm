@@ -16,10 +16,11 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema,
   contactUpdateSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
-  leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema } from './schemas.js';
+  leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
+  leadIdsSchema } from './schemas.js';
 import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
-  addNote, createLead, createReferral, getDashboard, getLeadDetail, listLeads, updateLead,
+  addNote, createLead, createReferral, getDashboard, getLeadDetail, listLeads, softDeleteLeads, updateLead,
 } from './leads.js';
 import {
   claimMessageJob, completeMessageJob, createMessageCampaign, getMessageStatus, messageWorkerAuthorized,
@@ -1323,6 +1324,28 @@ export async function buildApp(): Promise<FastifyInstance> {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
     }
+  });
+
+  // ---------- Phase 9: delete leads (owner and admin only) ----------
+  app.delete('/api/leads/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const result = await withTenant(config.tenantId, (c) => softDeleteLeads(c, config.tenantId, [id], user.id, req.ip));
+    if (result.deleted.length === 0) return reply.code(404).send({ error: 'not_found' });
+    return { deleted: result.deleted, not_found: result.not_found };
+  });
+
+  app.post('/api/leads/bulk-delete', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = leadIdsSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const result = await withTenant(config.tenantId, (c) =>
+      softDeleteLeads(c, config.tenantId, parsed.data.lead_ids, user.id, req.ip),
+    );
+    return result;
   });
 
   // ---------- Phase 8: texts (SMS) and voice drops ----------

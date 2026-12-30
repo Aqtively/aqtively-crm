@@ -382,7 +382,7 @@ export interface LeadListParams {
 }
 
 export async function listLeads(client: Db, params: LeadListParams, tenantId: string): Promise<unknown[]> {
-  const where: string[] = ['l.tenant_id = $1'];
+  const where: string[] = ['l.tenant_id = $1', 'l.deleted_at is null'];
   const values: unknown[] = [tenantId];
   let i = 2;
 
@@ -440,7 +440,7 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
        join persons p on p.id = l.person_id
        join lead_sources ls on ls.id = l.lead_source_id
        left join users u on u.id = l.assigned_user_id
-      where l.id = $1 and l.tenant_id = $2`,
+      where l.id = $1 and l.tenant_id = $2 and l.deleted_at is null`,
     [leadId, tenantId],
   );
   if (!lead.rows[0]) return null;
@@ -485,7 +485,8 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
   let referredBy: Record<string, any> | null = null;
   if (referredByLeadId) {
     const rb = await client.query(
-      `select l.id as lead_id, p.first_name, p.last_name, p.email, p.phone_e164
+      `select l.id as lead_id, p.first_name, p.last_name, p.email, p.phone_e164,
+              (l.deleted_at is not null) as deleted
          from leads l join persons p on p.id = l.person_id
         where l.id = $1 and l.tenant_id = $2 limit 1`,
       [referredByLeadId, tenantId],
@@ -495,7 +496,7 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
   const referrals = await client.query(
     `select l.id as lead_id, l.status, l.score, l.created_at, p.first_name, p.last_name, p.email, p.phone_e164
        from leads l join persons p on p.id = l.person_id
-      where l.tenant_id = $1 and l.referred_by_lead_id = $2
+      where l.tenant_id = $1 and l.referred_by_lead_id = $2 and l.deleted_at is null
       order by l.created_at desc`,
     [tenantId, leadId],
   );
@@ -525,7 +526,7 @@ export async function updateLead(
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (!UUID_RE.test(leadId)) throw new DomainError('not_found', 404, 'Lead not found.');
   const cur = await client.query(
-    'select id, person_id, status, next_step_label, next_step_at from leads where id = $1 and tenant_id = $2 limit 1',
+    'select id, person_id, status, next_step_label, next_step_at from leads where id = $1 and tenant_id = $2 and deleted_at is null limit 1',
     [leadId, tenantId],
   );
   const row = cur.rows[0];
@@ -588,7 +589,7 @@ export async function createReferral(
   const refRes = await client.query(
     `select l.id, p.first_name, p.last_name
        from leads l join persons p on p.id = l.person_id
-      where l.id = $1 and l.tenant_id = $2 limit 1`,
+      where l.id = $1 and l.tenant_id = $2 and l.deleted_at is null limit 1`,
     [referrerLeadId, tenantId],
   );
   const referrer = refRes.rows[0];
@@ -606,7 +607,7 @@ export async function createReferral(
   if (phone && !phoneE164) throw new DomainError('invalid_phone', 422, 'Phone is not valid.');
   const dup = await client.query(
     `select l.id from leads l join persons p on p.id = l.person_id
-      where l.tenant_id = $1
+      where l.tenant_id = $1 and l.deleted_at is null
         and ((p.email_normalized is not null and p.email_normalized = $2)
           or (p.phone_normalized is not null and p.phone_normalized = $3))
       limit 1`,
@@ -685,7 +686,7 @@ export async function addNote(
   userId: string,
   ip?: string | null,
 ): Promise<unknown> {
-  const lead = await client.query('select person_id from leads where id = $1 and tenant_id = $2', [leadId, tenantId]);
+  const lead = await client.query('select person_id from leads where id = $1 and tenant_id = $2 and deleted_at is null', [leadId, tenantId]);
   if (!lead.rows[0]) throw new DomainError('not_found', 404, 'Lead not found.');
   const id = uuid();
   const { rows } = await client.query(
@@ -712,11 +713,11 @@ export async function getDashboard(client: Db, tenantId: string) {
        coalesce(sum(case when status = 'new' and last_contacted_at is null then 1 else 0 end), 0) as not_contacted,
        coalesce(sum(case when status = 'appointment_scheduled' then 1 else 0 end), 0) as appointments,
        coalesce(sum(case when score >= 75 and status <> 'lost' then 1 else 0 end), 0) as hot
-     from leads where tenant_id = $1`,
+     from leads where tenant_id = $1 and deleted_at is null`,
     [tenantId, dayStart.toISOString()],
   );
   const stagesRes = await client.query(
-    'select status, count(*) as count from leads where tenant_id = $1 group by status',
+    'select status, count(*) as count from leads where tenant_id = $1 and deleted_at is null group by status',
     [tenantId],
   );
   const stageMap = new Map<string, number>();
@@ -726,11 +727,77 @@ export async function getDashboard(client: Db, tenantId: string) {
   const sourcesRes = await client.query(
     `select ls.source_key as key, ls.label, count(*) as count
        from leads l join lead_sources ls on ls.id = l.lead_source_id
-      where l.tenant_id = $1
+      where l.tenant_id = $1 and l.deleted_at is null
       group by ls.source_key, ls.label
       order by count desc`,
     [tenantId],
   );
 
   return { cards: cards.rows[0], stages, sources: sourcesRes.rows };
+}
+
+export interface SoftDeleteResult {
+  deleted: string[];
+  not_found: string[];
+}
+
+/**
+ * Delete leads (soft delete). Only owners and admins may call this; the route checks the role.
+ * The lead row stays for audit and proof records, but deletion hides it from the list, the
+ * dashboard, reports, imports, dialer, email and texts. Pending queued jobs for the lead are
+ * canceled so nothing is sent after delete.
+ */
+export async function softDeleteLeads(
+  client: Db,
+  tenantId: string,
+  leadIds: string[],
+  userId: string,
+  ip?: string | null,
+): Promise<SoftDeleteResult> {
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const deleted: string[] = [];
+  const notFound: string[] = [];
+  const now = new Date().toISOString();
+  for (const leadId of Array.from(new Set(leadIds))) {
+    if (!UUID_RE.test(leadId)) {
+      notFound.push(leadId);
+      continue;
+    }
+    const cur = await client.query(
+      `select l.id, l.person_id, p.first_name, p.last_name
+         from leads l join persons p on p.id = l.person_id
+        where l.id = $1 and l.tenant_id = $2 and l.deleted_at is null limit 1`,
+      [leadId, tenantId],
+    );
+    const row = cur.rows[0];
+    if (!row) {
+      notFound.push(leadId);
+      continue;
+    }
+    await client.query(
+      `update leads set deleted_at = $3, deleted_by_user_id = $4, updated_at = $3
+        where id = $1 and tenant_id = $2`,
+      [leadId, tenantId, now, userId],
+    );
+    await client.query(
+      "update message_jobs set status = 'canceled', error = 'Lead deleted', updated_at = $3 where tenant_id = $1 and lead_id = $2 and status in ('queued', 'claimed')",
+      [tenantId, leadId, now],
+    );
+    await client.query(
+      "update dialer_jobs set status = 'canceled', error = 'Lead deleted', updated_at = $3 where tenant_id = $1 and lead_id = $2 and status in ('queued', 'claimed')",
+      [tenantId, leadId, now],
+    );
+    await client.query(
+      `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, before, after, ip)
+       values ($1, 'user', $2, 'lead.deleted', 'lead', $3, $4, $5, $6)`,
+      [
+        tenantId, userId, leadId,
+        JSON.stringify({ name: `${row.first_name} ${row.last_name}`, person_id: row.person_id }),
+        JSON.stringify({ deleted_at: now }),
+        ip ?? null,
+      ],
+    );
+    deleted.push(leadId);
+  }
+  return { deleted, not_found: notFound };
 }

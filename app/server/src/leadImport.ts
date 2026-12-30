@@ -304,7 +304,7 @@ export async function runLeadImportRow(
   if (emailNorm || phoneNorm) {
     const dup = await client.query(
       `select l.id from leads l join persons p on p.id = l.person_id
-        where l.tenant_id = $1
+        where l.tenant_id = $1 and l.deleted_at is null
           and ((p.email_normalized is not null and p.email_normalized = $2)
             or (p.phone_normalized is not null and p.phone_normalized = $3))
         limit 1`,

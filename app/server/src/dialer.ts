@@ -130,7 +130,7 @@ async function leadState(client: Db, tenantId: string, leadId: string): Promise<
             exists (select 1 from suppression_list s
                      where s.tenant_id = l.tenant_id and s.kind = 'phone' and s.value_normalized = p.phone_e164) as suppressed
        from leads l join persons p on p.id = l.person_id
-      where l.id = $1 and l.tenant_id = $2 limit 1`,
+      where l.id = $1 and l.tenant_id = $2 and l.deleted_at is null limit 1`,
     [leadId, tenantId],
   );
   const row = res.rows[0];
@@ -239,6 +239,7 @@ export async function queueDialerJobs(
       `select l.id as lead_id
          from leads l join persons p on p.id = l.person_id
         where l.tenant_id = $1
+          and l.deleted_at is null
           and l.do_not_contact = 0
           and p.dnc = 0
           and p.phone_e164 is not null and p.phone_e164 <> ''

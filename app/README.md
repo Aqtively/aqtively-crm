@@ -19,7 +19,7 @@ It now covers leads, consent and attribution, bookings, inbox and web chat, call
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 89 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion), CSV lead import (quoted cells, residential and business rows, duplicate skip, row errors, fatal file errors, batched writes), stage and next-step editing, referrals, and texts and voice drops (consent and DNC checks, queue, worker claim and complete, claim-time consent re-check).
+- **Tests:** 91 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion), CSV lead import (quoted cells, residential and business rows, duplicate skip, row errors, fatal file errors, batched writes), stage and next-step editing, referrals, texts and voice drops (consent and DNC checks, queue, worker claim and complete, claim-time consent re-check), and admin-only lead delete (owner, admin and agent roles, bulk delete, hidden from lists and reports, queued jobs canceled, re-add of the same contact).
 
 ## Phase 2: communications and AI
 
@@ -137,6 +137,15 @@ The CRM keeps mailboxes, the warm-up ramp, campaigns, the send queue and the sup
 - **Tables:** `message_campaigns`, `message_jobs` (migration `012_messages.sql`).
 - **Delivered activity:** when a text or voice drop completes, the lead timeline gets a `sms` or `call` activity.
 
+## Phase 9: delete leads (owner and admin only)
+
+- **Who can delete:** users with role `owner` or `admin`. A user with role `agent` sees no delete buttons, and the server refuses the request with `403 forbidden`. You can add agents later with role `agent`.
+- **One lead:** open a lead and click **Delete lead** in the top-right corner. Confirm in the dialog. The CRM goes back to the list.
+- **Many leads:** on the Leads page, tick the checkboxes of the leads you want to delete (or the header box for all shown). Click **Delete selected** in the bulk bar. Confirm in the dialog.
+- **What delete does:** a soft delete. The lead is removed from the list, search, dashboard, reports, e-mail blasts, texts, voice drops and dialer. Queued texts, voice drops and dialer jobs for the lead are canceled at once. Proof records (consent, attribution) and the audit entry `lead.deleted` stay in the database. The contact can be added again later as a new lead.
+- **Deleted record:** opening an old link to a deleted lead returns `404`. In a referral lead, the name of a deleted referrer still shows, but the link to open it is hidden.
+- **Endpoints:** `DELETE /api/leads/:id`, `POST /api/leads/bulk-delete` (`{ "lead_ids": ["..."] }`, up to 500 ids) returns `{ deleted, not_found }`. Table change: migration `014_lead_delete.sql`.
+
 ## Quick start (this workspace)
 
 Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.
@@ -156,7 +165,7 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `npm test` | Runs the 89 integration tests against a temporary local libSQL file |
+| `npm test` | Runs the 91 integration tests against a temporary local libSQL file |
 | `npm run db:reset` | Drops the local tables and data, runs migrations and seeds again |
 | `npm run db:turso` | Creates the schema in your Turso database (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) |
 | `npm run db:copy` | Copies local data (leads, branding, bookings, users) to Turso |
@@ -342,6 +351,8 @@ All active API keys work for bookings. No provider allow-list or plan check exis
 | POST | `/api/email/events` | Email worker/webhook: bounce, complaint or unsubscribe (`x-email-token`) |
 | PATCH | `/api/leads/:id` | Move a lead to a new stage and edit or clear its next step |
 | POST | `/api/leads/:id/referrals` | Add one referral from this lead as a new linked lead |
+| DELETE | `/api/leads/:id` | Delete one lead (owner or admin only) |
+| POST | `/api/leads/bulk-delete` | Delete up to 500 leads (owner or admin only) |
 | GET | `/api/messages/status` | Message worker status and channel limits |
 | POST | `/api/messages/campaigns` | Queue a text or voice drop for one or more leads |
 | POST | `/api/messages/worker/claim` | Message worker: claim the next queued text or voice drop (`x-message-token`) |
