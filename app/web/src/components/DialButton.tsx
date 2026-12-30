@@ -1,6 +1,6 @@
 import { useI18n } from '../i18nContext';
 import { callWindowOpen, callWindowText, type CallWindowFields } from '../callWindow';
-import { dialHref, getDialProvider, prettyPhone, rememberPendingDial, type DialProvider } from '../dial';
+import { LEAD_DIALED_EVENT, dialHref, getDialProvider, prettyPhone, rememberPendingDial, type DialProvider } from '../dial';
 import { startBridgeCall } from '../bridgeDial';
 
 // One phone link for a lead. Handles DNC, the lead-local calling window, and
@@ -41,10 +41,13 @@ export function DialButton({
         type="button"
         className="phonelink asbtn"
         title={t('leads.dialIphone')}
-        onClick={(e) => {
+        onClick={async (e) => {
           e.stopPropagation();
           if (!callWindowOpen(windowLead, new Date())) return;
-          void startBridgeCall(leadId, name);
+          const ok = await startBridgeCall(leadId, name);
+          if (ok) {
+            window.dispatchEvent(new CustomEvent(LEAD_DIALED_EVENT, { detail: { leadId, phone, provider: prov } }));
+          }
         }}
         onKeyDown={(e) => e.stopPropagation()}
       >
@@ -66,6 +69,7 @@ export function DialButton({
           return;
         }
         if (prov === 'google_voice') rememberPendingDial(phone);
+        window.dispatchEvent(new CustomEvent(LEAD_DIALED_EVENT, { detail: { leadId, phone, provider: prov } }));
       }}
       onKeyDown={(e) => e.stopPropagation()}
     >

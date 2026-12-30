@@ -102,3 +102,7 @@ export function prettyPhone(phoneE164: string): string {
   const m = /^\+1(\d{3})(\d{3})(\d{4})$/.exec(phoneE164);
   return m ? `(${m[1]}) ${m[2]}-${m[3]}` : phoneE164;
 }
+
+// Fired on window each time a call is started from a lead phone button.
+// LeadsPage listens for it to move the dial queue to the next record.
+export const LEAD_DIALED_EVENT = 'aqtively:lead-dialed';

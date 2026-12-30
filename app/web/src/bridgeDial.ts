@@ -30,14 +30,16 @@ export function dismissBridgeState(): void {
   emit();
 }
 
-export async function startBridgeCall(leadId: string, leadName: string): Promise<void> {
+export async function startBridgeCall(leadId: string, leadName: string): Promise<boolean> {
   // Ignore a second click while the first call is still starting.
-  if (state?.kind === 'calling' && Date.now() - state.at < 20000) return;
+  if (state?.kind === 'calling' && Date.now() - state.at < 20000) return false;
   state = { kind: 'calling', leadName, at: Date.now() };
   emit();
   try {
     await api.startBridgeCall(leadId);
     state = { kind: 'ok', leadName, at: Date.now() };
+    emit();
+    return true;
   } catch (err) {
     const code = err instanceof ApiError ? err.code : '';
     const map: Record<string, string> = {
@@ -48,6 +50,7 @@ export async function startBridgeCall(leadId: string, leadName: string): Promise
       no_phone: 'dial.iphoneNoPhone',
     };
     state = { kind: 'error', leadName, errorKey: map[code] ?? 'dial.iphoneError', at: Date.now() };
+    emit();
+    return false;
   }
-  emit();
 }

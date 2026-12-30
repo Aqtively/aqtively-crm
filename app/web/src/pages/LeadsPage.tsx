@@ -14,8 +14,8 @@ import { NewLeadModal } from '../components/NewLeadModal';
 import { ImportLeadsModal } from '../components/ImportLeadsModal';
 import { MessageComposerModal } from '../components/MessageComposerModal';
 import { CarrierMatchApp } from '../components/CarrierMatchApp';
-import { DIAL_PROVIDERS, getDialProvider, setDialProvider, type DialProvider } from '../dial';
-import { localTimeLabel, useNow, type LeadSort } from '../callWindow';
+import { DIAL_PROVIDERS, LEAD_DIALED_EVENT, getDialProvider, setDialProvider, type DialProvider } from '../dial';
+import { callWindowOpen, localTimeLabel, useNow, type LeadSort } from '../callWindow';
 import { DialButton } from '../components/DialButton';
 
 const TABS = ['all', 'new', 'hot', 'followup', 'appointment'] as const;
@@ -102,6 +102,8 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   const [dialer, setDialer] = useState<DialProvider>(() => getDialProvider());
   const [sort, setSort] = useState<LeadSort>('score');
   const [langFilter, setLangFilter] = useState<'all' | 'en' | 'es'>('all');
+  const [queue, setQueue] = useState({ active: false, paused: false, finished: false });
+  const pendingAdvanceRef = useRef(false);
   const now = useNow();
 
   // A new search always returns to the lead list.
@@ -109,9 +111,11 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
     if (query.trim()) setOpenId(null);
   }, [query]);
 
-  // A new tab, search, sort or language filter starts a new selection.
+  // A new tab, search, sort or language filter starts a new selection and stops the dial queue.
   useEffect(() => {
     setSelected(new Set());
+    pendingAdvanceRef.current = false;
+    setQueue((q) => (q.active ? { active: false, paused: false, finished: false } : q));
   }, [tab, query, sort, langFilter]);
 
   // List + cards
@@ -190,15 +194,139 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
 
   const selectedLeads = leads.filter((l) => selected.has(l.id));
 
+  // Dial queue: callable leads in the current tab, search, language filter and sort order.
+  const callableLeads = useMemo(
+    () => leads.filter((l) => Boolean(l.phone_e164) && !(l.do_not_contact || l.dnc) && callWindowOpen(l, now)),
+    [leads, now],
+  );
+  const queueIndex = openId ? callableLeads.findIndex((l) => l.id === openId) : -1;
+  const queueLead = queueIndex >= 0 ? callableLeads[queueIndex] : null;
+
+  function startQueue(startId?: string | null) {
+    if (callableLeads.length === 0) return;
+    const target = startId && callableLeads.some((l) => l.id === startId) ? startId : callableLeads[0].id;
+    pendingAdvanceRef.current = false;
+    setQueue({ active: true, paused: false, finished: false });
+    setOpenId(target);
+  }
+
+  function moveToNextLead(fromId: string | null) {
+    const idx = fromId ? callableLeads.findIndex((l) => l.id === fromId) : -1;
+    const next = idx >= 0 ? callableLeads[idx + 1] : callableLeads[0];
+    pendingAdvanceRef.current = false;
+    if (!next) {
+      setQueue((q) => ({ ...q, paused: false, finished: true }));
+      return;
+    }
+    setQueue((q) => ({ ...q, finished: false }));
+    setOpenId(next.id);
+  }
+
+  function pauseQueue() {
+    setQueue((q) => ({ ...q, paused: true }));
+  }
+
+  function resumeQueue() {
+    const shouldAdvance = pendingAdvanceRef.current;
+    pendingAdvanceRef.current = false;
+    setQueue((q) => ({ ...q, paused: false, finished: false }));
+    if (!shouldAdvance) return;
+    const idx = openId ? callableLeads.findIndex((l) => l.id === openId) : -1;
+    const next = idx >= 0 ? callableLeads[idx + 1] : undefined;
+    if (next) setOpenId(next.id);
+    else setQueue((q) => ({ ...q, paused: false, finished: true }));
+  }
+
+  function stopQueue() {
+    pendingAdvanceRef.current = false;
+    setQueue({ active: false, paused: false, finished: false });
+  }
+
+  // After a call starts, jump to the next callable lead. Paused: wait for Resume.
+  useEffect(() => {
+    function onDialed(ev: Event) {
+      if (!queue.active || queue.finished) return;
+      const leadId = (ev as CustomEvent<{ leadId?: string }>).detail?.leadId ?? null;
+      if (!leadId) return;
+      const idx = callableLeads.findIndex((l) => l.id === leadId);
+      if (idx < 0) return;
+      if (queue.paused) {
+        pendingAdvanceRef.current = true;
+        return;
+      }
+      const next = callableLeads[idx + 1];
+      if (!next) {
+        setQueue((q) => ({ ...q, paused: false, finished: true }));
+        return;
+      }
+      setOpenId(next.id);
+    }
+    window.addEventListener(LEAD_DIALED_EVENT, onDialed);
+    return () => window.removeEventListener(LEAD_DIALED_EVENT, onDialed);
+  }, [queue.active, queue.paused, queue.finished, callableLeads]);
+
+  const queueBar = queue.active ? (
+    <div className={`queuebar${queue.finished ? ' done' : ''}`} role="status" aria-live="polite">
+      <div className="queuebar-text">
+        <b>{queue.finished ? t('dialQueue.finished') : queue.paused ? t('dialQueue.paused') : t('dialQueue.title')}</b>
+        <span>
+          {queue.finished
+            ? t('dialQueue.finishedSub').replace('{n}', String(callableLeads.length))
+            : queueLead
+              ? (queue.paused ? t('dialQueue.pausedSub') : t('dialQueue.progress'))
+                  .replace('{i}', String(queueIndex + 1))
+                  .replace('{n}', String(callableLeads.length))
+                  .replace('{name}', `${queueLead.first_name} ${queueLead.last_name}`)
+              : t('dialQueue.outside')}
+        </span>
+      </div>
+      <div className="queuebar-actions">
+        {queue.finished ? (
+          <>
+            <button type="button" className="btn sm primary" onClick={() => startQueue(null)}>
+              {t('dialQueue.restart')}
+            </button>
+            <button type="button" className="btn sm" onClick={stopQueue}>
+              {t('dialQueue.close')}
+            </button>
+          </>
+        ) : (
+          <>
+            {queue.paused ? (
+              <button type="button" className="btn sm primary" onClick={resumeQueue}>
+                {t('dialQueue.resume')}
+              </button>
+            ) : (
+              <button type="button" className="btn sm" onClick={pauseQueue}>
+                {t('dialQueue.pause')}
+              </button>
+            )}
+            <button type="button" className="btn sm" onClick={() => moveToNextLead(openId)}>
+              {t('dialQueue.next')}
+            </button>
+            <button type="button" className="btn sm" onClick={stopQueue}>
+              {t('dialQueue.stop')}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  ) : null;
+
   if (openId) {
     return (
-      <LeadRecord
-        leadId={openId}
-        canDelete={canDelete}
-        onBack={() => setOpenId(null)}
-        onOpenLead={(id) => setOpenId(id)}
-        onChanged={() => setRefresh((r) => r + 1)}
-      />
+      <>
+        {queueBar}
+        <LeadRecord
+          leadId={openId}
+          canDelete={canDelete}
+          onBack={() => setOpenId(null)}
+          onOpenLead={(id) => setOpenId(id)}
+          onChanged={() => setRefresh((r) => r + 1)}
+          onStartQueue={() => startQueue(openId)}
+          queueActive={queue.active}
+        />
+      </>
     );
   }
 
@@ -210,6 +338,15 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
           <p>{t('leads.subtitle')}</p>
         </div>
         <div className="head-actions">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => startQueue(null)}
+            disabled={callableLeads.length === 0 || loading}
+            title={t('dialQueue.startHint')}
+          >
+            {t('dialQueue.start')}
+          </button>
           <button type="button" className="btn" onClick={() => setImportOpen(true)}>
             {t('leads.importCsv')}
           </button>
@@ -218,6 +355,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
           </button>
         </div>
       </div>
+      {queueBar}
 
       <div className="cards">
         {cards.map((c) => (
@@ -523,12 +661,16 @@ function LeadRecord({
   onBack,
   onOpenLead,
   onChanged,
+  onStartQueue,
+  queueActive,
 }: {
   leadId: string;
   canDelete: boolean;
   onBack: () => void;
   onOpenLead: (id: string) => void;
   onChanged: () => void;
+  onStartQueue?: () => void;
+  queueActive?: boolean;
 }) {
   const { t } = useI18n();
   const { fmtDateTime } = useDateFmt();
@@ -853,11 +995,18 @@ function LeadRecord({
           <button type="button" className="btn sm" onClick={onBack}>← {t('record.back')}</button>
           <h1>{t('record.title')}</h1>
         </div>
-        {canDelete && lead && (
+        {lead && (canDelete || (onStartQueue && !queueActive)) && (
           <div className="head-actions">
-            <button type="button" className="btn sm danger" onClick={() => setDeleteOpen(true)}>
-              {t('delete.lead')}
-            </button>
+            {onStartQueue && !queueActive && (
+              <button type="button" className="btn sm" onClick={onStartQueue}>
+                {t('dialQueue.start')}
+              </button>
+            )}
+            {canDelete && (
+              <button type="button" className="btn sm danger" onClick={() => setDeleteOpen(true)}>
+                {t('delete.lead')}
+              </button>
+            )}
           </div>
         )}
       </div>

@@ -215,6 +215,29 @@ The CRM keeps mailboxes, the warm-up ramp, campaigns, the send queue and the sup
 - **API:** `GET /api/calendar/events?from=...&to=...` returns `{ events }` with `source`: `crm`, `booking` or `next_step`. `POST /api/calendar/events` creates an event; `PATCH /api/calendar/events/:id` updates it; `DELETE /api/calendar/events/:id` deletes it. Any signed-in user can schedule and edit. Audit events: `lead.calendar_event_created`, `lead.calendar_event_updated`, `lead.calendar_event_deleted`.
 - **Tables and code:** migration `021_lead_calendar_events.sql` adds `lead_events`. Server code is `server/src/calendarEvents.ts`; web code is `web/src/pages/BookingsPage.tsx`.
 
+## Phase 20: dial queue (call one lead, move to the next)
+
+The Leads list and lead record have a **Start dialing** button. It opens the first
+lead in the current list that can be called (has a phone, is not on DNC, and is
+inside the lead's calling hours). The list order follows the current tab, search,
+language filter and sort.
+
+A small bar stays on screen: **Dial queue · 1 of 16 · lead name**, with **Pause**,
+**Next lead** and **Stop**. After each call starts, the CRM opens the next lead in
+the queue so you can click the phone number again. This works with all three dial
+options (Google Voice, phone app, and My iPhone). A My iPhone call that fails to
+start does not move the queue.
+
+- **Pause**: the next dial stays on the same record. **Resume** moves to the next
+  lead and turns auto-advance back on.
+- **Next lead**: skip the current record without calling it.
+- **Stop**: close the queue and stay on the current record.
+- At the end of the list the bar says the queue is finished and offers **Restart**.
+- Changing the tab, search, language filter or sort stops the queue.
+
+The queue lives in the browser page. It does not start calls by itself and does
+not change any server data.
+
 ## Quick start (this workspace)
 
 Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.
