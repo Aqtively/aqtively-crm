@@ -1,0 +1,266 @@
+# Aqtively CRM — Phase 1: Lead database
+
+Self-owned life insurance lead database with basic login, a universal lead intake API, an English/Spanish UI, white-label branding, and calendar booking intake.
+Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, bookings, pipeline view, dashboard, branding settings. No telephony, email, or AI yet.
+
+## What is included
+
+- **libSQL (SQLite) schema** (`server/migrations/001_init.sql`): tenants, users, sessions, agencies, lead sources, campaigns, websites, landing pages, API keys, households, persons, person identities, leads, lead attributions, consent records, suppression list, lead activities, bookings, ingest requests, audit events. Data is stored in a local libSQL file for development, or in Turso for the cloud.
+- **Rules enforced in the database:**
+  - tenant isolation in app code: every business query filters by `tenant_id` (SQLite has no row-level security)
+  - append-only tables for attribution, consent and audit (updates and deletes raise an error through SQLite triggers)
+  - one identity (email or phone) maps to one person per tenant
+  - phone stored as E.164, email lower-cased
+  - stage, product, consent and booking status values restricted by check constraints
+- **Lead intake API:** `POST /api/v1/ingest/leads` with `x-api-key`, idempotency key, UTM capture, consent proof, raw payload, dedupe, rule-based score and audit.
+- **Universal calendar booking intake:** `POST /api/v1/calendar/bookings`. Accepts bookings from any calendar tool (Calendly, Cal.com, Acuity, Google Calendar, Microsoft Bookings, HubSpot, Zapier, Make, custom forms) with no provider list and no plan restriction. Links the booking to the existing lead by email or phone, or creates a new lead, moves it to Appointment scheduled, and records the booking on the timeline. Cancellations and reschedules update the same booking.
+- **White label and theme colors (Settings):** each tenant can change the brand name, tagline, logo (upload up to 200 KB or paste an image URL), primary color, accent color, and background color. Five quick themes are included. The login page and app update live; Save keeps the change. Only the account owner or an admin can change branding.
+- **Basic login:** owner email and password, scrypt password hash, server-side sessions, HTTP-only cookie, login throttling.
+- **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
+- **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
+- **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
+- **Tests:** 14 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, and calendar bookings.
+
+## Quick start (this workspace)
+
+Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.
+
+```bash
+cd app
+npm install
+cp .env.example .env        # then edit secrets (OWNER_PASSWORD, DEMO_INGEST_KEY)
+npm run db:setup            # creates the local file, runs migrations, seeds demo data
+npm run build               # builds the web UI into web/dist
+npm run start               # http://127.0.0.1:3000
+```
+
+Open `http://127.0.0.1:3000` and sign in with `OWNER_EMAIL` / `OWNER_PASSWORD` from `app/.env`.
+
+Other commands:
+
+| Command | What it does |
+|---|---|
+| `npm test` | Runs the 14 integration tests against a temporary local libSQL file |
+| `npm run db:reset` | Drops the local tables and data, runs migrations and seeds again |
+| `npm run db:turso` | Creates the schema in your Turso database (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) |
+| `npm run db:copy` | Copies local data (leads, branding, bookings, users) to Turso |
+| `npm run seed` | Adds the owner, sources and demo leads only when missing |
+| `npm run typecheck` | Typechecks server and web |
+
+Local data lives in `app/.data/aqtively.db` (ignored by git).
+
+## Cloud database (Turso)
+
+This app stores data in Turso (libSQL, SQLite-compatible). The provider keeps the data, takes backups and gives you a database URL and token you own.
+
+1. Create a database in your Turso account and make a token for it. Copy the database URL (`libsql://...`) and the token.
+2. Save them as `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` (project secrets, or in `app/.env`). When these are set, the app uses Turso instead of the local file.
+3. Create the tables in Turso:
+   ```bash
+   npm run db:turso
+   ```
+4. Copy your local data (tenants, users, leads, contacts, consent, attribution, activities, bookings, audit, branding) to Turso:
+   ```bash
+   npm run db:copy
+   ```
+   The copy keeps existing Turso rows and can be run again. Login sessions are not copied; sign in again after the switch.
+5. Restart the app. It now reads and writes Turso only.
+
+Notes:
+- `npm run db:turso -- --seed` seeds an empty Turso database with demo data when you do not want to copy the local data.
+- `app/.data/aqtively.db` is then only the local development copy.
+- Turso has a free tier. Check its current limits (storage, rows read/written, backups) on the Turso website.
+- Use HTTPS in front of the app and a strong API key. Rotate the demo website key before real use.
+
+## Publish at crm.aqtively.com (Render)
+
+The preview link is temporary. For the real address `https://crm.aqtively.com`, the app must run on a Node host with HTTPS and the domain must point to it. Render fits this app: Node web service, custom domain, automatic HTTPS. The database stays in Turso.
+
+1. Push this project to a GitHub repository (the workspace root, so `render.yaml` and `app/` are in the repo).
+2. In Render: **New → Blueprint**, pick the repository, and apply. `render.yaml` sets the build command (`npm ci && npm run build`), the start command (`npm start`), the health check (`/api/health`) and the folder (`app`).
+3. In the Render service, open **Environment** and add the secret values: `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `DEMO_INGEST_KEY`, `OWNER_PASSWORD`. The other values come from `render.yaml`.
+4. In the Render service, open **Settings → Custom Domains**, add `crm.aqtively.com`, and copy the CNAME target that Render shows.
+5. At the DNS provider for `aqtively.com`, add a `CNAME` record: name `crm`, target = the value from Render. Wait for DNS to update; Render issues the HTTPS certificate automatically.
+6. Open `https://crm.aqtively.com`, sign in, and check one lead and one booking.
+
+Notes:
+- Do not run `npm run seed` against Turso again unless you want demo data. Your real owner and leads are already there.
+- The webhook URL shown in Settings uses the address in the browser, so on `https://crm.aqtively.com` it shows `https://crm.aqtively.com/api/v1/calendar/bookings`.
+- `examples/website-form.html` posts to `https://crm.aqtively.com/api/v1/ingest/leads`. Change `ENDPOINT` for local tests.
+
+## Lead intake API
+
+`POST /api/v1/ingest/leads`
+
+Headers:
+- `Content-Type: application/json`
+- `x-api-key: <source key>` (the demo key is `DEMO_INGEST_KEY` in `.env`)
+- `Idempotency-Key: <unique id>` (recommended; a repeat returns the same lead with HTTP 200)
+
+```bash
+curl -X POST http://127.0.0.1:3000/api/v1/ingest/leads \
+  -H 'Content-Type: application/json' \
+  -H 'x-api-key: aqtively_demo_website_key_2026' \
+  -H 'Idempotency-Key: web-001' \
+  -d '{
+    "first_name": "Maria",
+    "last_name": "Lopez",
+    "email": "maria.lopez@example.com",
+    "phone": "(813) 555-0142",
+    "city": "Tampa", "state": "FL", "zip": "33607",
+    "product_interest": "final_expense",
+    "attribution": {
+      "utm_source": "google", "utm_medium": "cpc", "utm_campaign": "final-expense-fl",
+      "landing_page_url": "https://example.com/final-expense"
+    },
+    "consent": [{
+      "channel": "call", "purpose": "marketing", "status": "granted",
+      "text": "I agree to be contacted by phone about life insurance options. I can opt out at any time."
+    }]
+  }'
+```
+
+Response (201 created, or 200 when an idempotent repeat):
+
+```json
+{
+  "lead_id": "…", "person_id": "…", "score": 85,
+  "created": true, "idempotent": false,
+  "possible_duplicate": false, "do_not_contact": false
+}
+```
+
+Valid `product_interest`: `final_expense`, `term_life`, `iul`, `whole_life`, `living_benefits`, `mortgage_protection`, `business_protection`, `key_person`, `buy_sell`, `annuity`, `other`.
+Valid `state`: two-letter code from the list at `/api/meta`.
+Valid consent `channel`: `call`, `sms`, `email`, `whatsapp`; `purpose`: `service`, `marketing`; `status`: `granted`, `revoked`.
+
+See `examples/website-form.html` for a small bilingual form you can host on any website. The Settings page shows the webhook URL and API key with copy buttons.
+
+## Calendar booking intake API (any calendar tool)
+
+`POST /api/v1/calendar/bookings`
+
+Headers: `Content-Type: application/json` and `x-api-key: <any active API key>`. Optional query: `?provider=calendly` (or `calcom`, `acuity`, or your own name). Without it, the server detects Calendly and Cal.com shapes and uses `generic` for everything else.
+
+```bash
+curl -X POST http://127.0.0.1:3000/api/v1/calendar/bookings \
+  -H 'Content-Type: application/json' \
+  -H 'x-api-key: aqtively_demo_website_key_2026' \
+  -d '{
+    "id": "booking-123",
+    "provider": "generic",
+    "first_name": "Maria",
+    "last_name": "Lopez",
+    "email": "maria.lopez@example.com",
+    "phone": "(813) 555-0142",
+    "start_time": "2027-01-05T15:00:00Z",
+    "end_time": "2027-01-05T15:30:00Z",
+    "event_title": "Life insurance review",
+    "calendar_name": "Main Calendar",
+    "meeting_url": "https://zoom.us/j/123",
+    "city": "Tampa",
+    "state": "FL"
+  }'
+```
+
+Response (201 new booking, 200 idempotent repeat):
+
+```json
+{
+  "booking_id": "…", "lead_id": "…", "person_id": "…",
+  "lead_created": true, "idempotent": false,
+  "provider": "generic", "status": "booked", "start_time": "2027-01-05T15:00:00.000Z"
+}
+```
+
+Supported shapes:
+
+- **Calendly webhook v2:** `event: "invitee.created"` or `"invitee.canceled"`, with `payload.uri`, `payload.name`, `payload.email`, `payload.event.start_time`, `payload.event.name`, `payload.event.location.join_url`. Phone is read from `questions_and_answers` when a question mentions phone.
+- **Cal.com webhook:** `triggerEvent: "BOOKING_CREATED"`, `"BOOKING_RESCHEDULED"` or `"BOOKING_CANCELLED"`, with `payload.uid`, `payload.title`, `payload.startTime`, `payload.attendees[0]` and `payload.metadata.videoCallUrl`.
+- **Acuity style (flat):** `id`, `firstName`, `lastName`, `email`, `phone`, `datetime`, `type`, `calendar`.
+- **Any other tool:** send JSON with `first_name`/`last_name` (or `name`), an email or phone, and `start_time` (or `startTime`, `datetime`, `start`). Optional: `end_time`, `id`, `title` or `event_title`, `calendar_name`, `meeting_url`, `location`, `timezone`, `city`, `state`, `zip`, `product_interest`, `consent`, `attribution`.
+
+How a booking is processed:
+
+1. Verify the API key.
+2. Read and normalize the booking fields.
+3. Find the person by email or phone. If that person already has a lead, link the booking to that lead. Otherwise create a lead with the `calendar_booking` source.
+4. Save the booking (unique per tenant, calendar tool and external booking id). A repeat updates the same booking row.
+5. For a new, rescheduled or completed booking, move the lead forward to Appointment scheduled or Appointment completed and set the next step. Add an Appointment entry to the lead timeline and an audit row.
+6. A cancellation marks the booking cancelled and adds an Appointment entry to the timeline. It does not move the lead backwards.
+
+All active API keys work for bookings. No provider allow-list or plan check exists.
+
+### CRM endpoints (cookie session required)
+
+| Method | Path | Use |
+|---|---|---|
+| POST | `/api/auth/login` | Sign in (`{ email, password }`) |
+| POST | `/api/auth/logout` | Sign out |
+| GET | `/api/auth/me` | Current user |
+| PATCH | `/api/auth/locale` | Save language (`{ locale: "en" \| "es" }`) |
+| GET | `/api/branding` | Public branding for the login page (no auth) |
+| GET | `/api/settings/branding` | Branding for the signed-in user |
+| PATCH | `/api/settings/branding` | Save brand name, tagline, logo and colors (owner or admin) |
+| GET | `/api/settings/integrations` | Webhook paths and demo API key (owner or admin) |
+| GET | `/api/leads?tab=&q=` | List leads; tabs: `new`, `hot`, `followup`, `appointment` |
+| POST | `/api/leads` | Add a lead by hand |
+| GET | `/api/leads/:id` | Lead, person, attributions, consents, timeline, bookings |
+| POST | `/api/leads/:id/activities` | Add a note (`{ body }`) |
+| GET | `/api/bookings` | Calendar bookings with their leads |
+| GET | `/api/dashboard` | Counts, stages, source mix |
+| GET | `/api/meta` | States, stages, products |
+| GET | `/api/health` | Health check |
+
+Branding payload:
+
+```json
+{
+  "brand_name": "Acme Insurance CRM",
+  "brand_tagline": "Protect every family",
+  "logo_url": "https://example.com/logo.png",
+  "color_primary": "#123d2b",
+  "color_accent": "#e0a526",
+  "color_bg": "#f3f7f3"
+}
+```
+
+Colors are six-digit hex values. `logo_url` can be empty, an `http(s)` URL, or an image data URL up to 200 KB (the Settings page makes it for you when you upload). If `brand_tagline` is empty, the app uses its translated default tagline.
+
+## Database access model
+
+- The app uses `@libsql/client` against a local libSQL file (development) or Turso (cloud).
+- SQLite has no row-level security. Tenant isolation is enforced in the app: every business query filters by `tenant_id` from `TENANT_ID` / the transaction context. Tests check that one tenant cannot list or open another tenant's lead.
+- Append-only tables, CHECK constraints, `updated_at` triggers and the `person_contact_permissions` view are enforced in the database.
+- Phase 1 has one tenant from `TENANT_ID` in `.env`. Branding and bookings are stored per tenant, so the schema is ready for multiple tenants. Login lookup for multiple tenants needs a tenant selector or subdomain (not in Phase 1).
+
+Implementation note: unique constraints on `person_identities` are per tenant; the seeded and tested path assumes one email and one phone per person. Household sharing can be added later by moving shared values to `households`.
+
+## Privacy and compliance notes
+
+- No medical or underwriting data is collected in Phase 1.
+- Consent text, status, channel, purpose, timestamp, IP and user agent are stored as evidence. Consent rows cannot be changed or deleted; a revocation is a new row.
+- `person_contact_permissions` view gives the latest consent per channel and purpose.
+- Bookings create leads from calendar invitees. A booking is not proof of marketing consent. Only consent sent with the booking payload is stored as consent proof. Do not use booking data for marketing calls or texts without consent.
+- Consent enforcement before calls/messages comes with telephony and messaging in Phase 2.
+- This build is nationwide, but **rules differ by state** (recording consent, calling time, consent wording). Review with counsel before outbound calling or texting.
+
+## Project layout
+
+```
+app/
+  server/
+    migrations/001_init.sql      SQLite schema: tables, indexes, triggers, view
+    src/                         config, db (libSQL), auth, leads, bookings, branding, api app, seed
+    scripts/setup-db.ts          local file: migrations + seed (--reset to wipe)
+    scripts/turso-db.ts          Turso: schema migrations (--seed optional)
+    scripts/copy-to-turso.ts     copies local data to Turso
+    tests/                       integration tests
+  web/src/                       React + TypeScript UI, branding theme, i18n dictionaries
+  examples/website-form.html     embeddable bilingual form example
+  .data/                         local libSQL database file (ignored by git)
+```
+
+## Next phase (not built)
+
+Email (Microsoft 365 Graph), SMS/WhatsApp adapters, telephony (WebRTC + Asterisk), AI transcription/coach/assistant, stage-change editing, CSV import, tasks and reminders, teams and permissions beyond owner, multi-tenant login selector, two-way calendar sync.

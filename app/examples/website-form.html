@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Life Insurance Quote — Example Lead Form (EN/ES)</title>
+<style>
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:#f4f6fb;color:#12203a;display:grid;place-items:center;min-height:100vh;padding:18px}
+  .card{background:#fff;border:1px solid #e3e8f1;border-radius:16px;max-width:520px;width:100%;padding:24px;box-shadow:0 18px 40px -28px rgba(15,30,61,.35)}
+  h1{font-size:21px;margin:0 0 4px}
+  p.sub{margin:0 0 16px;color:#66748c;font-size:13px}
+  label{display:block;font-size:12px;font-weight:650;color:#3c4a63;margin:10px 0 4px}
+  input,select{width:100%;box-sizing:border-box;border:1px solid #e3e8f1;border-radius:9px;padding:9px 11px;font:inherit;background:#fff}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .check{display:flex;gap:9px;align-items:flex-start;margin:14px 0;font-size:12.5px;background:#f4f6fb;border:1px solid #e3e8f1;border-radius:10px;padding:10px}
+  button{width:100%;border:0;border-radius:10px;padding:11px;font:inherit;font-weight:700;background:#0f1e3d;color:#fff;cursor:pointer}
+  button:disabled{opacity:.6;cursor:wait}
+  .lang{display:flex;justify-content:flex-end;gap:6px;margin-bottom:8px}
+  .lang button{width:auto;padding:5px 10px;font-size:12px;background:#eef2f8;color:#12203a}
+  .lang button.on{background:#0f1e3d;color:#fff}
+  .msg{margin-top:12px;font-size:12.5px;border-radius:9px;padding:9px 11px}
+  .ok{background:#e6f5ee;color:#0b5e41;border:1px solid #bfe5d3}
+  .err{background:#fdecea;color:#8f1d14;border:1px solid #f4c7c2}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="lang">
+    <button type="button" onclick="setLang('en')" id="btn-en" class="on">English</button>
+    <button type="button" onclick="setLang('es')" id="btn-es">Español</button>
+  </div>
+  <h1 id="t-title">Get your free life insurance quote</h1>
+  <p class="sub" id="t-sub">No obligation. A licensed agent will contact you.</p>
+
+  <form id="lead-form">
+    <div class="row">
+      <div><label id="t-first">First name *</label><input name="first_name" required></div>
+      <div><label id="t-last">Last name *</label><input name="last_name" required></div>
+    </div>
+    <div class="row">
+      <div><label id="t-phone">Phone *</label><input name="phone" type="tel" required placeholder="(813) 555-0100"></div>
+      <div><label id="t-email">Email</label><input name="email" type="email"></div>
+    </div>
+    <div class="row">
+      <div><label id="t-city">City</label><input name="city"></div>
+      <div><label id="t-state">State</label>
+        <select name="state" id="state-select"><option value="">—</option></select>
+      </div>
+    </div>
+    <label id="t-product">What do you want to protect?</label>
+    <select name="product_interest" id="product-select">
+      <option value="final_expense">Final Expense</option>
+      <option value="term_life">Term Life</option>
+      <option value="mortgage_protection">Mortgage Protection</option>
+      <option value="iul">IUL</option>
+      <option value="whole_life">Whole Life</option>
+    </select>
+    <label class="check">
+      <input type="checkbox" id="consent" required>
+      <span id="t-consent"></span>
+    </label>
+    <button type="submit" id="t-submit">Request my quote</button>
+    <div id="msg"></div>
+  </form>
+</div>
+
+<script>
+// Configure these two values for your deployment.
+const ENDPOINT = 'https://crm.aqtively.com/api/v1/ingest/leads';
+const API_KEY = 'aqtively_demo_website_key_2026'; // DEMO key. Use a proxy or a restricted site key in production, and rotate it.
+
+const I18N = {
+  en: {
+    title: 'Get your free life insurance quote',
+    sub: 'No obligation. A licensed agent will contact you.',
+    first: 'First name *', last: 'Last name *', phone: 'Phone *', email: 'Email',
+    city: 'City', state: 'State', product: 'What do you want to protect?', submit: 'Request my quote',
+    consent: 'I agree to be contacted by phone, text message and email about life insurance options. I understand I can opt out at any time.',
+    ok: 'Thank you. Your request was received.', err: 'Could not send your request. Please try again.'
+  },
+  es: {
+    title: 'Obtenga su cotización gratis de seguro de vida',
+    sub: 'Sin obligación. Un agente licenciado lo contactará.',
+    first: 'Nombre *', last: 'Apellido *', phone: 'Teléfono *', email: 'Correo electrónico',
+    city: 'Ciudad', state: 'Estado', product: '¿Qué desea proteger?', submit: 'Solicitar mi cotización',
+    consent: 'Acepto que me contacten por teléfono, mensaje de texto y correo electrónico sobre opciones de seguros de vida. Entiendo que puedo darme de baja en cualquier momento.',
+    ok: 'Gracias. Recibimos su solicitud.', err: 'No se pudo enviar su solicitud. Intente otra vez.'
+  }
+};
+let lang = 'en';
+
+function setLang(next) {
+  lang = next;
+  document.documentElement.lang = next;
+  const d = I18N[next];
+  document.getElementById('btn-en').className = next === 'en' ? 'on' : '';
+  document.getElementById('btn-es').className = next === 'es' ? 'on' : '';
+  document.getElementById('t-title').textContent = d.title;
+  document.getElementById('t-sub').textContent = d.sub;
+  document.getElementById('t-first').textContent = d.first;
+  document.getElementById('t-last').textContent = d.last;
+  document.getElementById('t-phone').textContent = d.phone;
+  document.getElementById('t-email').textContent = d.email;
+  document.getElementById('t-city').textContent = d.city;
+  document.getElementById('t-state').textContent = d.state;
+  document.getElementById('t-product').textContent = d.product;
+  document.getElementById('t-submit').textContent = d.submit;
+  document.getElementById('t-consent').textContent = d.consent;
+}
+
+// Capture UTM values from the page URL.
+const params = new URLSearchParams(window.location.search);
+const utm = {};
+for (const k of ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content']) {
+  if (params.get(k)) utm[k] = params.get(k);
+}
+
+// Load states and products from the CRM.
+fetch(ENDPOINT.replace('/api/v1/ingest/leads', '/api/meta'))
+  .then((r) => r.json())
+  .then((meta) => {
+    const stateSelect = document.getElementById('state-select');
+    for (const s of meta.states) {
+      const o = document.createElement('option');
+      o.value = s.code; o.textContent = s.name;
+      stateSelect.appendChild(o);
+    }
+    const productSelect = document.getElementById('product-select');
+    productSelect.innerHTML = '';
+    for (const p of meta.products) {
+      const o = document.createElement('option');
+      o.value = p; o.textContent = p.replaceAll('_', ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+      productSelect.appendChild(o);
+    }
+  })
+  .catch(() => {});
+
+document.getElementById('lead-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const msg = document.getElementById('msg');
+  const button = document.getElementById('t-submit');
+  const consentText = I18N[lang].consent;
+  const payload = {
+    first_name: fd.get('first_name'),
+    last_name: fd.get('last_name'),
+    phone: fd.get('phone'),
+    email: fd.get('email') || null,
+    city: fd.get('city') || null,
+    state: fd.get('state') || null,
+    product_interest: fd.get('product_interest') || null,
+    attribution: { ...utm, referrer: document.referrer || null, landing_page_url: window.location.href },
+    consent: document.getElementById('consent').checked ? [
+      { channel: 'call', purpose: 'marketing', status: 'granted', text: consentText, source: 'website_form_' + lang },
+      { channel: 'sms', purpose: 'marketing', status: 'granted', text: consentText, source: 'website_form_' + lang },
+      { channel: 'email', purpose: 'marketing', status: 'granted', text: consentText, source: 'website_form_' + lang }
+    ] : [],
+    metadata: { language: lang, page: window.location.pathname }
+  };
+  button.disabled = true;
+  msg.className = ''; msg.textContent = '';
+  try {
+    const res = await fetch(ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': API_KEY,
+        'Idempotency-Key': crypto.randomUUID()
+      },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error('request failed');
+    msg.className = 'msg ok'; msg.textContent = I18N[lang].ok;
+    e.target.reset();
+  } catch {
+    msg.className = 'msg err'; msg.textContent = I18N[lang].err;
+  } finally {
+    button.disabled = false;
+  }
+});
+setLang('en');
+</script>
+</body>
+</html>

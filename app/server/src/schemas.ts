@@ -1,0 +1,84 @@
+import { z } from 'zod';
+import { CONSENT_CHANNELS, CONSENT_PURPOSES, PRODUCTS, STATE_CODES } from './constants.js';
+
+const optionalText = (max: number) => z.string().trim().max(max).optional().nullable();
+
+export const attributionSchema = z.object({
+  utm_source: optionalText(120),
+  utm_medium: optionalText(120),
+  utm_campaign: optionalText(160),
+  utm_term: optionalText(160),
+  utm_content: optionalText(160),
+  referrer: optionalText(1000),
+  landing_page_url: optionalText(1000),
+  gclid: optionalText(200),
+  fbclid: optionalText(200),
+  fb_form_id: optionalText(200),
+  campaign_key: optionalText(160),
+}).optional();
+
+export const consentItemSchema = z.object({
+  channel: z.enum(CONSENT_CHANNELS),
+  purpose: z.enum(CONSENT_PURPOSES),
+  status: z.enum(['granted', 'revoked']),
+  text: z.string().trim().min(5).max(2000),
+  source: optionalText(80),
+  evidence: z.record(z.string(), z.unknown()).optional(),
+});
+
+export const leadInputSchema = z.object({
+  first_name: z.string().trim().min(1).max(120),
+  last_name: z.string().trim().min(1).max(120),
+  email: z.string().trim().max(320).optional().nullable(),
+  phone: z.string().trim().max(40).optional().nullable(),
+  city: optionalText(120),
+  state: z.string().trim().max(2).refine((v) => !v || STATE_CODES.has(v.toUpperCase()), {
+    message: 'invalid_state',
+  }).optional().nullable(),
+  zip: optionalText(12),
+  product_interest: z.enum(PRODUCTS).optional().nullable(),
+  next_step_label: optionalText(200),
+  next_step_at: z.string().datetime().optional().nullable(),
+  attribution: attributionSchema,
+  consent: z.array(consentItemSchema).max(20).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+
+export type LeadInput = z.infer<typeof leadInputSchema>;
+
+export const manualLeadSchema = leadInputSchema.extend({
+  source_key: z.string().trim().max(80).optional(),
+});
+
+export const loginSchema = z.object({
+  email: z.string().trim().min(3).max(320),
+  password: z.string().min(1).max(200),
+});
+
+export const localeSchema = z.object({ locale: z.enum(['en', 'es']) });
+
+export const noteSchema = z.object({ body: z.string().trim().min(1).max(4000) });
+
+export const passwordChangeSchema = z.object({
+  current_password: z.string().min(1).max(200),
+  new_password: z.string().min(8).max(200),
+});
+
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+const LOGO_DATA = /^data:image\/(png|jpe?g|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/;
+const LOGO_HTTP = /^https?:\/\/[^\s]+$/i;
+
+export const brandingSchema = z.object({
+  brand_name: z.string().trim().min(1).max(60),
+  brand_tagline: optionalText(80),
+  logo_url: z
+    .string()
+    .trim()
+    .max(300000)
+    .refine((v) => !v || LOGO_DATA.test(v) || LOGO_HTTP.test(v), { message: 'invalid_logo' })
+    .optional()
+    .nullable(),
+  color_primary: z.string().trim().regex(HEX_COLOR, 'invalid_color'),
+  color_accent: z.string().trim().regex(HEX_COLOR, 'invalid_color'),
+  color_bg: z.string().trim().regex(HEX_COLOR, 'invalid_color'),
+});

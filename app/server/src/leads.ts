@@ -1,0 +1,518 @@
+import crypto from 'node:crypto';
+import type { Db } from './db.js';
+import { DomainError } from './errors.js';
+import { normalizeEmail, normalizePhone, normalizeState, normalizeName, isEmail } from './normalize.js';
+import { getLeadBookings } from './bookings.js';
+import type { LeadInput } from './schemas.js';
+import { STAGES } from './constants.js';
+
+const uuid = () => crypto.randomUUID();
+
+export interface CreateLeadOptions {
+  sourceKey: string;
+  assignedUserId?: string | null;
+  idempotencyKey?: string | null;
+  actorType?: 'user' | 'api' | 'system';
+  actorUserId?: string | null;
+  ip?: string | null;
+  userAgent?: string | null;
+  firstSeenAt?: Date;
+}
+
+export interface ScoreReason {
+  code: string;
+  points: number;
+}
+
+const SOURCE_WEIGHTS: Record<string, number> = {
+  website: 20,
+  referral: 25,
+  meta_lead_ads: 15,
+  manual: 10,
+  vendor: 5,
+  other: 5,
+};
+
+export function computeScore(input: {
+  hasPhone: boolean;
+  hasEmail: boolean;
+  hasConsent: boolean;
+  hasProduct: boolean;
+  hasState: boolean;
+  hasCityAndZip: boolean;
+  sourceChannel: string;
+}): { score: number; reasons: ScoreReason[] } {
+  const reasons: ScoreReason[] = [];
+  const add = (code: string, points: number, ok: boolean) => {
+    if (ok && points > 0) reasons.push({ code, points });
+  };
+  add('valid_phone', 15, input.hasPhone);
+  add('valid_email', 10, input.hasEmail);
+  add('consent_granted', 15, input.hasConsent);
+  add('product_interest', 10, input.hasProduct);
+  add('state_provided', 10, input.hasState);
+  add('address_complete', 5, input.hasCityAndZip);
+  add('source_quality', SOURCE_WEIGHTS[input.sourceChannel] ?? 5, true);
+  const score = Math.min(100, reasons.reduce((sum, r) => sum + r.points, 0));
+  return { score, reasons };
+}
+
+function str(v: string | null | undefined): string | null {
+  if (v === undefined || v === null) return null;
+  const t = String(v).trim();
+  return t.length ? t : null;
+}
+
+export interface CreateLeadResult {
+  leadId: string;
+  personId: string;
+  score: number;
+  created: boolean;
+  idempotent: boolean;
+  possibleDuplicate: boolean;
+  doNotContact: boolean;
+}
+
+async function addIdentity(
+  client: Db,
+  tenantId: string,
+  personId: string,
+  kind: 'email' | 'phone',
+  value: string,
+  source: string,
+): Promise<boolean> {
+  const existing = await client.query(
+    'select person_id from person_identities where tenant_id = $1 and kind = $2 and value_normalized = $3 limit 1',
+    [tenantId, kind, value],
+  );
+  if (existing.rows[0]) return existing.rows[0].person_id === personId;
+  await client.query(
+    `insert into person_identities (id, tenant_id, person_id, kind, value_normalized, source)
+     values ($1, $2, $3, $4, $5, $6)`,
+    [uuid(), tenantId, personId, kind, value, source],
+  );
+  return true;
+}
+
+/**
+ * Create a lead from a normalized input. Runs inside a tenant-scoped transaction.
+ * - deduplicates on normalized email/phone through person_identities
+ * - stores first-source attribution, consent proof, raw payload, activity and audit
+ * - idempotency key prevents duplicate leads from webhook retries
+ */
+export async function createLead(
+  client: Db,
+  tenantId: string,
+  input: LeadInput,
+  opts: CreateLeadOptions,
+): Promise<CreateLeadResult> {
+  const idempotencyKey = str(opts.idempotencyKey ?? null);
+
+  if (idempotencyKey) {
+    const prev = await client.query(
+      `select l.id as lead_id, l.person_id, l.score, l.do_not_contact
+         from ingest_requests r join leads l on l.id = r.lead_id
+        where r.idempotency_key = $1 and r.tenant_id = $2 and l.tenant_id = $2 limit 1`,
+      [idempotencyKey, tenantId],
+    );
+    if (prev.rows[0]) {
+      const p = prev.rows[0];
+      return {
+        leadId: p.lead_id,
+        personId: p.person_id,
+        score: p.score,
+        created: false,
+        idempotent: true,
+        possibleDuplicate: false,
+        doNotContact: p.do_not_contact,
+      };
+    }
+  }
+
+  // Validate and normalize contact fields.
+  const rawEmail = str(input.email);
+  const rawPhone = str(input.phone);
+  if (!rawEmail && !rawPhone) {
+    throw new DomainError('contact_required', 422, 'Provide an email or a phone number.');
+  }
+  const emailNorm = normalizeEmail(rawEmail);
+  if (rawEmail && (!emailNorm || !isEmail(rawEmail))) {
+    throw new DomainError('invalid_email', 422, 'Email is not valid.');
+  }
+  const phoneE164 = normalizePhone(rawPhone);
+  if (rawPhone && !phoneE164) {
+    throw new DomainError('invalid_phone', 422, 'Phone is not valid.');
+  }
+  const state = normalizeState(input.state);
+  if (input.state && !state) {
+    throw new DomainError('invalid_state', 422, 'State must be a two-letter US state code.');
+  }
+
+  const sourceRes = await client.query(
+    'select id, source_key, label, channel from lead_sources where source_key = $1 and tenant_id = $2 limit 1',
+    [opts.sourceKey, tenantId],
+  );
+  const source = sourceRes.rows[0] as { id: string; source_key: string; label: string; channel: string } | undefined;
+  if (!source) {
+    throw new DomainError('unknown_source', 422, `Unknown source_key "${opts.sourceKey}".`);
+  }
+
+  // Find existing person by normalized identity. Email match first, then phone.
+  const emailMatch = emailNorm
+    ? await client.query(
+        'select person_id from person_identities where tenant_id = $1 and kind = $2 and value_normalized = $3 limit 1',
+        [tenantId, 'email', emailNorm],
+      )
+    : { rows: [] as { person_id: string }[] };
+  const phoneMatch = phoneE164
+    ? await client.query(
+        'select person_id from person_identities where tenant_id = $1 and kind = $2 and value_normalized = $3 limit 1',
+        [tenantId, 'phone', phoneE164],
+      )
+    : { rows: [] as { person_id: string }[] };
+
+  const emailPerson = emailMatch.rows[0]?.person_id ?? null;
+  const phonePerson = phoneMatch.rows[0]?.person_id ?? null;
+  let possibleDuplicate = false;
+  let personId: string | null = null;
+
+  if (emailPerson && phonePerson && emailPerson !== phonePerson) {
+    possibleDuplicate = true;
+    personId = phonePerson;
+  } else {
+    personId = phonePerson ?? emailPerson;
+  }
+
+  const firstName = normalizeName(input.first_name);
+  const lastName = normalizeName(input.last_name);
+  const city = str(input.city);
+  const zip = str(input.zip);
+  const ownerUserId = opts.assignedUserId ?? null;
+  const firstSeenAt = opts.firstSeenAt ?? new Date();
+
+  const fullName = `${firstName} ${lastName}`;
+
+  if (!personId) {
+    personId = uuid();
+    await client.query(
+      `insert into persons (id, tenant_id, first_name, last_name, email, email_normalized,
+                            phone_e164, phone_normalized, city, state, zip, owner_user_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+      [personId, tenantId, firstName, lastName, emailNorm, emailNorm, phoneE164, phoneE164, city, state, zip, ownerUserId],
+    );
+    if (emailNorm) await client.query(
+      `insert into person_identities (id, tenant_id, person_id, kind, value_normalized, source)
+       values ($1, $2, $3, 'email', $4, $5)`,
+      [uuid(), tenantId, personId, emailNorm, source.source_key],
+    );
+    if (phoneE164) await client.query(
+      `insert into person_identities (id, tenant_id, person_id, kind, value_normalized, source)
+       values ($1, $2, $3, 'phone', $4, $5)`,
+      [uuid(), tenantId, personId, phoneE164, source.source_key],
+    );
+  } else {
+    // Existing person: fill missing fields only. Never overwrite earlier data here.
+    await client.query(
+      `update persons
+          set email = coalesce(email, $2),
+              email_normalized = coalesce(email_normalized, $2),
+              phone_e164 = coalesce(phone_e164, $3),
+              phone_normalized = coalesce(phone_normalized, $3),
+              city = coalesce(city, $4),
+              state = coalesce(state, $5),
+              zip = coalesce(zip, $6),
+              owner_user_id = coalesce(owner_user_id, $7),
+              version = version + 1
+        where id = $1 and tenant_id = $8`,
+      [personId, emailNorm, phoneE164, city, state, zip, ownerUserId, tenantId],
+    );
+    if (emailNorm) {
+      const ok = await addIdentity(client, tenantId, personId, 'email', emailNorm, source.source_key);
+      if (!ok) possibleDuplicate = true;
+    }
+    if (phoneE164) {
+      const ok = await addIdentity(client, tenantId, personId, 'phone', phoneE164, source.source_key);
+      if (!ok) possibleDuplicate = true;
+    }
+  }
+
+  // Suppression check.
+  let doNotContact = false;
+  if (emailNorm || phoneE164) {
+    const sup = await client.query(
+      `select 1 from suppression_list
+        where tenant_id = $1
+          and ((kind = 'email' and value_normalized = $2)
+            or (kind = 'phone' and value_normalized = $3))
+        limit 1`,
+      [tenantId, emailNorm ?? '', phoneE164 ?? ''],
+    );
+    doNotContact = (sup.rowCount ?? 0) > 0;
+  }
+
+  // Optional campaign link from UTM campaign or campaign key.
+  const attr = input.attribution ?? {};
+  const campaignLookup = str(attr.utm_campaign) ?? str(attr.campaign_key);
+  let campaignId: string | null = null;
+  if (campaignLookup) {
+    const c = await client.query(
+      'select id from campaigns where tenant_id = $2 and (utm_campaign = $1 or name = $1) order by (utm_campaign = $1) desc limit 1',
+      [campaignLookup, tenantId],
+    );
+    campaignId = c.rows[0]?.id ?? null;
+  }
+
+  const grantedConsents = (input.consent ?? []).filter((c) => c.status === 'granted');
+  const { score, reasons } = computeScore({
+    hasPhone: Boolean(phoneE164),
+    hasEmail: Boolean(emailNorm),
+    hasConsent: grantedConsents.length > 0,
+    hasProduct: Boolean(input.product_interest),
+    hasState: Boolean(state),
+    hasCityAndZip: Boolean(city && zip),
+    sourceChannel: source.channel,
+  });
+
+  const leadId = uuid();
+  await client.query(
+    `insert into leads (id, tenant_id, person_id, lead_source_id, campaign_id, status, score,
+                        score_reasons, product_interest, next_step_label, next_step_at,
+                        assigned_user_id, do_not_contact, source_detail, first_seen_at)
+     values ($1, $2, $3, $4, $5, 'new', $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+    [
+      leadId,
+      tenantId,
+      personId,
+      source.id,
+      campaignId,
+      score,
+      JSON.stringify(reasons),
+      input.product_interest ?? null,
+      str(input.next_step_label),
+      input.next_step_at ?? null,
+      ownerUserId,
+      doNotContact,
+      JSON.stringify(input.metadata ?? {}),
+      firstSeenAt,
+    ],
+  );
+
+  await client.query(
+    `insert into lead_attributions (id, tenant_id, lead_id, source_key, campaign_key,
+                                    utm_source, utm_medium, utm_campaign, utm_term, utm_content,
+                                    referrer, landing_page_url, gclid, fbclid, fb_form_id,
+                                    occurred_at, raw_payload)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+    [
+      uuid(), tenantId, leadId, source.source_key, str(attr.campaign_key),
+      str(attr.utm_source), str(attr.utm_medium), str(attr.utm_campaign), str(attr.utm_term), str(attr.utm_content),
+      str(attr.referrer), str(attr.landing_page_url), str(attr.gclid), str(attr.fbclid), str(attr.fb_form_id),
+      firstSeenAt, JSON.stringify(input.metadata ?? {}),
+    ],
+  );
+
+  const evidenceBase = {
+    ip: opts.ip ?? null,
+    user_agent: opts.userAgent ?? null,
+    source_key: source.source_key,
+  };
+
+  for (const c of input.consent ?? []) {
+    await client.query(
+      `insert into consent_records (id, tenant_id, person_id, lead_id, channel, purpose, status,
+                                    consent_text, evidence, granted_at, revoked_at, source)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+      [
+        uuid(), tenantId, personId, leadId, c.channel, c.purpose, c.status, c.text,
+        JSON.stringify({ ...evidenceBase, ...(c.evidence ?? {}) }),
+        firstSeenAt,
+        c.status === 'revoked' ? new Date() : null,
+        c.source ?? 'form',
+      ],
+    );
+  }
+
+  await client.query(
+    `insert into lead_activities (id, tenant_id, lead_id, person_id, type, body, metadata, occurred_at, actor_user_id)
+     values ($1, $2, $3, $4, 'lead_created', $5, $6, $7, $8)`,
+    [
+      uuid(), tenantId, leadId, personId,
+      possibleDuplicate ? 'Possible duplicate: another person already uses one of these contact values.' : null,
+      JSON.stringify({ source_key: source.source_key, score }),
+      firstSeenAt,
+      opts.actorUserId ?? null,
+    ],
+  );
+
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, $2, $3, 'lead.created', 'lead', $4, $5, $6)`,
+    [
+      tenantId,
+      opts.actorType ?? 'system',
+      opts.actorUserId ?? null,
+      leadId,
+      JSON.stringify({ person_id: personId, source_key: source.source_key, score, name: fullName }),
+      opts.ip ?? null,
+    ],
+  );
+
+  if (idempotencyKey) {
+    await client.query(
+      `insert into ingest_requests (id, tenant_id, idempotency_key, lead_id)
+       values ($1, $2, $3, $4)
+       on conflict (tenant_id, idempotency_key) do nothing`,
+      [uuid(), tenantId, idempotencyKey, leadId],
+    );
+  }
+
+  return { leadId, personId, score, created: true, idempotent: false, possibleDuplicate, doNotContact };
+}
+
+// ---------- reads ----------
+
+export interface LeadListParams {
+  tab?: string | null;
+  q?: string | null;
+  limit?: number;
+}
+
+export async function listLeads(client: Db, params: LeadListParams, tenantId: string): Promise<unknown[]> {
+  const where: string[] = ['l.tenant_id = $1'];
+  const values: unknown[] = [tenantId];
+  let i = 2;
+
+  if (params.tab === 'new') where.push(`l.status = 'new'`);
+  else if (params.tab === 'hot') where.push(`l.score >= 75 and l.status not in ('lost')`);
+  else if (params.tab === 'followup') where.push(`l.status in ('contact_attempted', 'contacted', 'nurture')`);
+  else if (params.tab === 'appointment') where.push(`l.status in ('appointment_scheduled', 'appointment_completed')`);
+
+  const q = str(params.q);
+  if (q) {
+    values.push(`%${q.replace(/[%_\\]/g, (m) => '\\' + m)}%`);
+    const p = `$${i++}`;
+    where.push(`(p.first_name like ${p} escape '\\' or p.last_name like ${p} escape '\\'
+                 or (p.first_name || ' ' || p.last_name) like ${p} escape '\\'
+                 or p.email like ${p} escape '\\' or p.phone_e164 like ${p} escape '\\')`);
+  }
+
+  const limit = Math.min(Math.max(params.limit ?? 200, 1), 500);
+  values.push(limit);
+
+  const sql = `
+    select l.id, l.status, l.score, l.product_interest, l.next_step_label, l.next_step_at,
+           l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.person_id,
+           p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state,
+           ls.label as source_label, ls.source_key as source_key, ls.channel as source_channel,
+           u.full_name as owner_name
+      from leads l
+      join persons p on p.id = l.person_id
+      join lead_sources ls on ls.id = l.lead_source_id
+      left join users u on u.id = l.assigned_user_id
+     where ${where.join(' and ')}
+     order by l.score desc, l.first_seen_at desc
+     limit $${i}`;
+
+  const { rows } = await client.query(sql, values);
+  return rows;
+}
+
+export async function getLeadDetail(client: Db, leadId: string, tenantId: string): Promise<unknown | null> {
+  const lead = await client.query(
+    `select l.id, l.status, l.score, l.score_reasons, l.product_interest, l.next_step_label,
+            l.next_step_at, l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.source_detail,
+            l.person_id, p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.zip,
+            ls.label as source_label, ls.source_key as source_key, ls.channel as source_channel,
+            u.full_name as owner_name
+       from leads l
+       join persons p on p.id = l.person_id
+       join lead_sources ls on ls.id = l.lead_source_id
+       left join users u on u.id = l.assigned_user_id
+      where l.id = $1 and l.tenant_id = $2`,
+    [leadId, tenantId],
+  );
+  if (!lead.rows[0]) return null;
+
+  const attributions = await client.query(
+    `select id, source_key, campaign_key, utm_source, utm_medium, utm_campaign, utm_term,
+            utm_content, referrer, landing_page_url, gclid, fbclid, fb_form_id, occurred_at, raw_payload
+       from lead_attributions where lead_id = $1 and tenant_id = $2 order by occurred_at asc`,
+    [leadId, tenantId],
+  );
+  const consents = await client.query(
+    `select id, channel, purpose, status, consent_text, evidence, granted_at, revoked_at, source, lead_id
+       from consent_records where person_id = $1 and tenant_id = $2 order by granted_at desc`,
+    [lead.rows[0].person_id, tenantId],
+  );
+  const activities = await client.query(
+    `select a.id, a.type, a.body, a.metadata, a.occurred_at, u.full_name as actor_name
+       from lead_activities a left join users u on u.id = a.actor_user_id
+      where a.lead_id = $1 and a.tenant_id = $2 order by a.occurred_at desc`,
+    [leadId, tenantId],
+  );
+  return {
+    lead: lead.rows[0],
+    attributions: attributions.rows,
+    consents: consents.rows,
+    activities: activities.rows,
+    bookings: await getLeadBookings(client, leadId, tenantId),
+  };
+}
+
+export async function addNote(
+  client: Db,
+  tenantId: string,
+  leadId: string,
+  body: string,
+  userId: string,
+  ip?: string | null,
+): Promise<unknown> {
+  const lead = await client.query('select person_id from leads where id = $1 and tenant_id = $2', [leadId, tenantId]);
+  if (!lead.rows[0]) throw new DomainError('not_found', 404, 'Lead not found.');
+  const id = uuid();
+  const { rows } = await client.query(
+    `insert into lead_activities (id, tenant_id, lead_id, person_id, type, body, actor_user_id)
+     values ($1, $2, $3, $4, 'note', $5, $6)
+     returning id, type, body, occurred_at`,
+    [id, tenantId, leadId, lead.rows[0].person_id, body, userId],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'lead.note_added', 'lead', $3, $4, $5)`,
+    [tenantId, userId, leadId, JSON.stringify({ activity_id: id }), ip ?? null],
+  );
+  return rows[0];
+}
+
+export async function getDashboard(client: Db, tenantId: string) {
+  const dayStart = new Date();
+  dayStart.setUTCHours(0, 0, 0, 0);
+  const cards = await client.query(
+    `select
+       count(*) as total,
+       coalesce(sum(case when first_seen_at >= $2 then 1 else 0 end), 0) as new_today,
+       coalesce(sum(case when status = 'new' and last_contacted_at is null then 1 else 0 end), 0) as not_contacted,
+       coalesce(sum(case when status = 'appointment_scheduled' then 1 else 0 end), 0) as appointments,
+       coalesce(sum(case when score >= 75 and status <> 'lost' then 1 else 0 end), 0) as hot
+     from leads where tenant_id = $1`,
+    [tenantId, dayStart.toISOString()],
+  );
+  const stagesRes = await client.query(
+    'select status, count(*) as count from leads where tenant_id = $1 group by status',
+    [tenantId],
+  );
+  const stageMap = new Map<string, number>();
+  for (const row of stagesRes.rows) stageMap.set(row.status, row.count);
+  const stages = STAGES.map((status) => ({ status, count: stageMap.get(status) ?? 0 }));
+
+  const sourcesRes = await client.query(
+    `select ls.source_key as key, ls.label, count(*) as count
+       from leads l join lead_sources ls on ls.id = l.lead_source_id
+      where l.tenant_id = $1
+      group by ls.source_key, ls.label
+      order by count desc`,
+    [tenantId],
+  );
+
+  return { cards: cards.rows[0], stages, sources: sourcesRes.rows };
+}

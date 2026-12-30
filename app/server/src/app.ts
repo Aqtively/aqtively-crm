@@ -1,0 +1,454 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import cookie from '@fastify/cookie';
+import fastifyStatic from '@fastify/static';
+import { z } from 'zod';
+import { config } from './config.js';
+import { pool, withTenant, type Db } from './db.js';
+import { DomainError } from './errors.js';
+import {
+  SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
+  type SessionUser,
+} from './auth.js';
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema } from './schemas.js';
+import {
+  addNote, createLead, getDashboard, getLeadDetail, listLeads,
+} from './leads.js';
+import { getBranding, updateBranding } from './branding.js';
+import { getLeadBookings, ingestBooking, listBookings } from './bookings.js';
+import { STAGES, PRODUCTS, US_STATES, CONSENT_CHANNELS, CONSENT_PURPOSES } from './constants.js';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Simple in-memory login throttle. Good enough for one server and one owner.
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_MAX = 8;
+
+function throttleLogin(key: string): boolean {
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry || entry.resetAt < now) {
+    loginAttempts.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+    return true;
+  }
+  entry.count += 1;
+  return entry.count <= LOGIN_MAX;
+}
+
+function clearLoginAttempts(key: string): void {
+  loginAttempts.delete(key);
+}
+
+function cookieOptions(req: FastifyRequest) {
+  // Preview runs inside an HTTPS iframe, so cross-site cookies need SameSite=None there.
+  const secure = req.protocol === 'https';
+  return {
+    httpOnly: true,
+    sameSite: secure ? ('none' as const) : ('lax' as const),
+    secure,
+    path: '/',
+    maxAge: 30 * 24 * 60 * 60,
+  };
+}
+
+async function currentUser(req: FastifyRequest): Promise<SessionUser | null> {
+  const token = req.cookies?.[SESSION_COOKIE];
+  if (!token) return null;
+  return withTenant(config.tenantId, (c) => getUserBySession(c, hashToken(token), config.tenantId));
+}
+
+async function requireUser(req: FastifyRequest, reply: FastifyReply): Promise<SessionUser | null> {
+  const user = await currentUser(req);
+  if (!user) {
+    reply.code(401).send({ error: 'unauthorized' });
+    return null;
+  }
+  return user;
+}
+
+async function requireAdmin(req: FastifyRequest, reply: FastifyReply): Promise<SessionUser | null> {
+  const user = await requireUser(req, reply);
+  if (!user) return null;
+  if (user.role !== 'owner' && user.role !== 'admin') {
+    reply.code(403).send({ error: 'forbidden' });
+    return null;
+  }
+  return user;
+}
+
+/** Resolve an active API key to its lead source. Works for any ingest or booking key. */
+async function findApiKey(client: Db, apiKey: string, tenantId: string): Promise<{ source_key: string } | null> {
+  const keyHash = crypto.createHash('sha256').update(apiKey).digest('hex');
+  const keyRow = await client.query(
+    `select ls.source_key
+       from api_keys k join lead_sources ls on ls.id = k.lead_source_id
+      where k.key_hash = $1 and k.revoked_at is null and k.tenant_id = $2 and ls.tenant_id = $2 limit 1`,
+    [keyHash, tenantId],
+  );
+  return (keyRow.rows[0] as { source_key: string } | undefined) ?? null;
+}
+
+export async function buildApp(): Promise<FastifyInstance> {
+  const app = Fastify({
+    logger: process.env.NODE_ENV === 'test' ? false : { level: process.env.LOG_LEVEL ?? 'warn' },
+    trustProxy: true,
+    bodyLimit: 1024 * 1024,
+  });
+
+  await app.register(cookie);
+
+  app.addHook('onSend', async (_req, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+  });
+
+  // ---------- health and meta ----------
+  app.get('/api/health', async () => {
+    await pool.query('select 1');
+    return { ok: true };
+  });
+
+  app.get('/api/meta', async () => ({
+    states: US_STATES,
+    stages: STAGES,
+    products: PRODUCTS,
+    consent_channels: CONSENT_CHANNELS,
+    consent_purposes: CONSENT_PURPOSES,
+  }));
+
+  // ---------- public branding (login page) ----------
+  app.get('/api/branding', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-cache');
+    return withTenant(config.tenantId, (c) => getBranding(c, config.tenantId));
+  });
+
+  // ---------- auth ----------
+  app.post('/api/auth/login', async (req, reply) => {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const emailNorm = parsed.data.email.toLowerCase();
+    const throttleKey = `${req.ip}|${emailNorm}`;
+    if (!throttleLogin(throttleKey)) {
+      return reply.code(429).send({ error: 'too_many_attempts' });
+    }
+
+    const result = await withTenant(config.tenantId, async (client) => {
+      const { rows } = await client.query(
+        `select id, email, full_name, role, locale, password_hash
+           from users where email_normalized = $1 and is_active = 1 and tenant_id = $2 limit 1`,
+        [emailNorm, config.tenantId],
+      );
+      const user = rows[0];
+      if (!user) return null;
+      const ok = await verifyPassword(parsed.data.password, user.password_hash);
+      if (!ok) return null;
+      const session = await createSession(client, config.tenantId, user.id, {
+        ip: req.ip,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+      });
+      return {
+        user: { id: user.id, email: user.email, full_name: user.full_name, role: user.role, locale: user.locale },
+        ...session,
+      };
+    });
+
+    if (!result) return reply.code(401).send({ error: 'invalid_credentials' });
+    clearLoginAttempts(throttleKey);
+    reply.setCookie(SESSION_COOKIE, result.token, cookieOptions(req));
+    return { user: result.user };
+  });
+
+  app.post('/api/auth/logout', async (req, reply) => {
+    const token = req.cookies?.[SESSION_COOKIE];
+    if (token) {
+      await withTenant(config.tenantId, (c) => deleteSession(c, hashToken(token), config.tenantId));
+    }
+    reply.clearCookie(SESSION_COOKIE, { path: '/' });
+    return { ok: true };
+  });
+
+  app.get('/api/auth/me', async (req, reply) => {
+    const user = await currentUser(req);
+    if (!user) return reply.code(401).send({ error: 'unauthorized' });
+    return {
+      user: { id: user.id, email: user.email, full_name: user.full_name, role: user.role, locale: user.locale },
+    };
+  });
+
+  app.patch('/api/auth/locale', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = localeSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    await withTenant(config.tenantId, (c) =>
+      c.query('update users set locale = $1 where id = $2 and tenant_id = $3', [parsed.data.locale, user.id, config.tenantId]),
+    );
+    return { ok: true, locale: parsed.data.locale };
+  });
+
+  app.post('/api/auth/password', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = passwordChangeSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const changed = await withTenant(config.tenantId, async (client) => {
+      const { rows } = await client.query(
+        'select password_hash from users where id = $1 and tenant_id = $2',
+        [user.id, config.tenantId],
+      );
+      if (!rows[0]) return false;
+      if (!(await verifyPassword(parsed.data.current_password, rows[0].password_hash))) return false;
+      await client.query('update users set password_hash = $1 where id = $2 and tenant_id = $3', [
+        await hashPassword(parsed.data.new_password),
+        user.id,
+        config.tenantId,
+      ]);
+      await client.query(
+        `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, ip)
+         values ($1, 'user', $2, 'user.password_changed', 'user', $2, $3)`,
+        [config.tenantId, user.id, req.ip],
+      );
+      return true;
+    });
+    if (!changed) return reply.code(400).send({ error: 'invalid_current_password' });
+    return { ok: true };
+  });
+
+  // ---------- universal lead ingest ----------
+  app.post('/api/v1/ingest/leads', async (req, reply) => {
+    const apiKey = req.headers['x-api-key'];
+    if (typeof apiKey !== 'string' || apiKey.length < 10) {
+      return reply.code(401).send({ error: 'invalid_api_key' });
+    }
+    const parsed = leadInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(422).send({
+        error: parsed.error.issues[0]?.message ?? 'validation_error',
+        issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+      });
+    }
+
+    const idemHeader = req.headers['idempotency-key'];
+    const idempotencyKey = typeof idemHeader === 'string' && idemHeader.trim() ? idemHeader.trim().slice(0, 200) : null;
+
+    const result = await withTenant(config.tenantId, async (client) => {
+      const keyRow = await findApiKey(client, apiKey, config.tenantId);
+      if (!keyRow) return { authError: true as const };
+
+      const owner = await client.query(
+        "select id from users where role = 'owner' and is_active = 1 and tenant_id = $1 order by created_at asc limit 1",
+        [config.tenantId],
+      );
+      const r = await createLead(client, config.tenantId, parsed.data, {
+        sourceKey: keyRow.source_key,
+        assignedUserId: owner.rows[0]?.id ?? null,
+        idempotencyKey,
+        actorType: 'api',
+        ip: req.ip,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+      });
+      return { ...r, authError: false as const };
+    });
+
+    if (result.authError) return reply.code(401).send({ error: 'invalid_api_key' });
+    return reply.code(result.idempotent ? 200 : 201).send({
+      lead_id: result.leadId,
+      person_id: result.personId,
+      score: result.score,
+      created: result.created,
+      idempotent: result.idempotent,
+      possible_duplicate: result.possibleDuplicate,
+      do_not_contact: result.doNotContact,
+    });
+  });
+
+  // ---------- universal calendar booking intake (any calendar tool, any key) ----------
+  app.post('/api/v1/calendar/bookings', async (req, reply) => {
+    const apiKey = req.headers['x-api-key'];
+    if (typeof apiKey !== 'string' || apiKey.length < 10) {
+      return reply.code(401).send({ error: 'invalid_api_key' });
+    }
+    const providerQuery = (req.query as { provider?: string }).provider;
+    const providerHint = typeof providerQuery === 'string' && providerQuery.trim() ? providerQuery.trim() : null;
+    try {
+      const result = await withTenant(config.tenantId, async (client) => {
+        const keyRow = await findApiKey(client, apiKey, config.tenantId);
+        if (!keyRow) return { authError: true as const };
+        const r = await ingestBooking(client, config.tenantId, req.body, {
+          providerHint,
+          actorType: 'api',
+          ip: req.ip,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        return { ...r, authError: false as const };
+      });
+      if (result.authError) return reply.code(401).send({ error: 'invalid_api_key' });
+      return reply.code(result.idempotent ? 200 : 201).send({
+        booking_id: result.bookingId,
+        lead_id: result.leadId,
+        person_id: result.personId,
+        lead_created: result.leadCreated,
+        idempotent: result.idempotent,
+        provider: result.provider,
+        status: result.status,
+        start_time: result.startTime.toISOString(),
+      });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- authenticated CRM routes ----------
+  app.get('/api/leads', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const q = req.query as { tab?: string; q?: string };
+    const rows = await withTenant(config.tenantId, (c) => listLeads(c, { tab: q.tab, q: q.q }, config.tenantId));
+    return { leads: rows };
+  });
+
+  // ---------- bookings ----------
+  app.get('/api/bookings', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const rows = await withTenant(config.tenantId, (c) => listBookings(c, config.tenantId));
+    return { bookings: rows };
+  });
+
+  // ---------- white-label settings ----------
+  app.get('/api/settings/branding', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const branding = await withTenant(config.tenantId, (c) => getBranding(c, config.tenantId));
+    return { branding };
+  });
+
+  app.patch('/api/settings/branding', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = brandingSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(422).send({
+        error: parsed.error.issues[0]?.message ?? 'validation_error',
+        issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+      });
+    }
+    const branding = await withTenant(config.tenantId, (c) =>
+      updateBranding(c, config.tenantId, parsed.data, user.id, req.ip),
+    );
+    return { branding };
+  });
+
+  app.get('/api/settings/integrations', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    return {
+      ingest_key: config.demoIngestKey || null,
+      lead_ingest_path: '/api/v1/ingest/leads',
+      calendar_booking_path: '/api/v1/calendar/bookings',
+    };
+  });
+
+  app.post('/api/leads', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = manualLeadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(422).send({
+        error: parsed.error.issues[0]?.message ?? 'validation_error',
+        issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+      });
+    }
+    const { source_key, ...leadData } = parsed.data;
+    try {
+      const result = await withTenant(config.tenantId, (c) =>
+        createLead(c, config.tenantId, leadData, {
+          sourceKey: source_key?.trim() || 'manual',
+          assignedUserId: user.id,
+          actorType: 'user',
+          actorUserId: user.id,
+          ip: req.ip,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        }),
+      );
+      return reply.code(201).send({
+        lead_id: result.leadId,
+        person_id: result.personId,
+        score: result.score,
+        possible_duplicate: result.possibleDuplicate,
+        do_not_contact: result.doNotContact,
+      });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.get('/api/leads/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const detail = await withTenant(config.tenantId, (c) => getLeadDetail(c, id, config.tenantId));
+    if (!detail) return reply.code(404).send({ error: 'not_found' });
+    return detail;
+  });
+
+  app.post('/api/leads/:id/activities', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = noteSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      const activity = await withTenant(config.tenantId, (c) =>
+        addNote(c, config.tenantId, id, parsed.data.body, user.id, req.ip),
+      );
+      return reply.code(201).send({ activity });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.get('/api/dashboard', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => getDashboard(c, config.tenantId));
+  });
+
+  // ---------- static frontend ----------
+  const indexFile = path.join(config.webDist, 'index.html');
+  if (fs.existsSync(config.webDist)) {
+    await app.register(fastifyStatic, { root: config.webDist, prefix: '/', index: false, wildcard: false });
+  }
+  app.get('/', async (_req, reply) => {
+    if (!fs.existsSync(indexFile)) return reply.code(404).send({ error: 'not_found' });
+    return reply.header('Cache-Control', 'no-cache').type('text/html').send(fs.readFileSync(indexFile));
+  });
+
+  app.setNotFoundHandler((req, reply) => {
+    if (req.url.startsWith('/api/')) return reply.code(404).send({ error: 'not_found' });
+    const indexFile = path.join(config.webDist, 'index.html');
+    if (req.method === 'GET' && fs.existsSync(indexFile)) {
+      return reply.type('text/html').send(fs.readFileSync(indexFile));
+    }
+    return reply.code(404).send({ error: 'not_found' });
+  });
+
+  app.setErrorHandler((err, req, reply) => {
+    if (err instanceof DomainError) return reply.code(err.status).send({ error: err.code });
+    if ((err as { statusCode?: number }).statusCode === 400) {
+      return reply.code(400).send({ error: 'bad_request' });
+    }
+    req.log.error({ err }, 'unhandled error');
+    return reply.code(500).send({ error: 'server_error' });
+  });
+
+  return app;
+}
