@@ -27,7 +27,14 @@ export function InboxPage() {
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [aiOn, setAiOn] = useState(false);
+  const [drafting, setDrafting] = useState(false);
+  const [draftError, setDraftError] = useState(false);
   const endRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    api.aiStatus().then((s) => setAiOn(s.configured)).catch(() => setAiOn(false));
+  }, []);
 
   const loadList = useCallback(async () => {
     try {
@@ -89,6 +96,20 @@ export function InboxPage() {
       else setSendError(t('inbox.sendError'));
     } finally {
       setSending(false);
+    }
+  }
+
+  async function draftReply() {
+    if (!selectedId || drafting) return;
+    setDrafting(true);
+    setDraftError(false);
+    try {
+      const res = await api.inboxSuggest(selectedId);
+      setReply(res.draft);
+    } catch {
+      setDraftError(true);
+    } finally {
+      setDrafting(false);
     }
   }
 
@@ -227,7 +248,13 @@ export function InboxPage() {
                     <button type="submit" className="btn primary sm" disabled={sending || !reply.trim() || conv.status !== 'open'}>
                       {sending ? t('inbox.sending') : t('inbox.send')}
                     </button>
+                    {aiOn && conv.status === 'open' && (
+                      <button type="button" className="btn sm" onClick={draftReply} disabled={drafting || sending}>
+                        {drafting ? t('inbox.aiDrafting') : t('inbox.aiDraft')}
+                      </button>
+                    )}
                     {conv.status !== 'open' && <span className="err">{t('inbox.closed')}</span>}
+                    {draftError && <span className="err">{t('inbox.aiDraftError')}</span>}
                     {sendError && <span className="err">{sendError}</span>}
                   </div>
                 </form>

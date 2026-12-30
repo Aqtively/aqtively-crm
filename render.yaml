@@ -32,3 +32,8 @@ services:
         sync: false
       - key: OWNER_PASSWORD
         sync: false
+      # Optional: turn on the AI assistant, reply drafts, Coach and call scoring.
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_MODEL
+        value: gpt-4o-mini

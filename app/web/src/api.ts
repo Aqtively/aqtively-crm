@@ -157,6 +157,84 @@ export interface IntegrationSettings {
   lead_ingest_path: string;
   calendar_booking_path: string;
   chat_widget_path: string;
+  ai: AiStatus;
+}
+
+export interface AiStatus {
+  configured: boolean;
+  model: string | null;
+}
+
+export type CallOutcome =
+  | 'connected'
+  | 'callback_requested'
+  | 'appointment_set'
+  | 'voicemail'
+  | 'no_answer'
+  | 'not_interested'
+  | 'wrong_number';
+
+export interface CallLeadItem {
+  lead_id: string;
+  status: string;
+  score: number;
+  product_interest: string | null;
+  next_step_label: string | null;
+  next_step_at: string | null;
+  first_seen_at: string;
+  last_contacted_at: string | null;
+  person_id: string;
+  first_name: string;
+  last_name: string;
+  phone_e164: string | null;
+  city: string | null;
+  state: string | null;
+  source_label: string;
+  source_key: string;
+  last_outcome: CallOutcome | null;
+  last_called_at: string | null;
+  call_count: number;
+  has_call_consent: boolean | number;
+}
+
+export interface CallHistoryItem {
+  id: string;
+  lead_id: string;
+  outcome: CallOutcome;
+  notes: string | null;
+  duration_seconds: number | null;
+  called_at: string;
+  first_name: string;
+  last_name: string;
+  phone_e164: string | null;
+  actor_name: string | null;
+}
+
+export interface ReportsResponse {
+  sources: { key: string; label: string; total: number; contacted: number; appointments: number; issued: number }[];
+  products: { product_interest: string | null; count: number }[];
+  stages: { status: string; count: number }[];
+  bookings: { total: number; upcoming: number; by_status: { status: string; count: number }[] };
+  calls: { total: number; connected: number; today: number; by_outcome: { outcome: string; count: number }[] };
+  inbox: { conversations: number; open: number; unread: number };
+  trend: { date: string; leads: number; calls: number; chats: number }[];
+  daily: { new_leads: number; not_contacted: number; calls: number; chats: number; bookings: number; date: string };
+  tasks: {
+    lead_id: string;
+    status: string;
+    first_name: string;
+    last_name: string;
+    next_step_label: string | null;
+    next_step_at: string;
+    overdue: boolean;
+  }[];
+}
+
+export interface CallScore {
+  score: number;
+  summary: string;
+  strengths: string[];
+  improvements: string[];
 }
 
 export interface ConversationListItem {
@@ -300,5 +378,31 @@ export const api = {
     request<{ message: InboxMessage }>(`/api/inbox/conversations/${id}/messages`, {
       method: 'POST',
       body: JSON.stringify({ body }),
+    }),
+  inboxSuggest: (id: string) =>
+    request<{ draft: string }>(`/api/inbox/conversations/${id}/suggest`, { method: 'POST' }),
+  callList: () => request<{ leads: CallLeadItem[] }>('/api/calls/list'),
+  callHistory: () => request<{ calls: CallHistoryItem[] }>('/api/calls/history'),
+  logCall: (leadId: string, payload: { outcome: CallOutcome; notes?: string | null; duration_seconds?: number | null }) =>
+    request<{ call: { id: string; outcome: CallOutcome; status: string; stage_changed: boolean } }>(`/api/leads/${leadId}/calls`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  reports: () => request<ReportsResponse>('/api/reports'),
+  aiStatus: () => request<AiStatus>('/api/ai/status'),
+  aiAssistant: (question: string, history: { role: 'user' | 'assistant'; content: string }[]) =>
+    request<{ answer: string }>('/api/ai/assistant', {
+      method: 'POST',
+      body: JSON.stringify({ question, history }),
+    }),
+  aiCoach: (payload: { scenario: string; message: string; history: { role: 'user' | 'assistant'; content: string }[] }) =>
+    request<{ reply: string }>('/api/ai/coach', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  aiScore: (payload: { scenario?: string | null; transcript: string }) =>
+    request<CallScore>('/api/ai/score', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };

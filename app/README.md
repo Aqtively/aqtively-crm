@@ -19,7 +19,18 @@ Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, b
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 14 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, and calendar bookings.
+- **Tests:** 32 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports and AI routes.
+
+## Phase 2: communications and AI
+
+- **Website chat widget:** `web/public/aqtively-chat.js`. Paste `<script src="https://crm.aqtively.com/aqtively-chat.js" async></script>` before `</body>` on any website. Visitors start a chat with name and an email or phone. The chat creates or links a lead (source `website_main`) and every message shows on the lead timeline.
+- **Inbox:** every website chat in one place. Reply from the CRM; the visitor sees it in the widget. Optional **AI draft** writes a reply for review before you send it.
+- **Calls (preview call list and call log):** a sorted list of leads with a phone number who are not on the do-not-contact list. **Call now** opens the dialer of your phone or softphone (`tel:` link). Save the outcome (connected, callback, appointment set, voicemail, no answer, not interested, wrong number), notes and duration. The outcome updates the lead stage, the timeline and the audit log. No phone provider is needed.
+- **Reports and daily report:** conversion by first source, leads by stage and product, bookings, calls, inbox totals, last 7 days trend, follow-ups due or overdue, and a copyable daily report.
+- **AI assistant (optional):** ask questions about your leads and numbers. It answers only from your CRM data and audits each question.
+- **AI Coach (optional):** role-play a call with a simulated prospect, or paste a transcript to get a score and tips. A score is coaching feedback, not a compliance approval.
+- **AI setup (one secret):** any OpenAI-compatible chat completions API. Set `AI_API_KEY` in Render → Environment (or as a project secret). Optional: `AI_BASE_URL` (default `https://api.openai.com/v1`) and `AI_MODEL` (default `gpt-4o-mini`). Without a key the AI pages show "not connected" and the rest of the CRM works.
+- **Database:** migration `003_calls.sql` adds `call_logs`. Run `npm run db:turso` to apply it to Turso.
 
 ## Quick start (this workspace)
 
@@ -40,7 +51,7 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `npm test` | Runs the 14 integration tests against a temporary local libSQL file |
+| `npm test` | Runs the 32 integration tests against a temporary local libSQL file |
 | `npm run db:reset` | Drops the local tables and data, runs migrations and seeds again |
 | `npm run db:turso` | Creates the schema in your Turso database (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) |
 | `npm run db:copy` | Copies local data (leads, branding, bookings, users) to Turso |

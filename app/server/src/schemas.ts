@@ -95,3 +95,46 @@ export type ChatStartInput = z.infer<typeof chatStartSchema>;
 
 export const chatMessageSchema = z.object({ body: z.string().trim().min(1).max(2000) });
 export const inboxReplySchema = z.object({ body: z.string().trim().min(1).max(4000) });
+
+// ---------- Phase 2: call log, reports and AI ----------
+export const CALL_OUTCOMES = [
+  'connected', 'callback_requested', 'appointment_set', 'voicemail',
+  'no_answer', 'not_interested', 'wrong_number',
+] as const;
+export type CallOutcome = (typeof CALL_OUTCOMES)[number];
+
+export const callLogSchema = z.object({
+  outcome: z.enum(CALL_OUTCOMES),
+  notes: optionalText(2000),
+  duration_seconds: z.number().int().min(0).max(7200).optional().nullable(),
+});
+export type CallLogInput = z.infer<typeof callLogSchema>;
+
+export const COACH_SCENARIOS = [
+  'final_expense', 'term_life', 'mortgage_protection', 'objection_price', 'objection_no_need',
+] as const;
+export type CoachScenario = (typeof COACH_SCENARIOS)[number];
+
+const aiTurnSchema = z.object({
+  role: z.enum(['user', 'assistant']),
+  content: z.string().trim().min(1).max(4000),
+});
+
+export const aiAssistantSchema = z.object({
+  question: z.string().trim().min(2).max(2000),
+  history: z.array(aiTurnSchema).max(10).optional(),
+});
+export type AiAssistantInput = z.infer<typeof aiAssistantSchema>;
+
+export const aiCoachSchema = z.object({
+  scenario: z.enum(COACH_SCENARIOS),
+  message: z.string().trim().min(1).max(1500),
+  history: z.array(aiTurnSchema).max(30).optional(),
+});
+export type AiCoachInput = z.infer<typeof aiCoachSchema>;
+
+export const aiScoreSchema = z.object({
+  scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  transcript: z.string().trim().min(10).max(10000),
+});
+export type AiScoreInput = z.infer<typeof aiScoreSchema>;

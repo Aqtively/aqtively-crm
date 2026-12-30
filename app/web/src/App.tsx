@@ -8,8 +8,12 @@ import { DashboardPage } from './pages/DashboardPage';
 import { BookingsPage } from './pages/BookingsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { InboxPage } from './pages/InboxPage';
+import { CallsPage } from './pages/CallsPage';
+import { ReportsPage } from './pages/ReportsPage';
+import { AssistantPage } from './pages/AssistantPage';
+import { CoachPage } from './pages/CoachPage';
 
-type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'settings' | 'soon';
+type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'calls' | 'assistant' | 'coach' | 'reports' | 'settings' | 'soon';
 
 type NavItem = { id: string; view: View; key: string; ic: string; later?: boolean };
 
@@ -20,12 +24,13 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'pipeline', view: 'pipeline', key: 'nav.pipeline', ic: '▤' },
   { id: 'dashboard', view: 'dashboard', key: 'nav.dashboard', ic: '▲' },
   { id: 'inbox', view: 'inbox', key: 'nav.inbox', ic: '☎' },
-  { id: 'calls', view: 'soon', key: 'nav.calls', ic: '✆', later: true },
+  { id: 'calls', view: 'calls', key: 'nav.calls', ic: '✆' },
+  { id: 'assistant', view: 'assistant', key: 'nav.assistant', ic: '✦' },
+  { id: 'coach', view: 'coach', key: 'nav.coach', ic: '◎' },
+  { id: 'reports', view: 'reports', key: 'nav.reports', ic: '▦' },
   { id: 'applications', view: 'soon', key: 'nav.applications', ic: '▢', later: true },
   { id: 'policies', view: 'soon', key: 'nav.policies', ic: '★', later: true },
   { id: 'commissions', view: 'soon', key: 'nav.commissions', ic: '⚑', later: true },
-  { id: 'coach', view: 'soon', key: 'nav.coach', ic: '◎', later: true },
-  { id: 'reports', view: 'soon', key: 'nav.reports', ic: '▦', later: true },
   { id: 'settings', view: 'settings', key: 'nav.settings', ic: '⚙' },
 ];
 
@@ -395,6 +400,10 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           {view === 'pipeline' && <PipelinePage />}
           {view === 'dashboard' && <DashboardPage />}
           {view === 'inbox' && <InboxPage />}
+          {view === 'calls' && <CallsPage />}
+          {view === 'assistant' && <AssistantPage />}
+          {view === 'coach' && <CoachPage />}
+          {view === 'reports' && <ReportsPage />}
           {view === 'settings' && <SettingsPage />}
           {view === 'soon' && <SoonPage onBack={() => setView('leads')} />}
         </div>

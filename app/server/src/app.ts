@@ -12,13 +12,16 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema } from './schemas.js';
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema } from './schemas.js';
 import {
   addNote, createLead, getDashboard, getLeadDetail, listLeads,
 } from './leads.js';
 import { getBranding, updateBranding } from './branding.js';
 import { getLeadBookings, ingestBooking, listBookings } from './bookings.js';
 import { agentReply, getConversation, listConversations, startChat, visitorMessages, visitorSend } from './inbox.js';
+import { callHistory, callList, logCall } from './calls.js';
+import { getReports } from './reports.js';
+import { aiStatus, assistantAsk, coachReply, scoreCall, suggestReply } from './ai.js';
 import { STAGES, PRODUCTS, US_STATES, CONSENT_CHANNELS, CONSENT_PURPOSES } from './constants.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -54,6 +57,19 @@ function chatAllowed(ip: string): boolean {
   }
   entry.count += 1;
   return entry.count <= 60;
+}
+
+// Authenticated AI routes: limit calls per user to keep API cost controlled.
+const aiHits = new Map<string, { count: number; resetAt: number }>();
+function aiAllowed(userId: string): boolean {
+  const now = Date.now();
+  const entry = aiHits.get(userId);
+  if (!entry || entry.resetAt < now) {
+    aiHits.set(userId, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  entry.count += 1;
+  return entry.count <= 30;
 }
 
 function setChatCors(reply: FastifyReply): void {
@@ -424,6 +440,111 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
+  // ---------- Phase 2: preview call list and call log ----------
+  app.get('/api/calls/list', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const leads = await withTenant(config.tenantId, (c) => callList(c, config.tenantId));
+    return { leads };
+  });
+
+  app.get('/api/calls/history', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const calls = await withTenant(config.tenantId, (c) => callHistory(c, config.tenantId));
+    return { calls };
+  });
+
+  app.post('/api/leads/:id/calls', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = callLogSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const call = await withTenant(config.tenantId, (c) =>
+        logCall(c, config.tenantId, id, parsed.data, user.id, req.ip),
+      );
+      return reply.code(201).send({ call });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- Phase 2: reports and daily report ----------
+  app.get('/api/reports', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => getReports(c, config.tenantId));
+  });
+
+  // ---------- Phase 2: AI assistant, reply drafts, coach, call scoring ----------
+  app.get('/api/ai/status', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return aiStatus();
+  });
+
+  app.post('/api/ai/assistant', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = aiAssistantSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => assistantAsk(c, config.tenantId, parsed.data, user.id, req.ip));
+      return result;
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/ai/coach', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = aiCoachSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await coachReply(parsed.data);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/ai/score', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = aiScoreSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await scoreCall(parsed.data);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/inbox/conversations/:id/suggest', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => suggestReply(c, config.tenantId, id));
+      return result;
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
   // ---------- leads, bookings, settings ----------
 
   app.get('/api/leads', async (req, reply) => {
@@ -474,6 +595,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       lead_ingest_path: '/api/v1/ingest/leads',
       calendar_booking_path: '/api/v1/calendar/bookings',
       chat_widget_path: '/aqtively-chat.js',
+      ai: aiStatus(),
     };
   });
 

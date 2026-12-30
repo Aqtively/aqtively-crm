@@ -382,6 +382,16 @@ export function SettingsPage() {
         </div>
 
         <div className="panel panelpad">
+          <h3>{t('settings.ai')}</h3>
+          <div className="sub">{t('settings.aiSub')}</div>
+          <p className="helper">
+            {integrations?.ai.configured
+              ? t('settings.aiOn', { model: integrations.ai.model ?? '' })
+              : t('settings.aiOff')}
+          </p>
+        </div>
+
+        <div className="panel panelpad">
           <h3>{t('settings.account')}</h3>
           <div className="sub">{t('settings.accountSub')}</div>
           {pwError && <div className="form-error" role="alert">{pwError}</div>}
