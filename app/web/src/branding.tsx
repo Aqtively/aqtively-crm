@@ -59,7 +59,7 @@ export function applyBranding(b: Branding): void {
 
   set('--navy', primary);
   set('--navy2', shift(0.16));
-  set('--bg', bg);
+  set('--brand-bg', bg);
   set('--accent', accent);
   set('--accent-dark', mix(accent, '#000000', 0.22));
   set('--accent-ink', inkFor(accent));
