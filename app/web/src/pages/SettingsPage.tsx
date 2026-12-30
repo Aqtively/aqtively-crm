@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 import { api, ApiError, type Branding, type IntegrationSettings } from '../api';
 import { applyBranding, DEFAULT_BRANDING, useBranding } from '../branding';
 import { useI18n } from '../i18nContext';
+import { ScriptLibrary } from '../components/ScriptLibrary';
 
 const PRESETS: { key: string; color_primary: string; color_accent: string; color_bg: string }[] = [
   { key: 'default', color_primary: '#0f1e3d', color_accent: '#f0a020', color_bg: '#f4f6fb' },
@@ -362,6 +363,12 @@ export function SettingsPage() {
               </div>
             </div>
           )}
+        </div>
+
+        <div className="panel panelpad">
+          <h3>{t('scripts.libraryTitle')}</h3>
+          <div className="sub">{t('scripts.librarySub')}</div>
+          <ScriptLibrary />
         </div>
 
         <div className="panel panelpad">

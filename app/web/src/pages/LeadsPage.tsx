@@ -9,7 +9,6 @@ import {
   type LeadScript,
   type MessageChannel,
 } from '../api';
-import { MAX_SCRIPT_FILE_BYTES, SCRIPT_ACCEPT, readScriptFile } from '../scriptFile';
 import { useI18n } from '../i18nContext';
 import { NewLeadModal } from '../components/NewLeadModal';
 import { ImportLeadsModal } from '../components/ImportLeadsModal';
@@ -1170,97 +1169,32 @@ function LeadRecord({
   );
 }
 
-// Call scripts for one lead. Add a script by typing or pasting text, or load it
-// from a .txt, .md, .csv or .docx file. Any user can rename or delete a script.
+// Call scripts chosen for one lead from the shared team library (Settings > Call scripts).
+// Any signed-in user can pick which scripts show for the lead.
 function ScriptsCard({ leadId, scripts, onChanged }: { leadId: string; scripts: LeadScript[]; onChanged: () => void }) {
   const { t } = useI18n();
-  const [adding, setAdding] = useState(false);
-  const [name, setName] = useState('');
-  const [nameTouched, setNameTouched] = useState(false);
-  const [text, setText] = useState('');
-  const [sourceFile, setSourceFile] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
-  const [renameId, setRenameId] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState('');
+  const [choosing, setChoosing] = useState(false);
+  const [library, setLibrary] = useState<LeadScript[]>([]);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const fileRef = useRef<HTMLInputElement | null>(null);
 
   // Reset per-lead state when another lead opens.
   useEffect(() => {
-    setAdding(false);
     setOpenId(null);
-    setRenameId(null);
+    setChoosing(false);
     setError(null);
-    setNotice(null);
   }, [leadId]);
 
-  const defaultName = useMemo(() => {
-    let max = scripts.length;
-    for (const s of scripts) {
-      const m = /^Script\s+(\d+)$/i.exec(s.name.trim());
-      if (m) max = Math.max(max, Number(m[1]));
-    }
-    return t('scripts.defaultName').replace('{n}', String(max + 1));
-  }, [scripts, t]);
-
-  function startAdd() {
+  async function openChooser() {
     setError(null);
-    setNotice(null);
-    setName(defaultName);
-    setNameTouched(false);
-    setText('');
-    setSourceFile(null);
-    setAdding(true);
-  }
-
-  async function onFile(e: ChangeEvent<HTMLInputElement>) {
-    const f = e.target.files?.[0];
-    if (fileRef.current) fileRef.current.value = '';
-    if (!f) return;
-    setError(null);
-    setNotice(null);
-    if (f.size > MAX_SCRIPT_FILE_BYTES) {
-      setError(t('scripts.tooBig'));
-      return;
-    }
-    try {
-      const content = await readScriptFile(f);
-      if (!content.trim()) {
-        setError(t('scripts.fileError'));
-        return;
-      }
-      setText(content);
-      setSourceFile(f.name);
-      if (!nameTouched) setName(f.name.replace(/\.[^.]+$/, ''));
-      setNotice(t('scripts.loadedFile'));
-    } catch (err) {
-      setError((err as Error).message === 'unsupported' ? t('scripts.fileUnsupported') : t('scripts.fileError'));
-    }
-  }
-
-  async function save(e: FormEvent) {
-    e.preventDefault();
-    if (busy) return;
-    setError(null);
-    setNotice(null);
-    if (!text.trim()) {
-      setError(t('scripts.errorText'));
-      return;
-    }
     setBusy(true);
     try {
-      await api.createLeadScript(leadId, {
-        name: name.trim() || defaultName,
-        text,
-        source_filename: sourceFile,
-      });
-      setAdding(false);
-      setName('');
-      setText('');
-      setSourceFile(null);
-      onChanged();
+      const res = await api.scripts();
+      setLibrary(res.scripts);
+      setPicked(new Set(scripts.map((s) => s.id)));
+      setChoosing(true);
     } catch {
       setError(t('scripts.error'));
     } finally {
@@ -1268,17 +1202,21 @@ function ScriptsCard({ leadId, scripts, onChanged }: { leadId: string; scripts: 
     }
   }
 
-  async function saveRename(id: string) {
-    const value = renameValue.trim();
-    if (!value) {
-      setError(t('scripts.error'));
-      return;
-    }
+  function toggle(id: string) {
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function savePick() {
     setBusy(true);
     setError(null);
     try {
-      await api.renameLeadScript(leadId, id, value);
-      setRenameId(null);
+      await api.setLeadScripts(leadId, Array.from(picked));
+      setChoosing(false);
       onChanged();
     } catch {
       setError(t('scripts.error'));
@@ -1288,11 +1226,10 @@ function ScriptsCard({ leadId, scripts, onChanged }: { leadId: string; scripts: 
   }
 
   async function remove(id: string) {
-    if (!window.confirm(t('scripts.deleteConfirm'))) return;
     setBusy(true);
     setError(null);
     try {
-      await api.deleteLeadScript(leadId, id);
+      await api.setLeadScripts(leadId, scripts.filter((s) => s.id !== id).map((s) => s.id));
       if (openId === id) setOpenId(null);
       onChanged();
     } catch {
@@ -1310,61 +1247,32 @@ function ScriptsCard({ leadId, scripts, onChanged }: { leadId: string; scripts: 
       </div>
       <div className="scriptbody">
         {error && <div className="form-error" role="alert">{error}</div>}
-        {notice && <p className="savedmsg">{notice}</p>}
-        {scripts.length === 0 && !adding && <p className="helper">{t('scripts.empty')}</p>}
+        {scripts.length === 0 && !choosing && <p className="helper">{t('scripts.empty')}</p>}
         {scripts.length > 0 && (
           <div className="scriptlist">
             {scripts.map((s) => (
               <div key={s.id} className="scriptitem">
-                {renameId === s.id ? (
-                  <form
-                    className="scriptrename"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void saveRename(s.id);
-                    }}
+                <div className="scripthead">
+                  <button
+                    type="button"
+                    className="scriptname"
+                    onClick={() => setOpenId(openId === s.id ? null : s.id)}
+                    aria-expanded={openId === s.id}
                   >
-                    <input
-                      value={renameValue}
-                      onChange={(e) => setRenameValue(e.target.value)}
-                      maxLength={120}
-                      autoFocus
-                      aria-label={t('scripts.name')}
-                    />
-                    <button type="submit" className="btn primary sm" disabled={busy}>{t('scripts.saveName')}</button>
-                    <button type="button" className="btn sm" onClick={() => setRenameId(null)} disabled={busy}>
-                      {t('contact.cancel')}
-                    </button>
-                  </form>
-                ) : (
-                  <div className="scripthead">
+                    {openId === s.id ? '▾' : '▸'} {s.name}
+                  </button>
+                  <div className="scripttools">
                     <button
                       type="button"
-                      className="scriptname"
-                      onClick={() => setOpenId(openId === s.id ? null : s.id)}
-                      aria-expanded={openId === s.id}
+                      className="linkbtn dangerlink"
+                      onClick={() => void remove(s.id)}
+                      disabled={busy}
                     >
-                      {openId === s.id ? '▾' : '▸'} {s.name}
+                      {t('scripts.remove')}
                     </button>
-                    <div className="scripttools">
-                      <button
-                        type="button"
-                        className="linkbtn"
-                        onClick={() => {
-                          setError(null);
-                          setRenameId(s.id);
-                          setRenameValue(s.name);
-                        }}
-                      >
-                        {t('scripts.rename')}
-                      </button>
-                      <button type="button" className="linkbtn dangerlink" onClick={() => void remove(s.id)}>
-                        {t('scripts.delete')}
-                      </button>
-                    </div>
                   </div>
-                )}
-                {openId === s.id && renameId !== s.id && <pre className="scripttext">{s.text}</pre>}
+                </div>
+                {openId === s.id && <pre className="scripttext">{s.text}</pre>}
                 {s.source_filename && (
                   <small className="scriptsrc">{t('scripts.fileLabel')}: {s.source_filename}</small>
                 )}
@@ -1372,55 +1280,36 @@ function ScriptsCard({ leadId, scripts, onChanged }: { leadId: string; scripts: 
             ))}
           </div>
         )}
-        {!adding ? (
-          <button type="button" className="btn amber sm" onClick={startAdd}>
-            + {t('scripts.add')}
-          </button>
-        ) : (
-          <form className="scriptform" onSubmit={save}>
-            <div className="field">
-              <span>{t('scripts.name')}</span>
-              <input
-                value={name}
-                onChange={(e) => {
-                  setName(e.target.value);
-                  setNameTouched(true);
-                }}
-                maxLength={120}
-                placeholder={defaultName}
-              />
-            </div>
-            <div className="field">
-              <span>{t('scripts.text')}</span>
-              <textarea
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                rows={8}
-                placeholder={t('scripts.textPh')}
-              />
-            </div>
-            <label className="import-file scriptupload">
-              <span className="btn sm">{t('scripts.upload')}</span>
-              <input ref={fileRef} type="file" accept={SCRIPT_ACCEPT} onChange={onFile} />
-            </label>
+        {choosing ? (
+          <div className="scriptpick">
+            <div className="scriptpick-head">{t('scripts.chooseTitle')}</div>
+            {library.length === 0 ? (
+              <p className="helper">{t('scripts.noLibrary')}</p>
+            ) : (
+              <div className="scriptpick-list">
+                {library.map((s) => (
+                  <label key={s.id} className="scriptpick-row">
+                    <input type="checkbox" checked={picked.has(s.id)} onChange={() => toggle(s.id)} />
+                    <span>{s.name}</span>
+                  </label>
+                ))}
+              </div>
+            )}
             <div className="scriptactions">
-              <button type="submit" className="btn primary sm" disabled={busy || !text.trim()}>
-                {busy ? t('scripts.saving') : t('scripts.save')}
+              <button type="button" className="btn primary sm" onClick={() => void savePick()} disabled={busy}>
+                {busy ? t('scripts.saving') : t('scripts.saveChoice')}
               </button>
-              <button
-                type="button"
-                className="btn sm"
-                onClick={() => {
-                  setAdding(false);
-                  setError(null);
-                  setNotice(null);
-                }}
-                disabled={busy}
-              >
+              <button type="button" className="btn sm" onClick={() => setChoosing(false)} disabled={busy}>
                 {t('contact.cancel')}
               </button>
             </div>
-          </form>
+          </div>
+        ) : (
+          <div>
+            <button type="button" className="btn amber sm" onClick={() => void openChooser()} disabled={busy}>
+              {t('scripts.choose')}
+            </button>
+          </div>
         )}
       </div>
     </section>

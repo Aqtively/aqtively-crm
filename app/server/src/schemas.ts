@@ -486,15 +486,20 @@ export const qualifyAnswersSchema = z.object({
 });
 export type QualifyAnswersInput = z.infer<typeof qualifyAnswersSchema>;
 
-// ---------- Phase 11: call scripts on a lead ----------
-export const leadScriptCreateSchema = z.object({
+// ---------- Phase 11 / 13: shared call scripts (owned in Settings) ----------
+export const scriptCreateSchema = z.object({
   name: optionalText(120),
   text: z.string().trim().min(1).max(100000),
   source_filename: optionalText(200),
 });
-export type LeadScriptCreateInput = z.infer<typeof leadScriptCreateSchema>;
+export type ScriptCreateInput = z.infer<typeof scriptCreateSchema>;
 
-export const leadScriptRenameSchema = z.object({
+export const scriptRenameSchema = z.object({
   name: z.string().trim().min(1).max(120),
 });
-export type LeadScriptRenameInput = z.infer<typeof leadScriptRenameSchema>;
+export type ScriptRenameInput = z.infer<typeof scriptRenameSchema>;
+
+export const leadScriptsSetSchema = z.object({
+  script_ids: z.array(z.string().uuid()).max(100),
+});
+export type LeadScriptsSetInput = z.infer<typeof leadScriptsSetSchema>;

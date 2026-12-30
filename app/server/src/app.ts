@@ -17,8 +17,8 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   contactUpdateSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
-  leadIdsSchema, leadScriptCreateSchema, leadScriptRenameSchema, carrierSchema, qualifyAnswersSchema } from './schemas.js';
-import { createLeadScript, deleteLeadScript, renameLeadScript } from './scripts.js';
+  leadIdsSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema } from './schemas.js';
+import { createScript, deleteScript, listScripts, renameScript, setLeadScripts } from './scripts.js';
 import {
   createCarrier, deleteCarrier, listCarriers, matchForTenant, saveQualification, updateCarrier,
 } from './carrierMatch.js';
@@ -1420,17 +1420,22 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
-  // ---------- Phase 11: call scripts on a lead ----------
-  app.post('/api/leads/:id/scripts', async (req, reply) => {
+  // ---------- Phase 11 / 13: shared call scripts (team library) ----------
+  app.get('/api/scripts', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const { id } = req.params as { id: string };
-    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
-    const parsed = leadScriptCreateSchema.safeParse(req.body ?? {});
+    const scripts = await withTenant(config.tenantId, (c) => listScripts(c, config.tenantId));
+    return { scripts };
+  });
+
+  app.post('/api/scripts', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = scriptCreateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
       const script = await withTenant(config.tenantId, (c) =>
-        createLeadScript(c, config.tenantId, id, parsed.data, user.id, req.ip),
+        createScript(c, config.tenantId, parsed.data, user.id, req.ip),
       );
       return reply.code(201).send({ script });
     } catch (e) {
@@ -1439,16 +1444,16 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
-  app.patch('/api/leads/:id/scripts/:scriptId', async (req, reply) => {
-    const user = await requireUser(req, reply);
+  app.patch('/api/scripts/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
     if (!user) return;
-    const { id, scriptId } = req.params as { id: string; scriptId: string };
-    if (!UUID_RE.test(id) || !UUID_RE.test(scriptId)) return reply.code(404).send({ error: 'not_found' });
-    const parsed = leadScriptRenameSchema.safeParse(req.body ?? {});
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = scriptRenameSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
       const script = await withTenant(config.tenantId, (c) =>
-        renameLeadScript(c, config.tenantId, id, scriptId, parsed.data, user.id, req.ip),
+        renameScript(c, config.tenantId, id, parsed.data, user.id, req.ip),
       );
       return { script };
     } catch (e) {
@@ -1457,15 +1462,34 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
-  app.delete('/api/leads/:id/scripts/:scriptId', async (req, reply) => {
-    const user = await requireUser(req, reply);
+  app.delete('/api/scripts/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
     if (!user) return;
-    const { id, scriptId } = req.params as { id: string; scriptId: string };
-    if (!UUID_RE.test(id) || !UUID_RE.test(scriptId)) return reply.code(404).send({ error: 'not_found' });
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
       return await withTenant(config.tenantId, (c) =>
-        deleteLeadScript(c, config.tenantId, id, scriptId, user.id, req.ip),
+        deleteScript(c, config.tenantId, id, user.id, req.ip),
       );
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Pick which library scripts show on one lead. Any signed-in user can pick.
+  app.put('/api/leads/:id/scripts', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = leadScriptsSetSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const scripts = await withTenant(config.tenantId, (c) =>
+        setLeadScripts(c, config.tenantId, id, parsed.data.script_ids, user.id, req.ip),
+      );
+      return { scripts };
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;

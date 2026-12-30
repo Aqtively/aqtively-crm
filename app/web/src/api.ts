@@ -903,18 +903,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  createLeadScript: (leadId: string, payload: { name?: string | null; text: string; source_filename?: string | null }) =>
-    request<{ script: LeadScript }>(`/api/leads/${leadId}/scripts`, {
+  scripts: () => request<{ scripts: LeadScript[] }>('/api/scripts'),
+  createScript: (payload: { name?: string | null; text: string; source_filename?: string | null }) =>
+    request<{ script: LeadScript }>('/api/scripts', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  renameLeadScript: (leadId: string, scriptId: string, name: string) =>
-    request<{ script: LeadScript }>(`/api/leads/${leadId}/scripts/${scriptId}`, {
+  renameScript: (scriptId: string, name: string) =>
+    request<{ script: LeadScript }>(`/api/scripts/${scriptId}`, {
       method: 'PATCH',
       body: JSON.stringify({ name }),
     }),
-  deleteLeadScript: (leadId: string, scriptId: string) =>
-    request<{ ok: boolean }>(`/api/leads/${leadId}/scripts/${scriptId}`, { method: 'DELETE' }),
+  deleteScript: (scriptId: string) =>
+    request<{ ok: boolean }>(`/api/scripts/${scriptId}`, { method: 'DELETE' }),
+  setLeadScripts: (leadId: string, scriptIds: string[]) =>
+    request<{ scripts: LeadScript[] }>(`/api/leads/${leadId}/scripts`, {
+      method: 'PUT',
+      body: JSON.stringify({ script_ids: scriptIds }),
+    }),
   carriers: () => request<{ carriers: Carrier[] }>('/api/carriers'),
   addCarrier: (payload: CarrierPayload) =>
     request<{ carrier: Carrier }>('/api/carriers', {
