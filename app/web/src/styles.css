@@ -343,8 +343,14 @@ html.dim .badge.low{background:#462423;color:#f2b3b3}
 .contact-edit{border-top:1px dashed var(--line);margin-top:12px;padding-top:12px}
 
 /* Lead record view (click a lead) and CSV import */
-.record{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;align-items:start}
-.record-side{position:sticky;top:16px}
+.record{display:grid;grid-template-columns:minmax(0,1fr) 14px var(--side-w,340px);gap:0 6px;align-items:start}
+.record-main{min-width:0}
+.record-side{position:sticky;top:16px;min-width:0}
+.record-resizer{position:sticky;top:16px;align-self:stretch;min-height:220px;display:flex;align-items:center;justify-content:center;cursor:col-resize;touch-action:none;user-select:none;border-radius:8px;outline:0}
+.record-resizer:hover,.record-resizer:focus-visible,.record-resizer:active{background:var(--bluebg)}
+.record-resizer:focus-visible{box-shadow:0 0 0 2px var(--focus)}
+.record-grip{width:4px;height:44px;border-radius:999px;background:var(--line);box-shadow:0 0 0 1px var(--panel)}
+.record-resizer:hover .record-grip,.record-resizer:focus-visible .record-grip,.record-resizer:active .record-grip{background:var(--blue)}
 .record-top .dhead{border-bottom:0;padding-bottom:10px}
 .record-top .actions{border-top:1px solid var(--line);border-bottom:0}
 .record-badges{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;gap:5px}
@@ -371,7 +377,7 @@ tr.row:hover .rowgo{color:var(--ink)}
 .import-problem .ip-status.skipped{background:var(--bluebg);color:var(--blue)}
 .import-problem .ip-status.failed{background:var(--redbg);color:var(--red)}
 .import-problem .ip-reason{flex-basis:100%;color:var(--text2)}
-@media(max-width:900px){.record{grid-template-columns:1fr}.record-side{position:static}}
+@media(max-width:900px){.record{grid-template-columns:1fr;gap:16px}.record-side{position:static}.record-resizer{display:none}}
 
 /* Stage move, next step edit, referrals, bulk text and voice drop */
 .selcol{width:34px;padding-right:0}
@@ -414,7 +420,6 @@ html.dim .btn.danger{color:#1c1b1a}
 .expand-back{position:fixed;inset:0;background:rgba(10,20,40,.45);z-index:35}
 html.dim .expand-back{background:rgba(8,7,6,.65)}
 .panel.panel-expanded{position:fixed;z-index:40;inset:24px;margin:auto;width:min(1100px,calc(100vw - 32px));max-height:calc(100vh - 48px);overflow:auto;box-shadow:0 30px 60px -20px rgba(0,0,0,.45);align-self:center}
-.panel.panel-expanded .noteform textarea{min-height:220px}
 .panel.panel-expanded .kv{font-size:13.5px}
 
 /* Click-to-dial phone links */

@@ -180,6 +180,13 @@ The CRM keeps mailboxes, the warm-up ramp, campaigns, the send queue and the sup
 - **Where it applies:** Leads list, lead record, Carrier Match header, Calls page **Call now**, and Live Call **Call now**. DNC still blocks calls at all times. The outbound AI dialer keeps its own calling-hours check.
 - **API fields:** `GET /api/leads`, `GET /api/leads/:id` and the calls lead list include `call_ok`, `call_timezones`, `call_window` (`{ start, end }`) and `timezone_label`. Code: `server/src/callWindow.ts` and `web/src/callWindow.ts`. To change the hours, set `VOICE_CALLING_HOURS` (for example `09:00-20:00`) in the server environment.
 
+## Phase 15: resizable notes panel on the lead record
+
+- **No notes popup:** the Notes card on a lead record no longer opens as an overlay. It stays in the right column with the note form and the note list.
+- **Drag to resize:** a narrow divider sits between the main fields and the Notes column. Drag it left to make Notes wider, or right to make it narrower (260px to 760px). The main fields (Contact, Carrier Match, Activity and the rest) refit and move left or right at the same time, and the main column keeps at least 360px. Double-click the divider to reset to 340px. With the divider focused, Left/Right arrows resize and Home resets.
+- **Saved per browser:** the chosen width is saved in `localStorage` (`aqtively.record_side_w`). On screens 900px or narrower the record is one column and the divider is hidden.
+- The Contact card **Expand** button is unchanged.
+
 ## Quick start (this workspace)
 
 Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.

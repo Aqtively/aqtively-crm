@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   api,
   type DashboardResponse,
@@ -24,6 +24,10 @@ const STAGE_KEYS = [
   'issued', 'paid', 'lost', 'nurture',
 ];
 const REF_ERRORS = ['already_a_lead', 'contact_required', 'invalid_phone', 'invalid_email'];
+const SIDE_W_KEY = 'aqtively.record_side_w';
+const SIDE_W_DEFAULT = 340;
+const SIDE_W_MIN = 260;
+const SIDE_W_MAX = 760;
 
 function avatarClass(id: string): string {
   let sum = 0;
@@ -533,8 +537,67 @@ function LeadRecord({
   // Delete lead (owner and admin only)
   const [deleteOpen, setDeleteOpen] = useState(false);
 
-  // Expanded card (contact record or notes) shown large over the page
-  const [expanded, setExpanded] = useState<'contact' | 'notes' | null>(null);
+  // Expanded contact card shown large over the page
+  const [expanded, setExpanded] = useState<'contact' | null>(null);
+
+  // Notes right column width, dragged by the divider. Saved in this browser.
+  const recordRef = useRef<HTMLDivElement | null>(null);
+  const [sideW, setSideW] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem(SIDE_W_KEY));
+      if (Number.isFinite(v) && v >= SIDE_W_MIN && v <= SIDE_W_MAX) return Math.round(v);
+    } catch {
+      // ignore storage errors
+    }
+    return SIDE_W_DEFAULT;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDE_W_KEY, String(sideW));
+    } catch {
+      // ignore storage errors
+    }
+  }, [sideW]);
+
+  // Keep the main column at least 360px wide when the notes column is stretched.
+  function clampSide(w: number): number {
+    const containerW = recordRef.current?.getBoundingClientRect().width ?? 1200;
+    const max = Math.max(SIDE_W_MIN, Math.min(SIDE_W_MAX, containerW - 26 - 360));
+    return Math.round(Math.min(Math.max(w, SIDE_W_MIN), max));
+  }
+
+  function startResize(e: ReactPointerEvent<HTMLDivElement>) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startW = sideW;
+    el.setPointerCapture(pointerId);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      setSideW(clampSide(startW + (startX - ev.clientX)));
+    };
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onEnd);
+      el.removeEventListener('pointercancel', onEnd);
+      try {
+        el.releasePointerCapture(pointerId);
+      } catch {
+        // pointer already released
+      }
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    };
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onEnd);
+    el.addEventListener('pointercancel', onEnd);
+  }
 
   // Carrier Match mini app overlay
   const [qualifyOpen, setQualifyOpen] = useState(false);
@@ -813,7 +876,7 @@ function LeadRecord({
           </div>
 
           {expanded && <div className="expand-back" onClick={() => setExpanded(null)} />}
-          <div className="record">
+          <div className="record" ref={recordRef} style={{ '--side-w': `${sideW}px` } as CSSProperties}>
             <div className="record-main stack">
               <div className={`panel${expanded === 'contact' ? ' panel-expanded' : ''}`}>
                 <div className="sec">
@@ -1045,15 +1108,40 @@ function LeadRecord({
               )}
             </div>
 
+            <div
+              className="record-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={t('record.resizeNotes')}
+              aria-valuemin={SIDE_W_MIN}
+              aria-valuemax={SIDE_W_MAX}
+              aria-valuenow={sideW}
+              tabIndex={0}
+              title={t('record.resizeNotes')}
+              onPointerDown={startResize}
+              onDoubleClick={() => setSideW(SIDE_W_DEFAULT)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  setSideW((w) => clampSide(w + 24));
+                } else if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  setSideW((w) => clampSide(w - 24));
+                } else if (e.key === 'Home') {
+                  e.preventDefault();
+                  setSideW(SIDE_W_DEFAULT);
+                }
+              }}
+            >
+              <span className="record-grip" />
+            </div>
+
             <aside className="record-side stack">
-              <section className={`panel notescard${expanded === 'notes' ? ' panel-expanded' : ''}`} aria-label={t('record.notes')}>
+              <section className="panel notescard" aria-label={t('record.notes')}>
                 <div className="notehead">
                   <h3>{t('record.notes')}</h3>
                   <div className="notehead-tools">
                     <span className="notecount">{notes.length}</span>
-                    <button type="button" className="linkbtn" onClick={() => setExpanded(expanded === 'notes' ? null : 'notes')}>
-                      {expanded === 'notes' ? t('record.collapse') : t('record.expand')}
-                    </button>
                   </div>
                 </div>
                 <form className="noteform" onSubmit={saveNote}>

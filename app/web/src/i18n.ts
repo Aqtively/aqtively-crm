@@ -195,6 +195,7 @@ const en: Dict = {
   'record.nextStepError': 'Could not save the next step.',
   'record.expand': 'Expand',
   'record.collapse': 'Collapse',
+  'record.resizeNotes': 'Drag left or right to resize the notes panel. Double-click to reset.',
 
   'scripts.title': 'Scripts',
   'scripts.add': 'Add script',
@@ -1462,6 +1463,7 @@ const es: Dict = {
   'record.nextStepError': 'No se pudo guardar el próximo paso.',
   'record.expand': 'Ampliar',
   'record.collapse': 'Contraer',
+  'record.resizeNotes': 'Arrastre a la izquierda o derecha para cambiar el tamaño del panel de notas. Doble clic para restablecer.',
 
   'scripts.title': 'Guiones',
   'scripts.add': 'Agregar guion',
