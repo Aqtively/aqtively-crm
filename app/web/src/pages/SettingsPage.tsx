@@ -365,6 +365,23 @@ export function SettingsPage() {
         </div>
 
         <div className="panel panelpad">
+          <h3>{t('settings.chatWidget')}</h3>
+          <div className="sub">{t('settings.chatWidgetSub')}</div>
+          <div className="section-title">{t('settings.chatWidgetCode')}</div>
+          <div className="copyrow">
+            <div className="mono">{`<script src="${origin}${integrations?.chat_widget_path ?? '/aqtively-chat.js'}" async></script>`}</div>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => copy('widget', `<script src="${origin}${integrations?.chat_widget_path ?? '/aqtively-chat.js'}" async></script>`)}
+            >
+              {copied === 'widget' ? t('settings.copied') : t('settings.copy')}
+            </button>
+          </div>
+          <p className="helper" style={{ marginTop: 10 }}>{t('settings.chatWidgetStep')}</p>
+        </div>
+
+        <div className="panel panelpad">
           <h3>{t('settings.account')}</h3>
           <div className="sub">{t('settings.accountSub')}</div>
           {pwError && <div className="form-error" role="alert">{pwError}</div>}

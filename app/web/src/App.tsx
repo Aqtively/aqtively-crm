@@ -7,8 +7,9 @@ import { PipelinePage } from './pages/PipelinePage';
 import { DashboardPage } from './pages/DashboardPage';
 import { BookingsPage } from './pages/BookingsPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { InboxPage } from './pages/InboxPage';
 
-type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'settings' | 'soon';
+type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'settings' | 'soon';
 
 type NavItem = { id: string; view: View; key: string; ic: string; later?: boolean };
 
@@ -18,7 +19,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'bookings', view: 'bookings', key: 'nav.bookings', ic: '◷' },
   { id: 'pipeline', view: 'pipeline', key: 'nav.pipeline', ic: '▤' },
   { id: 'dashboard', view: 'dashboard', key: 'nav.dashboard', ic: '▲' },
-  { id: 'inbox', view: 'soon', key: 'nav.inbox', ic: '☎', later: true },
+  { id: 'inbox', view: 'inbox', key: 'nav.inbox', ic: '☎' },
   { id: 'calls', view: 'soon', key: 'nav.calls', ic: '✆', later: true },
   { id: 'applications', view: 'soon', key: 'nav.applications', ic: '▢', later: true },
   { id: 'policies', view: 'soon', key: 'nav.policies', ic: '★', later: true },
@@ -393,6 +394,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           {view === 'bookings' && <BookingsPage />}
           {view === 'pipeline' && <PipelinePage />}
           {view === 'dashboard' && <DashboardPage />}
+          {view === 'inbox' && <InboxPage />}
           {view === 'settings' && <SettingsPage />}
           {view === 'soon' && <SoonPage onBack={() => setView('leads')} />}
         </div>

@@ -156,6 +156,54 @@ export interface IntegrationSettings {
   ingest_key: string | null;
   lead_ingest_path: string;
   calendar_booking_path: string;
+  chat_widget_path: string;
+}
+
+export interface ConversationListItem {
+  id: string;
+  channel: string;
+  status: string;
+  subject: string | null;
+  lead_id: string | null;
+  person_id: string;
+  last_message_at: string | null;
+  created_at: string;
+  first_name: string;
+  last_name: string;
+  lead_status: string | null;
+  last_body: string | null;
+  last_direction: string | null;
+  unread: number;
+}
+
+export interface InboxMessage {
+  id: string;
+  direction: 'inbound' | 'outbound';
+  sender_name: string | null;
+  body: string;
+  created_at: string;
+  actor_name?: string | null;
+}
+
+export interface ConversationDetail {
+  conversation: {
+    id: string;
+    channel: string;
+    status: string;
+    subject: string | null;
+    lead_id: string | null;
+    person_id: string;
+    page_url: string | null;
+    last_message_at: string | null;
+    created_at: string;
+    first_name: string;
+    last_name: string;
+    email: string | null;
+    phone_e164: string | null;
+    lead_status: string | null;
+    lead_score: number | null;
+  };
+  messages: InboxMessage[];
 }
 
 export class ApiError extends Error {
@@ -246,4 +294,11 @@ export const api = {
     }),
   integrations: () => request<IntegrationSettings>('/api/settings/integrations'),
   bookings: () => request<{ bookings: BookingListItem[] }>('/api/bookings'),
+  inboxConversations: () => request<{ conversations: ConversationListItem[] }>('/api/inbox/conversations'),
+  inboxConversation: (id: string) => request<ConversationDetail>(`/api/inbox/conversations/${id}`),
+  inboxReply: (id: string, body: string) =>
+    request<{ message: InboxMessage }>(`/api/inbox/conversations/${id}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ body }),
+    }),
 };

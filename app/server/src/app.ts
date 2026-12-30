@@ -12,12 +12,13 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema } from './schemas.js';
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema } from './schemas.js';
 import {
   addNote, createLead, getDashboard, getLeadDetail, listLeads,
 } from './leads.js';
 import { getBranding, updateBranding } from './branding.js';
 import { getLeadBookings, ingestBooking, listBookings } from './bookings.js';
+import { agentReply, getConversation, listConversations, startChat, visitorMessages, visitorSend } from './inbox.js';
 import { STAGES, PRODUCTS, US_STATES, CONSENT_CHANNELS, CONSENT_PURPOSES } from './constants.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -40,6 +41,26 @@ function throttleLogin(key: string): boolean {
 
 function clearLoginAttempts(key: string): void {
   loginAttempts.delete(key);
+}
+
+// Public chat endpoints: simple in-memory limit per IP to stop spam floods.
+const chatHits = new Map<string, { count: number; resetAt: number }>();
+function chatAllowed(ip: string): boolean {
+  const now = Date.now();
+  const entry = chatHits.get(ip);
+  if (!entry || entry.resetAt < now) {
+    chatHits.set(ip, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  entry.count += 1;
+  return entry.count <= 60;
+}
+
+function setChatCors(reply: FastifyReply): void {
+  reply.header('Access-Control-Allow-Origin', '*');
+  reply.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  reply.header('Access-Control-Allow-Headers', 'content-type, x-chat-token');
+  reply.header('Access-Control-Max-Age', '600');
 }
 
 function cookieOptions(req: FastifyRequest) {
@@ -302,7 +323,109 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
+  // ---------- Phase 2: website chat widget (public, token based) ----------
+  app.options('/api/v1/chat/*', async (_req, reply) => {
+    setChatCors(reply);
+    return reply.code(204).send();
+  });
+
+  app.get('/api/v1/chat/config', async (_req, reply) => {
+    setChatCors(reply);
+    const b = await withTenant(config.tenantId, (c) => getBranding(c, config.tenantId));
+    return {
+      brand_name: b.brand_name,
+      color_primary: b.color_primary,
+      color_accent: b.color_accent,
+      powered_by: 'Aqtively CRM',
+    };
+  });
+
+  app.post('/api/v1/chat/start', async (req, reply) => {
+    setChatCors(reply);
+    if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = chatStartSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) =>
+        startChat(c, config.tenantId, parsed.data, {
+          ip: req.ip,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        }),
+      );
+      return reply.code(201).send({ conversation_id: result.conversationId, token: result.token });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.get('/api/v1/chat/messages', async (req, reply) => {
+    setChatCors(reply);
+    const token = req.headers['x-chat-token'];
+    if (typeof token !== 'string') return reply.code(401).send({ error: 'unauthorized' });
+    const after = (req.query as { after?: string }).after ?? null;
+    try {
+      return await withTenant(config.tenantId, (c) => visitorMessages(c, config.tenantId, token, after));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/v1/chat/messages', async (req, reply) => {
+    setChatCors(reply);
+    if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
+    const token = req.headers['x-chat-token'];
+    if (typeof token !== 'string') return reply.code(401).send({ error: 'unauthorized' });
+    const parsed = chatMessageSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      const message = await withTenant(config.tenantId, (c) => visitorSend(c, config.tenantId, token, parsed.data.body));
+      return reply.code(201).send({ message });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
   // ---------- authenticated CRM routes ----------
+  app.get('/api/inbox/conversations', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const rows = await withTenant(config.tenantId, (c) => listConversations(c, config.tenantId));
+    return { conversations: rows };
+  });
+
+  app.get('/api/inbox/conversations/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const result = await withTenant(config.tenantId, (c) => getConversation(c, config.tenantId, id));
+    if (!result) return reply.code(404).send({ error: 'not_found' });
+    return result;
+  });
+
+  app.post('/api/inbox/conversations/:id/messages', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = inboxReplySchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      const message = await withTenant(config.tenantId, (c) =>
+        agentReply(c, config.tenantId, id, parsed.data.body, user.id, req.ip),
+      );
+      return reply.code(201).send({ message });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- leads, bookings, settings ----------
+
   app.get('/api/leads', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
@@ -350,6 +473,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       ingest_key: config.demoIngestKey || null,
       lead_ingest_path: '/api/v1/ingest/leads',
       calendar_booking_path: '/api/v1/calendar/bookings',
+      chat_widget_path: '/aqtively-chat.js',
     };
   });
 

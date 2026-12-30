@@ -82,3 +82,16 @@ export const brandingSchema = z.object({
   color_accent: z.string().trim().regex(HEX_COLOR, 'invalid_color'),
   color_bg: z.string().trim().regex(HEX_COLOR, 'invalid_color'),
 });
+
+// ---------- Phase 2: inbox and website chat ----------
+export const chatStartSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  email: optionalText(320),
+  phone: optionalText(40),
+  page_url: optionalText(1000),
+  message: z.string().trim().min(1).max(2000),
+});
+export type ChatStartInput = z.infer<typeof chatStartSchema>;
+
+export const chatMessageSchema = z.object({ body: z.string().trim().min(1).max(2000) });
+export const inboxReplySchema = z.object({ body: z.string().trim().min(1).max(4000) });
