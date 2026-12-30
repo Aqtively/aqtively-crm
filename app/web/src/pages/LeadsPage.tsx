@@ -15,7 +15,7 @@ import { NewLeadModal } from '../components/NewLeadModal';
 import { ImportLeadsModal } from '../components/ImportLeadsModal';
 import { MessageComposerModal } from '../components/MessageComposerModal';
 import { CarrierMatchApp } from '../components/CarrierMatchApp';
-import { DIAL_PROVIDERS, dialHref, getDialProvider, prettyPhone, setDialProvider, type DialProvider } from '../dial';
+import { DIAL_PROVIDERS, dialHref, getDialProvider, prettyPhone, rememberPendingDial, setDialProvider, type DialProvider } from '../dial';
 
 const TABS = ['all', 'new', 'hot', 'followup', 'appointment'] as const;
 const STAGE_KEYS = [
@@ -365,7 +365,10 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
                             target="_blank"
                             rel="noopener noreferrer"
                             title={t('leads.dial')}
-                            onClick={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (dialer === 'google_voice') rememberPendingDial(l.phone_e164!);
+                            }}
                             onKeyDown={(e) => e.stopPropagation()}
                           >
                             {prettyPhone(l.phone_e164)}
@@ -805,6 +808,9 @@ function LeadRecord({
                             target="_blank"
                             rel="noopener noreferrer"
                             title={t('leads.dial')}
+                            onClick={() => {
+                              if (getDialProvider() === 'google_voice') rememberPendingDial(lead.phone_e164!);
+                            }}
                           >
                             {prettyPhone(lead.phone_e164)}
                           </a>

@@ -9,7 +9,7 @@ import {
   type SavedQualification,
 } from '../api';
 import { useI18n } from '../i18nContext';
-import { dialHref, getDialProvider, prettyPhone } from '../dial';
+import { dialHref, getDialProvider, prettyPhone, rememberPendingDial } from '../dial';
 
 // Carrier Match mini app: shown over the lead record during a call.
 // Left side: the usual application questions. Right side: live carrier matches.
@@ -240,6 +240,9 @@ export function CarrierMatchApp({
                       target="_blank"
                       rel="noopener noreferrer"
                       title={t('leads.dial')}
+                      onClick={() => {
+                        if (getDialProvider() === 'google_voice') rememberPendingDial(lead.phone!);
+                      }}
                     >
                       {prettyPhone(lead.phone)}
                     </a>
