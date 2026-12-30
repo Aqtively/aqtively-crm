@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, type AiStatus, type CallScore } from '../api';
 import { useI18n } from '../i18nContext';
+import { getAiModel, setAiModel } from '../aiModel';
+import { ModelSelect } from '../ModelSelect';
+
+const EMPTY_STATUS: AiStatus = { configured: false, model: null, models: [], free_count: 0 };
 
 const SCENARIOS = ['final_expense', 'term_life', 'mortgage_protection', 'objection_price', 'objection_no_need'] as const;
 type Scenario = (typeof SCENARIOS)[number];
 
-type Turn = { role: 'user' | 'assistant'; content: string };
+type Turn = { role: 'user' | 'assistant'; content: string; model?: string };
 
 function ScorePanel({ score }: { score: CallScore }) {
   const { t } = useI18n();
@@ -36,6 +40,7 @@ function ScorePanel({ score }: { score: CallScore }) {
           </ul>
         </>
       )}
+      {score.model && <p className="helper" style={{ marginTop: 10 }}>{t('ai.via', { model: score.model })}</p>}
       <p className="helper" style={{ marginTop: 10 }}>{t('coach.scoreHint')}</p>
     </div>
   );
@@ -45,6 +50,7 @@ export function CoachPage() {
   const { t } = useI18n();
   const [status, setStatus] = useState<AiStatus | null>(null);
   const [tab, setTab] = useState<'roleplay' | 'score'>('roleplay');
+  const [modelChoice, setModelChoice] = useState<string>(() => getAiModel() ?? '');
 
   // Role-play
   const [scenario, setScenario] = useState<Scenario>('final_expense');
@@ -65,8 +71,13 @@ export function CoachPage() {
   const [pasteError, setPasteError] = useState(false);
 
   useEffect(() => {
-    api.aiStatus().then(setStatus).catch(() => setStatus({ configured: false, model: null }));
+    api.aiStatus().then(setStatus).catch(() => setStatus(EMPTY_STATUS));
   }, []);
+
+  function chooseModel(id: string) {
+    setModelChoice(id);
+    setAiModel(id || null);
+  }
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: 'end' });
@@ -84,8 +95,8 @@ export function CoachPage() {
     setTurns((prev) => [...prev, { role: 'user', content: text }]);
     setInput('');
     try {
-      const res = await api.aiCoach({ scenario, message: text, history });
-      setTurns((prev) => [...prev, { role: 'assistant', content: res.reply }]);
+      const res = await api.aiCoach({ scenario, message: text, history, model: modelChoice || null });
+      setTurns((prev) => [...prev, { role: 'assistant', content: res.reply, model: res.model }]);
     } catch {
       setAskError(true);
     } finally {
@@ -106,7 +117,7 @@ export function CoachPage() {
     setAskError(false);
     setScoring(true);
     try {
-      const res = await api.aiScore({ scenario, transcript: text });
+      const res = await api.aiScore({ scenario, transcript: text, model: modelChoice || null });
       setFeedback(res);
     } catch {
       setScoreError(t('coach.scoreError'));
@@ -130,7 +141,7 @@ export function CoachPage() {
     setPasteError(false);
     setPasteBusy(true);
     try {
-      const res = await api.aiScore({ scenario: scoreScenario || null, transcript: text });
+      const res = await api.aiScore({ scenario: scoreScenario || null, transcript: text, model: modelChoice || null });
       setPasteScore(res);
     } catch {
       setPasteError(true);
@@ -170,6 +181,9 @@ export function CoachPage() {
       </div>
 
       <div className="panel">
+        <div className="panelpad" style={{ paddingBottom: 0 }}>
+          <ModelSelect models={status.models} value={modelChoice} onChange={chooseModel} />
+        </div>
         <div className="tabs">
           <button type="button" className={`tab${tab === 'roleplay' ? ' on' : ''}`} onClick={() => setTab('roleplay')}>
             {t('coach.tab.roleplay')}
@@ -214,7 +228,13 @@ export function CoachPage() {
               {turns.map((m, i) => (
                 <div key={i} className={`chatmsg ${m.role === 'user' ? 'out' : 'in'}`}>
                   <div className="bubble">{m.content}</div>
-                  <small>{m.role === 'user' ? t('coach.you') : t('coach.prospect')}</small>
+                  <small>
+                    {m.role === 'user'
+                      ? t('coach.you')
+                      : m.model
+                        ? `${t('coach.prospect')} · ${t('ai.via', { model: m.model })}`
+                        : t('coach.prospect')}
+                  </small>
                 </div>
               ))}
               {busy && <div className="chatmsg in"><div className="bubble">{t('coach.thinking')}</div></div>}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, ApiError, type ConversationDetail, type ConversationListItem } from '../api';
 import { useI18n } from '../i18nContext';
+import { getAiModel } from '../aiModel';
 
 function fmtDateTime(iso: string | null): string {
   if (!iso) return '';
@@ -30,6 +31,7 @@ export function InboxPage() {
   const [aiOn, setAiOn] = useState(false);
   const [drafting, setDrafting] = useState(false);
   const [draftError, setDraftError] = useState(false);
+  const [draftModel, setDraftModel] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -103,9 +105,11 @@ export function InboxPage() {
     if (!selectedId || drafting) return;
     setDrafting(true);
     setDraftError(false);
+    setDraftModel(null);
     try {
-      const res = await api.inboxSuggest(selectedId);
+      const res = await api.inboxSuggest(selectedId, getAiModel());
       setReply(res.draft);
+      setDraftModel(res.model);
     } catch {
       setDraftError(true);
     } finally {
@@ -255,6 +259,7 @@ export function InboxPage() {
                     )}
                     {conv.status !== 'open' && <span className="err">{t('inbox.closed')}</span>}
                     {draftError && <span className="err">{t('inbox.aiDraftError')}</span>}
+                    {draftModel && !draftError && <span className="helper">{t('ai.via', { model: draftModel })}</span>}
                     {sendError && <span className="err">{sendError}</span>}
                   </div>
                 </form>

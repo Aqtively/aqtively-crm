@@ -120,9 +120,12 @@ const aiTurnSchema = z.object({
   content: z.string().trim().min(1).max(4000),
 });
 
+export const aiModelChoiceSchema = z.string().trim().max(200).optional().nullable();
+
 export const aiAssistantSchema = z.object({
   question: z.string().trim().min(2).max(2000),
   history: z.array(aiTurnSchema).max(10).optional(),
+  model: aiModelChoiceSchema,
 });
 export type AiAssistantInput = z.infer<typeof aiAssistantSchema>;
 
@@ -130,11 +133,15 @@ export const aiCoachSchema = z.object({
   scenario: z.enum(COACH_SCENARIOS),
   message: z.string().trim().min(1).max(1500),
   history: z.array(aiTurnSchema).max(30).optional(),
+  model: aiModelChoiceSchema,
 });
 export type AiCoachInput = z.infer<typeof aiCoachSchema>;
 
 export const aiScoreSchema = z.object({
   scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
   transcript: z.string().trim().min(10).max(10000),
+  model: aiModelChoiceSchema,
 });
 export type AiScoreInput = z.infer<typeof aiScoreSchema>;
+
+export const inboxSuggestSchema = z.object({ model: aiModelChoiceSchema });

@@ -5,23 +5,216 @@ import { getDashboard } from './leads.js';
 import { callHistory } from './calls.js';
 
 /**
- * AI provider adapter. Uses any OpenAI-compatible chat completions endpoint.
- * Configure with secrets:
- *   AI_API_KEY   (required to turn AI on)
- *   AI_BASE_URL  (optional, default https://api.openai.com/v1)
- *   AI_MODEL     (optional, default gpt-4o-mini)
+ * AI provider router. Uses free models in turn and moves to the next model when
+ * one fails, times out, or hits its free limit (HTTP 429 / 402 / 403).
+ *
+ * Free-tier keys (add any; more keys = more free models in the rotation):
+ *   OPENROUTER_API_KEY  free models on OpenRouter (ChatGPT-OSS, DeepSeek, Qwen, Llama, Mistral)
+ *   GROQ_API_KEY        free tier on Groq
+ *   GEMINI_API_KEY      free tier on Google Gemini
+ * Optional paid keys (selectable in the model picker, not in the free rotation):
+ *   ANTHROPIC_API_KEY   Claude (Sonnet, Haiku)
+ *   DEEPSEEK_API_KEY    DeepSeek direct API
+ * Legacy single-provider setup (also a custom OpenAI-compatible endpoint):
+ *   AI_API_KEY, AI_BASE_URL (default https://api.openai.com/v1), AI_MODEL (default gpt-4o-mini)
+ *
+ * Each key can override its model list with <PROVIDER>_MODELS (comma separated).
  * Without a key the CRM runs normally and the AI routes return 503.
  */
-function aiSettings() {
-  const apiKey = (process.env.AI_API_KEY ?? '').trim();
-  const baseUrl = ((process.env.AI_BASE_URL ?? '').trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
-  const model = (process.env.AI_MODEL ?? '').trim() || 'gpt-4o-mini';
-  return { apiKey, baseUrl, model, configured: Boolean(apiKey) };
+
+export interface AiModelInfo {
+  id: string; // "provider:model"
+  label: string;
+  provider: string;
+  model: string;
+  free: boolean;
 }
 
-export function aiStatus(): { configured: boolean; model: string | null } {
-  const s = aiSettings();
-  return { configured: s.configured, model: s.configured ? s.model : null };
+export interface AiStatus {
+  configured: boolean;
+  model: string | null;
+  models: AiModelInfo[];
+  free_count: number;
+}
+
+interface ModelSpec {
+  model: string;
+  label: string;
+  free: boolean;
+}
+
+type ProviderKind = 'openai' | 'anthropic';
+
+interface ProviderDef {
+  key: string;
+  label: string;
+  baseUrl: string;
+  apiKey: string;
+  kind: ProviderKind;
+  models: ModelSpec[];
+}
+
+interface ModelEntry {
+  info: AiModelInfo;
+  provider: ProviderDef;
+}
+
+function env(name: string): string {
+  return (process.env[name] ?? '').trim();
+}
+
+function envModels(name: string): string[] | null {
+  const raw = env(name);
+  if (!raw) return null;
+  const items = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length ? items : null;
+}
+
+function prettyModel(provider: string, model: string): string {
+  const bare = model.replace(/^.*\//, '').replace(/:free$/, '');
+  const base = bare.replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  return `${base} (${provider})`;
+}
+
+/** Build the list of configured providers from env at call time. */
+function configuredProviders(): ProviderDef[] {
+  const out: ProviderDef[] = [];
+
+  const openrouterKey = env('OPENROUTER_API_KEY');
+  if (openrouterKey) {
+    const custom = envModels('OPENROUTER_MODELS');
+    const defaults: ModelSpec[] = [
+      { model: 'deepseek/deepseek-chat-v3-0324:free', label: 'DeepSeek V3 (free)', free: true },
+      { model: 'openai/gpt-oss-20b:free', label: 'OpenAI GPT-OSS 20B (free)', free: true },
+      { model: 'qwen/qwen3-30b-a3b:free', label: 'Qwen3 30B (free)', free: true },
+      { model: 'meta-llama/llama-3.3-70b-instruct:free', label: 'Llama 3.3 70B (free)', free: true },
+      { model: 'mistralai/mistral-small-3.2-24b-instruct:free', label: 'Mistral Small 3.2 (free)', free: true },
+    ];
+    out.push({
+      key: 'openrouter',
+      label: 'OpenRouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      apiKey: openrouterKey,
+      kind: 'openai',
+      models: custom
+        ? custom.map((m) => ({ model: m, label: m.endsWith(':free') ? `${prettyModel('OpenRouter', m)} · free`.replace(' · free', '') : prettyModel('OpenRouter', m), free: m.endsWith(':free') }))
+        : defaults,
+    });
+  }
+
+  const groqKey = env('GROQ_API_KEY');
+  if (groqKey) {
+    const custom = envModels('GROQ_MODELS');
+    const defaults: ModelSpec[] = [
+      { model: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B (Groq free)', free: true },
+      { model: 'openai/gpt-oss-120b', label: 'OpenAI GPT-OSS 120B (Groq free)', free: true },
+    ];
+    out.push({
+      key: 'groq',
+      label: 'Groq',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: groqKey,
+      kind: 'openai',
+      models: custom ? custom.map((m) => ({ model: m, label: prettyModel('Groq', m), free: true })) : defaults,
+    });
+  }
+
+  const geminiKey = env('GEMINI_API_KEY');
+  if (geminiKey) {
+    const custom = envModels('GEMINI_MODELS');
+    const defaults: ModelSpec[] = [
+      { model: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Google free)', free: true },
+      { model: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash (Google free)', free: true },
+    ];
+    out.push({
+      key: 'gemini',
+      label: 'Google Gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      apiKey: geminiKey,
+      kind: 'openai',
+      models: custom ? custom.map((m) => ({ model: m, label: prettyModel('Gemini', m), free: true })) : defaults,
+    });
+  }
+
+  const anthropicKey = env('ANTHROPIC_API_KEY');
+  if (anthropicKey) {
+    const custom = envModels('ANTHROPIC_MODELS');
+    const defaults: ModelSpec[] = [
+      { model: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', free: false },
+      { model: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', free: false },
+    ];
+    out.push({
+      key: 'anthropic',
+      label: 'Anthropic Claude',
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: anthropicKey,
+      kind: 'anthropic',
+      models: custom ? custom.map((m) => ({ model: m, label: prettyModel('Claude', m), free: false })) : defaults,
+    });
+  }
+
+  const deepseekKey = env('DEEPSEEK_API_KEY');
+  if (deepseekKey) {
+    const custom = envModels('DEEPSEEK_MODELS');
+    const defaults: ModelSpec[] = [{ model: 'deepseek-chat', label: 'DeepSeek Chat', free: false }];
+    out.push({
+      key: 'deepseek',
+      label: 'DeepSeek',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: deepseekKey,
+      kind: 'openai',
+      models: custom ? custom.map((m) => ({ model: m, label: prettyModel('DeepSeek', m), free: false })) : defaults,
+    });
+  }
+
+  const customKey = env('AI_API_KEY');
+  if (customKey) {
+    const baseUrl = (env('AI_BASE_URL') || 'https://api.openai.com/v1').replace(/\/+$/, '');
+    const model = env('AI_MODEL') || 'gpt-4o-mini';
+    out.push({
+      key: 'custom',
+      label: 'Custom',
+      baseUrl,
+      apiKey: customKey,
+      kind: 'openai',
+      models: [{ model, label: model, free: true }],
+    });
+  }
+
+  return out;
+}
+
+function catalog(): ModelEntry[] {
+  const out: ModelEntry[] = [];
+  for (const p of configuredProviders()) {
+    for (const spec of p.models) {
+      out.push({
+        provider: p,
+        info: {
+          id: `${p.key}:${spec.model}`,
+          label: spec.label,
+          provider: p.key,
+          model: spec.model,
+          free: spec.free,
+        },
+      });
+    }
+  }
+  return out;
+}
+
+export function aiStatus(): AiStatus {
+  const models = catalog().map((e) => e.info);
+  const free = models.filter((m) => m.free);
+  return {
+    configured: models.length > 0,
+    model: free[0]?.label ?? models[0]?.label ?? null,
+    models,
+    free_count: free.length,
+  };
 }
 
 interface ChatMessage {
@@ -29,35 +222,129 @@ interface ChatMessage {
   content: string;
 }
 
-async function chat(messages: ChatMessage[], opts: { temperature?: number; maxTokens?: number } = {}): Promise<string> {
-  const s = aiSettings();
-  if (!s.configured) throw new DomainError('ai_not_configured', 503, 'Add AI_API_KEY to turn on AI.');
-  let res: Response;
-  try {
-    res = await fetch(`${s.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${s.apiKey}` },
-      body: JSON.stringify({
-        model: s.model,
-        messages,
-        temperature: opts.temperature ?? 0.3,
-        max_tokens: opts.maxTokens ?? 700,
-      }),
-      signal: AbortSignal.timeout(30_000),
-    });
-  } catch {
-    throw new DomainError('ai_unavailable', 502, 'The AI service did not answer.');
-  }
-  if (!res.ok) throw new DomainError('ai_unavailable', 502, 'The AI service returned an error.');
-  let data: { choices?: { message?: { content?: string } }[] };
-  try {
-    data = (await res.json()) as typeof data;
-  } catch {
-    throw new DomainError('ai_unavailable', 502, 'The AI service returned an invalid answer.');
-  }
+interface ChatOptions {
+  temperature?: number;
+  maxTokens?: number;
+  /** Model id from aiStatus().models; null or empty = automatic free rotation. */
+  modelId?: string | null;
+}
+
+export interface ChatResult {
+  text: string;
+  /** Display name of the model that answered. */
+  model: string;
+  /** Model id (provider:model). */
+  modelId: string;
+  provider: string;
+}
+
+/** Index of the next free model to try. Advances after every answer, so calls use free models in turn. */
+let cursor = 0;
+
+async function callOpenAiCompatible(
+  p: ProviderDef,
+  model: string,
+  messages: ChatMessage[],
+  opts: ChatOptions,
+): Promise<string> {
+  const res = await fetch(`${p.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${p.apiKey}` },
+    body: JSON.stringify({
+      model,
+      messages,
+      temperature: opts.temperature ?? 0.3,
+      max_tokens: opts.maxTokens ?? 700,
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`http_${res.status}`);
+  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
   const text = data.choices?.[0]?.message?.content?.trim();
-  if (!text) throw new DomainError('ai_unavailable', 502, 'The AI service returned an empty answer.');
+  if (!text) throw new Error('empty_answer');
   return text;
+}
+
+async function callAnthropic(
+  p: ProviderDef,
+  model: string,
+  messages: ChatMessage[],
+  opts: ChatOptions,
+): Promise<string> {
+  const system = messages
+    .filter((m) => m.role === 'system')
+    .map((m) => m.content)
+    .join('\n\n');
+  const flat = messages.filter((m) => m.role !== 'system').map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+  if (flat.length === 0 || flat[0].role !== 'user') flat.unshift({ role: 'user', content: 'Continue.' });
+  // Claude needs alternating roles; merge back-to-back turns with the same role.
+  const turns: { role: 'user' | 'assistant'; content: string }[] = [];
+  for (const m of flat) {
+    const last = turns[turns.length - 1];
+    if (last && last.role === m.role) last.content += `\n\n${m.content}`;
+    else turns.push({ role: m.role, content: m.content });
+  }
+  const res = await fetch(`${p.baseUrl}/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': p.apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model,
+      system: system || undefined,
+      messages: turns,
+      temperature: opts.temperature ?? 0.3,
+      max_tokens: opts.maxTokens ?? 700,
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`http_${res.status}`);
+  const data = (await res.json()) as { content?: { type?: string; text?: string }[] };
+  const text = (data.content ?? [])
+    .filter((b) => typeof b.text === 'string')
+    .map((b) => b.text ?? '')
+    .join('')
+    .trim();
+  if (!text) throw new Error('empty_answer');
+  return text;
+}
+
+async function chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<ChatResult> {
+  const entries = catalog();
+  if (entries.length === 0) {
+    throw new DomainError('ai_not_configured', 503, 'Add a free AI key to turn on AI.');
+  }
+  const free = entries.filter((e) => e.info.free);
+  const pool = free.length > 0 ? free : entries;
+
+  const pinned = opts.modelId ? entries.find((e) => e.info.id === opts.modelId) : undefined;
+  const start = cursor % pool.length;
+  const rotated = [...pool.slice(start), ...pool.slice(0, start)];
+  const candidates = pinned ? [pinned, ...rotated.filter((e) => e.info.id !== pinned.info.id)] : rotated;
+
+  // Try up to 8 models; stop at the first answer.
+  for (const entry of candidates.slice(0, 8)) {
+    try {
+      const text =
+        entry.provider.kind === 'anthropic'
+          ? await callAnthropic(entry.provider, entry.info.model, messages, opts)
+          : await callOpenAiCompatible(entry.provider, entry.info.model, messages, opts);
+      const poolIndex = pool.findIndex((e) => e.info.id === entry.info.id);
+      if (poolIndex >= 0) cursor = (poolIndex + 1) % pool.length;
+      return {
+        text,
+        model: entry.info.label,
+        modelId: entry.info.id,
+        provider: entry.info.provider,
+      };
+    } catch {
+      // This model failed, timed out, or hit its free limit. Try the next one.
+      continue;
+    }
+  }
+  throw new DomainError('ai_unavailable', 502, 'No AI model could answer. All configured models failed or hit their free limit.');
 }
 
 const BASE_RULES =
@@ -120,10 +407,10 @@ export async function assistantAsk(
   input: AiAssistantInput,
   userId: string,
   ip?: string | null,
-): Promise<{ answer: string }> {
+): Promise<{ answer: string; model: string; model_id: string }> {
   const data = await crmSnapshot(client, tenantId);
   const history: ChatMessage[] = (input.history ?? []).map((h) => ({ role: h.role, content: h.content }));
-  const answer = await chat(
+  const result = await chat(
     [
       {
         role: 'system',
@@ -132,18 +419,23 @@ export async function assistantAsk(
       ...history,
       { role: 'user', content: input.question },
     ],
-    { temperature: 0.2, maxTokens: 600 },
+    { temperature: 0.2, maxTokens: 600, modelId: input.model ?? null },
   );
   await client.query(
     `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
      values ($1, 'user', $2, 'ai.assistant_asked', 'user', $2, $3, $4)`,
-    [tenantId, userId, JSON.stringify({ question_chars: input.question.length }), ip ?? null],
+    [tenantId, userId, JSON.stringify({ question_chars: input.question.length, model_id: result.modelId }), ip ?? null],
   );
-  return { answer };
+  return { answer: result.text, model: result.model, model_id: result.modelId };
 }
 
 /** Draft a reply to the visitor in a web chat conversation. Nothing is sent until the agent clicks Send. */
-export async function suggestReply(client: Db, tenantId: string, conversationId: string): Promise<{ draft: string }> {
+export async function suggestReply(
+  client: Db,
+  tenantId: string,
+  conversationId: string,
+  modelId?: string | null,
+): Promise<{ draft: string; model: string; model_id: string }> {
   const conv = await client.query(
     `select c.id, c.subject, p.first_name, p.last_name, p.city, p.state,
             l.status as lead_status, l.product_interest
@@ -164,7 +456,7 @@ export async function suggestReply(client: Db, tenantId: string, conversationId:
     .reverse()
     .map((m) => `${m.direction === 'inbound' ? 'Visitor' : 'Agent'}: ${m.body}`)
     .join('\n');
-  const draft = await chat(
+  const result = await chat(
     [
       {
         role: 'system',
@@ -178,9 +470,9 @@ export async function suggestReply(client: Db, tenantId: string, conversationId:
         content: `Visitor: ${c.first_name} ${c.last_name}${c.city || c.state ? ` (${[c.city, c.state].filter(Boolean).join(', ')})` : ''}. Lead status: ${c.lead_status ?? 'unknown'}. Product interest: ${c.product_interest ?? 'unknown'}.\n\nConversation:\n${transcript}`,
       },
     ],
-    { temperature: 0.4, maxTokens: 300 },
+    { temperature: 0.4, maxTokens: 300, modelId: modelId ?? null },
   );
-  return { draft };
+  return { draft: result.text, model: result.model, model_id: result.modelId };
 }
 
 const SCENARIOS: Record<CoachScenario, string> = {
@@ -191,10 +483,10 @@ const SCENARIOS: Record<CoachScenario, string> = {
   objection_no_need: 'A 55-year-old who says they do not need life insurance right now. Polite but doubtful and asks why they should care.',
 };
 
-export async function coachReply(input: AiCoachInput): Promise<{ reply: string }> {
+export async function coachReply(input: AiCoachInput): Promise<{ reply: string; model: string; model_id: string }> {
   const persona = SCENARIOS[input.scenario];
   const history: ChatMessage[] = (input.history ?? []).map((h) => ({ role: h.role, content: h.content }));
-  const reply = await chat(
+  const result = await chat(
     [
       {
         role: 'system',
@@ -208,9 +500,9 @@ export async function coachReply(input: AiCoachInput): Promise<{ reply: string }
       ...history,
       { role: 'user', content: input.message },
     ],
-    { temperature: 0.7, maxTokens: 250 },
+    { temperature: 0.7, maxTokens: 250, modelId: input.model ?? null },
   );
-  return { reply };
+  return { reply: result.text, model: result.model, model_id: result.modelId };
 }
 
 export interface CallScore {
@@ -243,9 +535,9 @@ function parseScore(raw: string): CallScore {
 }
 
 /** Score a call transcript (or role-play transcript) and give coaching tips. */
-export async function scoreCall(input: AiScoreInput): Promise<CallScore> {
+export async function scoreCall(input: AiScoreInput): Promise<CallScore & { model: string; model_id: string }> {
   const scenario = input.scenario ? `Scenario: ${SCENARIOS[input.scenario]}\n` : '';
-  const raw = await chat(
+  const result = await chat(
     [
       {
         role: 'system',
@@ -260,7 +552,7 @@ export async function scoreCall(input: AiScoreInput): Promise<CallScore> {
       },
       { role: 'user', content: `${scenario}Transcript:\n${input.transcript}` },
     ],
-    { temperature: 0.2, maxTokens: 600 },
+    { temperature: 0.2, maxTokens: 600, modelId: input.model ?? null },
   );
-  return parseScore(raw);
+  return { ...parseScore(result.text), model: result.model, model_id: result.modelId };
 }

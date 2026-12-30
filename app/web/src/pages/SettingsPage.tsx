@@ -384,11 +384,23 @@ export function SettingsPage() {
         <div className="panel panelpad">
           <h3>{t('settings.ai')}</h3>
           <div className="sub">{t('settings.aiSub')}</div>
-          <p className="helper">
-            {integrations?.ai.configured
-              ? t('settings.aiOn', { model: integrations.ai.model ?? '' })
-              : t('settings.aiOff')}
-          </p>
+          {integrations?.ai.configured ? (
+            <>
+              <p className="helper">
+                {t('settings.aiOn', {
+                  count: integrations.ai.free_count || integrations.ai.models.length,
+                  model: integrations.ai.model ?? '',
+                })}
+              </p>
+              <ul className="steps">
+                {integrations.ai.models.map((m) => (
+                  <li key={m.id}>{m.label}</li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p className="helper">{t('settings.aiOff')}</p>
+          )}
         </div>
 
         <div className="panel panelpad">

@@ -12,7 +12,7 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema } from './schemas.js';
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema } from './schemas.js';
 import {
   addNote, createLead, getDashboard, getLeadDetail, listLeads,
 } from './leads.js';
@@ -536,8 +536,10 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = inboxSuggestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => suggestReply(c, config.tenantId, id));
+      const result = await withTenant(config.tenantId, (c) => suggestReply(c, config.tenantId, id, parsed.data.model ?? null));
       return result;
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });

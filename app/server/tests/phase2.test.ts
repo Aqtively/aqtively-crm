@@ -103,15 +103,25 @@ afterAll(async () => {
   await closeDb();
 });
 
+const AI_ENV_KEYS = [
+  'AI_API_KEY', 'AI_BASE_URL', 'AI_MODEL',
+  'OPENROUTER_API_KEY', 'GROQ_API_KEY', 'GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'DEEPSEEK_API_KEY',
+  'OPENROUTER_MODELS', 'GROQ_MODELS', 'GEMINI_MODELS', 'ANTHROPIC_MODELS', 'DEEPSEEK_MODELS',
+];
+
+function clearAiEnv() {
+  for (const key of AI_ENV_KEYS) delete process.env[key];
+}
+
 beforeEach(async () => {
-  delete process.env.AI_API_KEY;
+  clearAiEnv();
   await resetDb();
   cookie = await login();
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
-  delete process.env.AI_API_KEY;
+  clearAiEnv();
 });
 
 describe('preview call list and call log', () => {
@@ -241,7 +251,7 @@ describe('reports', () => {
 describe('AI assistant, reply draft, coach and call scoring', () => {
   it('reports AI as not configured and returns 503 without a key', async () => {
     const status = await app.inject({ method: 'GET', url: '/api/ai/status', headers: { cookie } });
-    expect(status.json()).toEqual({ configured: false, model: null });
+    expect(status.json()).toEqual({ configured: false, model: null, models: [], free_count: 0 });
 
     const ask = await app.inject({
       method: 'POST',
@@ -274,6 +284,8 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().answer).toBe('You have 1 lead.');
+    expect(res.json().model).toBe('gpt-4o-mini');
+    expect(res.json().model_id).toBe('custom:gpt-4o-mini');
     expect(sentBody).not.toBeNull();
     expect(sentBody!.model).toBe('gpt-4o-mini');
     const system = sentBody!.messages[0].content;
@@ -335,7 +347,82 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
       payload: { scenario: 'final_expense', transcript: 'Agent: Hi, this is Walter. Prospect: Who is this?' },
     });
     expect(score.statusCode).toBe(200);
-    expect(score.json()).toEqual({ score: 82, summary: 'Good call.', strengths: ['Clear opening'], improvements: ['Ask about budget'] });
+    expect(score.json()).toEqual({
+      score: 82, summary: 'Good call.', strengths: ['Clear opening'], improvements: ['Ask about budget'],
+      model: 'gpt-4o-mini', model_id: 'custom:gpt-4o-mini',
+    });
+  });
+
+  it('uses free models in turn and moves to the next model on a free-limit error', async () => {
+    process.env.OPENROUTER_API_KEY = 'or-key';
+    process.env.GROQ_API_KEY = 'groq-key';
+    let openrouterLimited = false;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('openrouter.ai')) {
+        if (openrouterLimited) return jsonResponse({ error: { message: 'rate limit' } }, 429);
+        return jsonResponse({ choices: [{ message: { content: 'From OpenRouter' } }] });
+      }
+      return jsonResponse({ choices: [{ message: { content: 'From Groq' } }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const status = await app.inject({ method: 'GET', url: '/api/ai/status', headers: { cookie } });
+    expect(status.json().configured).toBe(true);
+    expect(status.json().free_count).toBe(7);
+    expect(status.json().models.some((m: { provider: string; free: boolean }) => m.provider === 'openrouter' && m.free)).toBe(true);
+
+    const ask = () =>
+      app.inject({ method: 'POST', url: '/api/ai/assistant', headers: { cookie }, payload: { question: 'How many leads?' } });
+
+    // Two calls in a row use two different free models.
+    const first = await ask();
+    const second = await ask();
+    expect(first.statusCode).toBe(200);
+    expect(second.statusCode).toBe(200);
+    const m1 = first.json().model_id as string;
+    const m2 = second.json().model_id as string;
+    expect(m1).not.toBe(m2);
+    expect(m1.startsWith('openrouter:') || m1.startsWith('groq:')).toBe(true);
+
+    // Pin an OpenRouter model while OpenRouter is rate limited: the router falls back to Groq.
+    openrouterLimited = true;
+    const pinned = await app.inject({
+      method: 'POST',
+      url: '/api/ai/assistant',
+      headers: { cookie },
+      payload: { question: 'How many leads?', model: 'openrouter:openai/gpt-oss-20b:free' },
+    });
+    expect(pinned.statusCode).toBe(200);
+    expect(String(pinned.json().model_id)).toMatch(/^groq:/);
+    expect(pinned.json().answer).toBe('From Groq');
+  });
+
+  it('includes Claude when an Anthropic key is set and lets the user pick it', async () => {
+    process.env.ANTHROPIC_API_KEY = 'ant-key';
+    const fetchMock = vi.fn(async (url: string, init?: { body?: string; headers?: Record<string, string> }) => {
+      expect(String(url)).toContain('api.anthropic.com/v1/messages');
+      expect(init?.headers?.['x-api-key']).toBe('ant-key');
+      const body = JSON.parse(String(init?.body)) as { model: string; system?: string; messages: { role: string }[] };
+      expect(body.model).toBe('claude-sonnet-4-5');
+      expect(body.system ?? '').toContain('Aqtively CRM');
+      expect(body.messages[0].role).toBe('user');
+      return jsonResponse({ content: [{ type: 'text', text: 'Claude here.' }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const status = await app.inject({ method: 'GET', url: '/api/ai/status', headers: { cookie } });
+    const models = status.json().models as { id: string; label: string; free: boolean }[];
+    expect(models.some((m) => m.id === 'anthropic:claude-sonnet-4-5' && !m.free)).toBe(true);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/ai/assistant',
+      headers: { cookie },
+      payload: { question: 'Hello?', model: 'anthropic:claude-sonnet-4-5' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ answer: 'Claude here.', model: 'Claude Sonnet 4.5', model_id: 'anthropic:claude-sonnet-4-5' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('returns a clear error when the AI provider fails', async () => {

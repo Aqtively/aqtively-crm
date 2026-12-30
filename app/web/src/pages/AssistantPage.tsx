@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, type AiStatus } from '../api';
 import { useI18n } from '../i18nContext';
+import { getAiModel, setAiModel } from '../aiModel';
+import { ModelSelect } from '../ModelSelect';
 
-type Msg = { role: 'user' | 'assistant'; content: string };
+type Msg = { role: 'user' | 'assistant'; content: string; model?: string };
+
+const EMPTY_STATUS: AiStatus = { configured: false, model: null, models: [], free_count: 0 };
 
 export function AssistantPage() {
   const { t } = useI18n();
@@ -11,27 +15,33 @@ export function AssistantPage() {
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
+  const [modelChoice, setModelChoice] = useState<string>(() => getAiModel() ?? '');
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    api.aiStatus().then(setStatus).catch(() => setStatus({ configured: false, model: null }));
+    api.aiStatus().then(setStatus).catch(() => setStatus(EMPTY_STATUS));
   }, []);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: 'end' });
   }, [messages.length, busy]);
 
+  function chooseModel(id: string) {
+    setModelChoice(id);
+    setAiModel(id || null);
+  }
+
   async function ask(text: string) {
     const q = text.trim();
     if (!q || busy) return;
     setError(false);
     setBusy(true);
-    const history = messages.slice(-8);
+    const history = messages.slice(-8).map((m) => ({ role: m.role, content: m.content }));
     setMessages((prev) => [...prev, { role: 'user', content: q }]);
     setQuestion('');
     try {
-      const res = await api.aiAssistant(q, history);
-      setMessages((prev) => [...prev, { role: 'assistant', content: res.answer }]);
+      const res = await api.aiAssistant(q, history, modelChoice || null);
+      setMessages((prev) => [...prev, { role: 'assistant', content: res.answer, model: res.model }]);
     } catch {
       setError(true);
     } finally {
@@ -75,6 +85,9 @@ export function AssistantPage() {
       </div>
 
       <div className="panel panelpad" style={{ maxWidth: 900 }}>
+        <div style={{ marginBottom: 12 }}>
+          <ModelSelect models={status.models} value={modelChoice} onChange={chooseModel} />
+        </div>
         {messages.length === 0 && (
           <div className="stack" style={{ marginBottom: 12 }}>
             {[t('ai.sample1'), t('ai.sample2'), t('ai.sample3')].map((s) => (
@@ -88,7 +101,13 @@ export function AssistantPage() {
           {messages.map((m, i) => (
             <div key={i} className={`chatmsg ${m.role === 'user' ? 'out' : 'in'}`}>
               <div className="bubble">{m.content}</div>
-              <small>{m.role === 'user' ? t('ai.you') : t('ai.assistant')}</small>
+              <small>
+                {m.role === 'user'
+                  ? t('ai.you')
+                  : m.model
+                    ? `${t('ai.assistant')} · ${t('ai.via', { model: m.model })}`
+                    : t('ai.assistant')}
+              </small>
             </div>
           ))}
           {busy && <div className="chatmsg in"><div className="bubble">{t('ai.thinking')}</div></div>}

@@ -160,9 +160,19 @@ export interface IntegrationSettings {
   ai: AiStatus;
 }
 
+export interface AiModelInfo {
+  id: string;
+  label: string;
+  provider: string;
+  model: string;
+  free: boolean;
+}
+
 export interface AiStatus {
   configured: boolean;
   model: string | null;
+  models: AiModelInfo[];
+  free_count: number;
 }
 
 export type CallOutcome =
@@ -235,6 +245,8 @@ export interface CallScore {
   summary: string;
   strengths: string[];
   improvements: string[];
+  model?: string;
+  model_id?: string;
 }
 
 export interface ConversationListItem {
@@ -379,8 +391,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ body }),
     }),
-  inboxSuggest: (id: string) =>
-    request<{ draft: string }>(`/api/inbox/conversations/${id}/suggest`, { method: 'POST' }),
+  inboxSuggest: (id: string, model?: string | null) =>
+    request<{ draft: string; model: string; model_id: string }>(`/api/inbox/conversations/${id}/suggest`, {
+      method: 'POST',
+      body: JSON.stringify({ model: model ?? null }),
+    }),
   callList: () => request<{ leads: CallLeadItem[] }>('/api/calls/list'),
   callHistory: () => request<{ calls: CallHistoryItem[] }>('/api/calls/history'),
   logCall: (leadId: string, payload: { outcome: CallOutcome; notes?: string | null; duration_seconds?: number | null }) =>
@@ -390,17 +405,17 @@ export const api = {
     }),
   reports: () => request<ReportsResponse>('/api/reports'),
   aiStatus: () => request<AiStatus>('/api/ai/status'),
-  aiAssistant: (question: string, history: { role: 'user' | 'assistant'; content: string }[]) =>
-    request<{ answer: string }>('/api/ai/assistant', {
+  aiAssistant: (question: string, history: { role: 'user' | 'assistant'; content: string }[], model?: string | null) =>
+    request<{ answer: string; model: string; model_id: string }>('/api/ai/assistant', {
       method: 'POST',
-      body: JSON.stringify({ question, history }),
+      body: JSON.stringify({ question, history, model: model ?? null }),
     }),
-  aiCoach: (payload: { scenario: string; message: string; history: { role: 'user' | 'assistant'; content: string }[] }) =>
-    request<{ reply: string }>('/api/ai/coach', {
+  aiCoach: (payload: { scenario: string; message: string; history: { role: 'user' | 'assistant'; content: string }[]; model?: string | null }) =>
+    request<{ reply: string; model: string; model_id: string }>('/api/ai/coach', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  aiScore: (payload: { scenario?: string | null; transcript: string }) =>
+  aiScore: (payload: { scenario?: string | null; transcript: string; model?: string | null }) =>
     request<CallScore>('/api/ai/score', {
       method: 'POST',
       body: JSON.stringify(payload),

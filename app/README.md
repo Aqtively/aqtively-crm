@@ -19,7 +19,7 @@ Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, b
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 32 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports and AI routes.
+- **Tests:** 34 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports and AI routes (including free model rotation and Claude).
 
 ## Phase 2: communications and AI
 
@@ -29,7 +29,7 @@ Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, b
 - **Reports and daily report:** conversion by first source, leads by stage and product, bookings, calls, inbox totals, last 7 days trend, follow-ups due or overdue, and a copyable daily report.
 - **AI assistant (optional):** ask questions about your leads and numbers. It answers only from your CRM data and audits each question.
 - **AI Coach (optional):** role-play a call with a simulated prospect, or paste a transcript to get a score and tips. A score is coaching feedback, not a compliance approval.
-- **AI setup (one secret):** any OpenAI-compatible chat completions API. Set `AI_API_KEY` in Render → Environment (or as a project secret). Optional: `AI_BASE_URL` (default `https://api.openai.com/v1`) and `AI_MODEL` (default `gpt-4o-mini`). Without a key the AI pages show "not connected" and the rest of the CRM works.
+- **AI setup (free models in turn):** add one or more free keys in Render → Environment (or as project secrets): `OPENROUTER_API_KEY` (free models on OpenRouter: ChatGPT-OSS, DeepSeek, Qwen, Llama, Mistral), `GROQ_API_KEY` (Groq free tier), `GEMINI_API_KEY` (Google Gemini free tier). The router uses the free models in turn. When a model fails, times out or hits its free limit, it moves to the next one. Every answer shows which model replied. A model picker on the Assistant and Coach pages switches between any configured model for one chat; "Auto" keeps the free rotation. Optional paid keys: `ANTHROPIC_API_KEY` (Claude Sonnet and Haiku, selectable in the picker), `DEEPSEEK_API_KEY` (DeepSeek direct). Each key can override its model list with `<PROVIDER>_MODELS` (comma separated). Legacy custom endpoint: `AI_API_KEY`, `AI_BASE_URL` and `AI_MODEL`. Without a key the AI pages show "not connected" and the rest of the CRM works.
 - **Database:** migration `003_calls.sql` adds `call_logs`. Run `npm run db:turso` to apply it to Turso.
 
 ## Quick start (this workspace)
@@ -51,7 +51,7 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `npm test` | Runs the 32 integration tests against a temporary local libSQL file |
+| `npm test` | Runs the 34 integration tests against a temporary local libSQL file |
 | `npm run db:reset` | Drops the local tables and data, runs migrations and seeds again |
 | `npm run db:turso` | Creates the schema in your Turso database (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) |
 | `npm run db:copy` | Copies local data (leads, branding, bookings, users) to Turso |
