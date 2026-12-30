@@ -10,6 +10,7 @@ import {
 } from '../api';
 import { useI18n } from '../i18nContext';
 import { dialHref, getDialProvider, prettyPhone, rememberPendingDial } from '../dial';
+import { callWindowOpen, callWindowText, useNow, type CallWindowFields } from '../callWindow';
 
 // Carrier Match mini app: shown over the lead record during a call.
 // Left side: the usual application questions. Right side: live carrier matches.
@@ -46,7 +47,7 @@ function money(n: number): string {
   return `$${Math.round(n).toLocaleString()}`;
 }
 
-export interface CarrierMatchLead {
+export interface CarrierMatchLead extends CallWindowFields {
   id: string;
   name: string;
   phone: string | null;
@@ -69,6 +70,7 @@ export function CarrierMatchApp({
   onSaved: () => void;
 }) {
   const { t } = useI18n();
+  const now = useNow();
   const [tab, setTab] = useState<'match' | 'carriers'>('match');
   const [rulesVersion, setRulesVersion] = useState(0);
 
@@ -232,7 +234,11 @@ export function CarrierMatchApp({
                 <>
                   {' · '}
                   {lead.dnc ? (
-                    <span className="phonelink off">{prettyPhone(lead.phone)}</span>
+                    <span className="phonelink off" title={t('leads.dialBlocked')}>{prettyPhone(lead.phone)}</span>
+                  ) : !callWindowOpen(lead, now) ? (
+                    <span className="phonelink off" title={t('leads.dialHours', { window: callWindowText(lead) })}>
+                      {prettyPhone(lead.phone)}
+                    </span>
                   ) : (
                     <a
                       className="phonelink"
@@ -240,7 +246,11 @@ export function CarrierMatchApp({
                       target="_blank"
                       rel="noopener noreferrer"
                       title={t('leads.dial')}
-                      onClick={() => {
+                      onClick={(e) => {
+                        if (!callWindowOpen(lead, new Date())) {
+                          e.preventDefault();
+                          return;
+                        }
                         if (getDialProvider() === 'google_voice') rememberPendingDial(lead.phone!);
                       }}
                     >

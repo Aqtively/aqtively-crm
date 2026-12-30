@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, type CallLeadItem, type LiveSuggestion } from '../api';
 import { useI18n } from '../i18nContext';
+import { callWindowOpen, callWindowText, useNow } from '../callWindow';
 import { getAiModel } from '../aiModel';
 
 interface SpeechResultAlt {
@@ -36,6 +37,7 @@ type Turn = { speaker: 'agent' | 'client' | 'unknown'; text: string };
 
 export function LiveCallPage() {
   const { t, lang } = useI18n();
+  const now = useNow();
   const [leads, setLeads] = useState<CallLeadItem[]>([]);
   const [leadId, setLeadId] = useState('');
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -259,11 +261,21 @@ export function LiveCallPage() {
             </select>
           </div>
           <div className="coachbar-actions">
-            {selectedLead?.phone_e164 && (
-              <a className="btn" href={`tel:${selectedLead.phone_e164}`}>
-                ✆ {t('live.callNow')}
-              </a>
-            )}
+            {selectedLead?.phone_e164 &&
+              (callWindowOpen(selectedLead, now) ? (
+                <a className="btn" href={`tel:${selectedLead.phone_e164}`}>
+                  ✆ {t('live.callNow')}
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled
+                  title={t('leads.dialHours', { window: callWindowText(selectedLead) })}
+                >
+                  ✆ {t('live.callNow')}
+                </button>
+              ))}
             {!listening ? (
               <button type="button" className="btn primary" onClick={startListening} disabled={!supported}>
                 ◉ {t('live.start')}

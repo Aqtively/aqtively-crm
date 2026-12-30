@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Db } from './db.js';
 import { DomainError } from './errors.js';
 import type { CallLogInput, CallOutcome } from './schemas.js';
+import { callWindowForState } from './callWindow.js';
 
 const uuid = () => crypto.randomUUID();
 
@@ -50,7 +51,8 @@ export async function callList(client: Db, tenantId: string) {
       limit 50`,
     [tenantId],
   );
-  return rows;
+  const now = new Date();
+  return rows.map((row: Record<string, any>) => ({ ...row, ...callWindowForState(row.state, now) }));
 }
 
 export async function logCall(

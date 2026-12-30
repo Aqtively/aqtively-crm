@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, ApiError, type CallHistoryItem, type CallLeadItem, type CallOutcome } from '../api';
 import { useI18n } from '../i18nContext';
+import { callWindowOpen, callWindowText, useNow } from '../callWindow';
 
 const OUTCOMES: CallOutcome[] = [
   'connected',
@@ -21,6 +22,7 @@ function fmtDateTime(iso: string | null): string {
 
 export function CallsPage() {
   const { t } = useI18n();
+  const now = useNow();
   const [leads, setLeads] = useState<CallLeadItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -189,7 +191,18 @@ export function CallsPage() {
 
               <div className="sec">
                 <div className="callbar">
-                  <a className="btn amber" href={`tel:${selected.phone_e164 ?? ''}`}>{t('calls.callNow')}</a>
+                  {callWindowOpen(selected, now) ? (
+                    <a className="btn amber" href={`tel:${selected.phone_e164 ?? ''}`}>{t('calls.callNow')}</a>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn amber"
+                      disabled
+                      title={t('leads.dialHours', { window: callWindowText(selected) })}
+                    >
+                      {t('calls.callNow')}
+                    </button>
+                  )}
                   <span className={`helper`} style={{ color: selected.has_call_consent ? 'var(--green)' : 'var(--red)' }}>
                     {selected.has_call_consent ? t('calls.consent') : t('calls.noConsent')}
                   </span>

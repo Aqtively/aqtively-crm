@@ -26,6 +26,10 @@ export interface LeadListItem {
   phone_e164: string | null;
   city: string | null;
   state: string | null;
+  call_ok?: boolean;
+  call_timezones?: string[];
+  call_window?: { start: string; end: string };
+  timezone_label?: string | null;
   source_label: string;
   source_key: string;
   source_channel: string;
@@ -228,6 +232,10 @@ export interface LeadDetailResponse {
     city: string | null;
     state: string | null;
     zip: string | null;
+    call_ok?: boolean;
+    call_timezones?: string[];
+    call_window?: { start: string; end: string };
+    timezone_label?: string | null;
     source_label: string;
     source_key: string;
     owner_name: string | null;
@@ -389,6 +397,10 @@ export interface CallLeadItem {
   phone_e164: string | null;
   city: string | null;
   state: string | null;
+  call_ok?: boolean;
+  call_timezones?: string[];
+  call_window?: { start: string; end: string };
+  timezone_label?: string | null;
   source_label: string;
   source_key: string;
   last_outcome: CallOutcome | null;
@@ -863,10 +875,11 @@ export const api = {
       body: JSON.stringify({ current_password, new_password }),
     }),
   meta: () => request<MetaResponse>('/api/meta'),
-  leads: (params: { tab?: string; q?: string } = {}) => {
+  leads: (params: { tab?: string; q?: string; sort?: string } = {}) => {
     const qs = new URLSearchParams();
     if (params.tab && params.tab !== 'all') qs.set('tab', params.tab);
     if (params.q && params.q.trim()) qs.set('q', params.q.trim());
+    if (params.sort && params.sort !== 'score') qs.set('sort', params.sort);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<{ leads: LeadListItem[] }>(`/api/leads${suffix}`);
   },

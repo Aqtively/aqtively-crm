@@ -7,6 +7,7 @@ import type { LeadInput, LeadUpdateInput, ReferralCreateInput } from './schemas.
 import { applyContactProfile } from './contacts.js';
 import { listLeadScripts } from './scripts.js';
 import { getQualification } from './carrierMatch.js';
+import { callWindowForState, STATE_TIMEZONE_RANK } from './callWindow.js';
 import { STAGES } from './constants.js';
 
 const uuid = () => crypto.randomUUID();
@@ -380,8 +381,17 @@ export async function createLead(
 export interface LeadListParams {
   tab?: string | null;
   q?: string | null;
+  /** score (default), city, state or timezone (East to West). */
+  sort?: string | null;
   limit?: number;
 }
+
+// SQL CASE rank for states (East to West). Unknown or empty state goes last.
+const STATE_TZ_RANK_SQL = `case upper(coalesce(p.state, '')) ${
+  Object.entries(STATE_TIMEZONE_RANK)
+    .map(([st, rank]) => `when '${st}' then ${rank}`)
+    .join(' ')
+} else 9 end`;
 
 export async function listLeads(client: Db, params: LeadListParams, tenantId: string): Promise<unknown[]> {
   const where: string[] = ['l.tenant_id = $1', 'l.deleted_at is null'];
@@ -405,6 +415,19 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
   const limit = Math.min(Math.max(params.limit ?? 200, 1), 500);
   values.push(limit);
 
+  const sort = params.sort ?? 'score';
+  let orderBy = 'l.score desc, l.first_seen_at desc';
+  if (sort === 'city') {
+    orderBy = `case when p.city is null or trim(p.city) = '' then 1 else 0 end, lower(p.city) asc,
+               case when p.state is null or trim(p.state) = '' then 1 else 0 end, p.state asc,
+               lower(p.last_name) asc, lower(p.first_name) asc`;
+  } else if (sort === 'state') {
+    orderBy = `case when p.state is null or trim(p.state) = '' then 1 else 0 end, p.state asc,
+               lower(p.city) asc, lower(p.last_name) asc, lower(p.first_name) asc`;
+  } else if (sort === 'timezone') {
+    orderBy = `${STATE_TZ_RANK_SQL} asc, p.state asc, lower(p.city) asc, lower(p.last_name) asc, lower(p.first_name) asc`;
+  }
+
   const sql = `
     select l.id, l.status, l.score, l.product_interest, l.next_step_label, l.next_step_at,
            l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.person_id,
@@ -422,11 +445,12 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
       join lead_sources ls on ls.id = l.lead_source_id
       left join users u on u.id = l.assigned_user_id
      where ${where.join(' and ')}
-     order by l.score desc, l.first_seen_at desc
+     order by ${orderBy}
      limit $${i}`;
 
   const { rows } = await client.query(sql, values);
-  return rows;
+  const now = new Date();
+  return rows.map((row: Record<string, any>) => ({ ...row, ...callWindowForState(row.state, now) }));
 }
 
 export async function getLeadDetail(client: Db, leadId: string, tenantId: string): Promise<unknown | null> {
@@ -446,7 +470,11 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     [leadId, tenantId],
   );
   if (!lead.rows[0]) return null;
-  const leadRow: Record<string, any> = { ...lead.rows[0], dnc: Boolean(lead.rows[0].dnc) };
+  const leadRow: Record<string, any> = {
+    ...lead.rows[0],
+    dnc: Boolean(lead.rows[0].dnc),
+    ...callWindowForState(lead.rows[0].state),
+  };
   const company = leadRow.company_id
     ? (
         await client.query(

@@ -15,6 +15,7 @@ import { ImportLeadsModal } from '../components/ImportLeadsModal';
 import { MessageComposerModal } from '../components/MessageComposerModal';
 import { CarrierMatchApp } from '../components/CarrierMatchApp';
 import { DIAL_PROVIDERS, dialHref, getDialProvider, prettyPhone, rememberPendingDial, setDialProvider, type DialProvider } from '../dial';
+import { callWindowOpen, callWindowText, localTimeLabel, useNow, type LeadSort } from '../callWindow';
 
 const TABS = ['all', 'new', 'hot', 'followup', 'appointment'] as const;
 const STAGE_KEYS = [
@@ -92,23 +93,25 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
   const [bulkChannel, setBulkChannel] = useState<MessageChannel | null>(null);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [dialer, setDialer] = useState<DialProvider>(() => getDialProvider());
+  const [sort, setSort] = useState<LeadSort>('score');
+  const now = useNow();
 
   // A new search always returns to the lead list.
   useEffect(() => {
     if (query.trim()) setOpenId(null);
   }, [query]);
 
-  // A new tab or search starts a new selection.
+  // A new tab, search or sort starts a new selection.
   useEffect(() => {
     setSelected(new Set());
-  }, [tab, query]);
+  }, [tab, query, sort]);
 
   // List + cards
   useEffect(() => {
     let cancel = false;
     setLoading(true);
     api
-      .leads({ tab, q: query })
+      .leads({ tab, q: query, sort })
       .then((r) => {
         if (cancel) return;
         setLeads(r.leads);
@@ -128,7 +131,7 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
     return () => {
       cancel = true;
     };
-  }, [tab, query, refresh]);
+  }, [tab, query, sort, refresh]);
 
   useEffect(() => {
     let cancel = false;
@@ -246,7 +249,19 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
               ))}
             </select>
           </label>
-          <span style={{ color: 'var(--muted)', fontSize: 11.5 }}>{t('leads.sorted')}</span>
+          <label className="dialpick">
+            <span>{t('leads.sortBy')}</span>
+            <select
+              value={sort}
+              aria-label={t('leads.sortBy')}
+              onChange={(e) => setSort(e.target.value as LeadSort)}
+            >
+              <option value="score">{t('leads.sort.score')}</option>
+              <option value="city">{t('leads.sort.city')}</option>
+              <option value="state">{t('leads.sort.state')}</option>
+              <option value="timezone">{t('leads.sort.timezone')}</option>
+            </select>
+          </label>
         </div>
 
         {selected.size > 0 && (
@@ -349,6 +364,11 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
                             {l.contact_type === 'business' && l.company_name
                               ? l.company_name
                               : [l.city, l.state].filter(Boolean).join(', ') || l.email || l.phone_e164 || '—'}
+                            {l.timezone_label && (
+                              <span className="tzlabel" title={t('leads.localTime')}>
+                                {' '}· {l.timezone_label} {localTimeLabel(l, now)}
+                              </span>
+                            )}
                           </span>
                         </div>
                       </div>
@@ -357,6 +377,10 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
                       {l.phone_e164 ? (
                         l.do_not_contact || l.dnc ? (
                           <span className="phonelink off" title={t('leads.dialBlocked')}>{prettyPhone(l.phone_e164)}</span>
+                        ) : !callWindowOpen(l, now) ? (
+                          <span className="phonelink off" title={t('leads.dialHours', { window: callWindowText(l) })}>
+                            {prettyPhone(l.phone_e164)}
+                          </span>
                         ) : (
                           <a
                             className="phonelink"
@@ -366,6 +390,10 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
                             title={t('leads.dial')}
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (!callWindowOpen(l, new Date())) {
+                                e.preventDefault();
+                                return;
+                              }
                               if (dialer === 'google_voice') rememberPendingDial(l.phone_e164!);
                             }}
                             onKeyDown={(e) => e.stopPropagation()}
@@ -467,6 +495,7 @@ function LeadRecord({
 }) {
   const { t } = useI18n();
   const { fmtDateTime } = useDateFmt();
+  const now = useNow();
   const [detail, setDetail] = useState<LeadDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -800,6 +829,10 @@ function LeadRecord({
                       {lead.phone_e164 ? (
                         lead.do_not_contact || lead.dnc ? (
                           <span className="phonelink off" title={t('leads.dialBlocked')}>{prettyPhone(lead.phone_e164)}</span>
+                        ) : !callWindowOpen(lead, now) ? (
+                          <span className="phonelink off" title={t('leads.dialHours', { window: callWindowText(lead) })}>
+                            {prettyPhone(lead.phone_e164)}
+                          </span>
                         ) : (
                           <a
                             className="phonelink"
@@ -807,7 +840,11 @@ function LeadRecord({
                             target="_blank"
                             rel="noopener noreferrer"
                             title={t('leads.dial')}
-                            onClick={() => {
+                            onClick={(e) => {
+                              if (!callWindowOpen(lead, new Date())) {
+                                e.preventDefault();
+                                return;
+                              }
                               if (getDialProvider() === 'google_voice') rememberPendingDial(lead.phone_e164!);
                             }}
                           >
@@ -820,6 +857,11 @@ function LeadRecord({
                       {lead.phone_e164 && (
                         <span className="muted" style={{ fontWeight: 400 }}>
                           {' '}· {t(`contact.${lead.phone_type === 'home' ? 'home' : lead.phone_type === 'work' ? 'work' : 'mobile'}`)}
+                        </span>
+                      )}
+                      {lead.timezone_label && (
+                        <span className="muted" style={{ fontWeight: 400 }} title={t('leads.localTime')}>
+                          {' '}· {lead.timezone_label} {localTimeLabel(lead, now)}
                         </span>
                       )}
                     </dd>
@@ -1130,6 +1172,9 @@ function LeadRecord({
                 dnc: Boolean(lead.do_not_contact || lead.dnc),
                 state: lead.state ?? null,
                 product: lead.product_interest ?? null,
+                call_timezones: lead.call_timezones,
+                call_window: lead.call_window,
+                timezone_label: lead.timezone_label,
               }}
               saved={detail.qualification ?? null}
               canManageCarriers={canDelete}
