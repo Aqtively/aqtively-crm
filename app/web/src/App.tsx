@@ -10,35 +10,50 @@ import { SettingsPage } from './pages/SettingsPage';
 
 type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'settings' | 'soon';
 
-const NAV: { group: string; items: { view: View; key: string; ic: string; later?: boolean }[] }[] = [
-  {
-    group: 'nav.work',
-    items: [
-      { view: 'leads', key: 'nav.leads', ic: '◆' },
-      { view: 'bookings', key: 'nav.bookings', ic: '◷' },
-      { view: 'pipeline', key: 'nav.pipeline', ic: '▤' },
-      { view: 'dashboard', key: 'nav.dashboard', ic: '▲' },
-      { view: 'soon', key: 'nav.inbox', ic: '☎', later: true },
-      { view: 'soon', key: 'nav.calls', ic: '✆', later: true },
-    ],
-  },
-  {
-    group: 'nav.book',
-    items: [
-      { view: 'soon', key: 'nav.applications', ic: '▢', later: true },
-      { view: 'soon', key: 'nav.policies', ic: '★', later: true },
-      { view: 'soon', key: 'nav.commissions', ic: '⚑', later: true },
-    ],
-  },
-  {
-    group: 'nav.grow',
-    items: [
-      { view: 'soon', key: 'nav.coach', ic: '◎', later: true },
-      { view: 'soon', key: 'nav.reports', ic: '▦', later: true },
-      { view: 'settings', key: 'nav.settings', ic: '⚙' },
-    ],
-  },
+type NavItem = { id: string; view: View; key: string; ic: string; later?: boolean };
+
+// One flat menu. Every subject can be dragged to a new position; the order is saved in this browser.
+const NAV_ITEMS: NavItem[] = [
+  { id: 'leads', view: 'leads', key: 'nav.leads', ic: '◆' },
+  { id: 'bookings', view: 'bookings', key: 'nav.bookings', ic: '◷' },
+  { id: 'pipeline', view: 'pipeline', key: 'nav.pipeline', ic: '▤' },
+  { id: 'dashboard', view: 'dashboard', key: 'nav.dashboard', ic: '▲' },
+  { id: 'inbox', view: 'soon', key: 'nav.inbox', ic: '☎', later: true },
+  { id: 'calls', view: 'soon', key: 'nav.calls', ic: '✆', later: true },
+  { id: 'applications', view: 'soon', key: 'nav.applications', ic: '▢', later: true },
+  { id: 'policies', view: 'soon', key: 'nav.policies', ic: '★', later: true },
+  { id: 'commissions', view: 'soon', key: 'nav.commissions', ic: '⚑', later: true },
+  { id: 'coach', view: 'soon', key: 'nav.coach', ic: '◎', later: true },
+  { id: 'reports', view: 'soon', key: 'nav.reports', ic: '▦', later: true },
+  { id: 'settings', view: 'settings', key: 'nav.settings', ic: '⚙' },
 ];
+
+const NAV_ORDER_KEY = 'aqtively_nav_order';
+const SIDE_KEY = 'aqtively_side_open';
+
+function loadOrder(): string[] {
+  const known = NAV_ITEMS.map((i) => i.id);
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(NAV_ORDER_KEY) ?? '[]');
+    if (Array.isArray(saved)) {
+      const kept = saved.filter((id): id is string => typeof id === 'string' && known.includes(id));
+      return [...kept, ...known.filter((id) => !kept.includes(id))];
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return known;
+}
+
+function loadSideOpen(): boolean {
+  try {
+    const saved = localStorage.getItem(SIDE_KEY);
+    if (saved === '0' || saved === '1') return saved === '1';
+  } catch {
+    // ignore storage errors
+  }
+  return window.innerWidth > 900;
+}
 
 function hasSavedLang(): boolean {
   try {
@@ -183,6 +198,52 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
   const { t, lang } = useI18n();
   const [view, setView] = useState<View>('leads');
   const [query, setQuery] = useState('');
+  const [sideOpen, setSideOpen] = useState(loadSideOpen);
+  const [order, setOrder] = useState<string[]>(loadOrder);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [overId, setOverId] = useState<string | null>(null);
+
+  function saveSideOpen(open: boolean) {
+    try {
+      localStorage.setItem(SIDE_KEY, open ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function toggleSide() {
+    const next = !sideOpen;
+    setSideOpen(next);
+    saveSideOpen(next);
+  }
+
+  function moveItem(id: string, targetId: string) {
+    setOrder((prev) => {
+      const from = prev.indexOf(id);
+      const to = prev.indexOf(targetId);
+      if (from < 0 || to < 0 || from === to) return prev;
+      const next = [...prev];
+      next.splice(from, 1);
+      next.splice(to, 0, id);
+      try {
+        localStorage.setItem(NAV_ORDER_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }
+
+  function pickView(next: View) {
+    setView(next);
+    if (window.innerWidth <= 900 && sideOpen) {
+      setSideOpen(false);
+      saveSideOpen(false);
+    }
+  }
+
+  const byId = new Map(NAV_ITEMS.map((i) => [i.id, i]));
+  const orderedItems = order.map((id) => byId.get(id)).filter((i): i is NavItem => Boolean(i));
 
   // Keep the owner's saved language in sync with the account.
   useEffect(() => {
@@ -190,34 +251,82 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
   }, [lang]);
 
   return (
-    <div className="app">
+    <div className={`app${sideOpen ? '' : ' side-closed'}`}>
       <aside className="side">
-        <BrandMark />
-        {NAV.map((group) => (
-          <div key={group.group}>
-            <div className="navlabel">{t(group.group)}</div>
-            {group.items.map((item) => {
-              const active = item.later ? view === 'soon' : view === item.view;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  className={`navbtn${active ? ' on' : ''}`}
-                  onClick={() => setView(item.view)}
-                >
-                  <span className="ic">{item.ic}</span>
-                  {t(item.key)}
-                  {item.later && <span className="pill soft">{t('nav.later')}</span>}
-                </button>
-              );
-            })}
-          </div>
-        ))}
+        <div className="side-head">
+          <BrandMark />
+          <button
+            type="button"
+            className="side-close"
+            onClick={toggleSide}
+            aria-label={t('top.toggleSide')}
+            title={t('top.toggleSide')}
+          >
+            ✕
+          </button>
+        </div>
+        {orderedItems.map((item) => {
+          const active = item.later ? view === 'soon' : view === item.view;
+          return (
+            <div
+              key={item.id}
+              className={`navitem${dragId === item.id ? ' dragging' : ''}${overId === item.id && dragId !== item.id ? ' dragover' : ''}`}
+              draggable
+              onDragStart={(e) => {
+                setDragId(item.id);
+                e.dataTransfer.effectAllowed = 'move';
+                try {
+                  e.dataTransfer.setData('text/plain', item.id);
+                } catch {
+                  // ignore
+                }
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                if (dragId && overId !== item.id) setOverId(item.id);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const id = dragId || e.dataTransfer.getData('text/plain');
+                if (id && id !== item.id) moveItem(id, item.id);
+                setDragId(null);
+                setOverId(null);
+              }}
+              onDragEnd={() => {
+                setDragId(null);
+                setOverId(null);
+              }}
+            >
+              <button
+                type="button"
+                className={`navbtn${active ? ' on' : ''}`}
+                onClick={() => pickView(item.view)}
+                title={t('nav.dragHint')}
+              >
+                <span className="grip" aria-hidden="true">⋮⋮</span>
+                <span className="ic">{item.ic}</span>
+                {t(item.key)}
+                {item.later && <span className="pill soft">{t('nav.later')}</span>}
+              </button>
+            </div>
+          );
+        })}
         <div className="sidefoot">{t('nav.footer')}</div>
       </aside>
 
       <div className="main">
         <div className="top">
+          <button
+            type="button"
+            className="btn sm side-toggle"
+            onClick={toggleSide}
+            aria-label={t('top.toggleSide')}
+            aria-expanded={sideOpen}
+            title={t('top.toggleSide')}
+          >
+            ☰
+          </button>
           <div className="search">
             <span>⌕</span>
             <input

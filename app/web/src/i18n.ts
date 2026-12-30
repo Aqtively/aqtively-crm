@@ -23,9 +23,11 @@ const en: Dict = {
   'nav.reports': 'Reports',
   'nav.later': 'Later',
   'nav.footer': 'Phase 1 · Lead CRM',
+  'nav.dragHint': 'Drag to move up or down',
 
   'top.search': 'Search name, phone, email…',
   'top.logout': 'Sign out',
+  'top.toggleSide': 'Show or hide menu',
   'lang.en': 'English',
   'lang.es': 'Español',
   'lang.switchLabel': 'Language',
@@ -344,9 +346,11 @@ const es: Dict = {
   'nav.reports': 'Reportes',
   'nav.later': 'Después',
   'nav.footer': 'Fase 1 · CRM de prospectos',
+  'nav.dragHint': 'Arrastre para subir o bajar',
 
   'top.search': 'Buscar nombre, teléfono, correo…',
   'top.logout': 'Cerrar sesión',
+  'top.toggleSide': 'Mostrar u ocultar menú',
   'lang.en': 'English',
   'lang.es': 'Español',
   'lang.switchLabel': 'Idioma',
