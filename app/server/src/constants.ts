@@ -38,6 +38,9 @@ export const PRODUCTS = [
 ] as const;
 export type ProductKey = (typeof PRODUCTS)[number];
 
+export const LEAD_LANGUAGES = ['en', 'es'] as const;
+export type LeadLanguage = (typeof LEAD_LANGUAGES)[number];
+
 export const CONSENT_CHANNELS = ['call', 'sms', 'email', 'whatsapp'] as const;
 export const CONSENT_PURPOSES = ['service', 'marketing'] as const;
 export const SOURCE_CHANNELS = ['website', 'meta_lead_ads', 'referral', 'vendor', 'manual', 'other'] as const;

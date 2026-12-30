@@ -46,6 +46,7 @@ const FIELD_ALIASES: Record<string, string[]> = {
   product_interest: ['product', 'productinterest', 'producto', 'interes', 'productodeinteres'],
   source_key: ['source', 'sourcekey', 'fuente', 'fuentedelprospecto', 'leadsource'],
   notes: ['notes', 'note', 'notas', 'nota', 'comments', 'comment'],
+  language: ['language', 'lang', 'languagecode', 'calllanguage', 'callbacklanguage', 'idioma', 'lenguaje'],
 };
 
 const PRODUCT_ALIASES: Record<string, (typeof PRODUCTS)[number]> = {
@@ -181,6 +182,13 @@ function parseProduct(raw: string): string | null {
   return PRODUCT_ALIASES[v] ?? null;
 }
 
+function parseLanguage(raw: string, fallback: 'en' | 'es'): 'en' | 'es' {
+  const v = normalizeHeader(raw);
+  if (['es', 'spanish', 'espanol', 'castellano', 'latino'].includes(v)) return 'es';
+  if (['en', 'english', 'ingles'].includes(v)) return 'en';
+  return fallback;
+}
+
 export interface PreparedImportRow {
   row: number;
   name: string;
@@ -199,7 +207,12 @@ export interface PreparedImport {
  * Turn CSV text into validated lead inputs.
  * Row numbers match the spreadsheet: the header is row 1, the first data row is row 2.
  */
-export function prepareLeadImport(csv: string, validSources: Set<string>, defaultSourceKey: string): PreparedImport {
+export function prepareLeadImport(
+  csv: string,
+  validSources: Set<string>,
+  defaultSourceKey: string,
+  defaultLanguage: 'en' | 'es' = 'en',
+): PreparedImport {
   const all = parseCsv(csv);
   if (all.length < 2) return { rows: [], fatal: 'empty_file' };
 
@@ -266,6 +279,7 @@ export function prepareLeadImport(csv: string, validSources: Set<string>, defaul
       phone_type: parsePhoneType(cell('phone_type')),
       dnc: TRUTHY.has(normalizeHeader(cell('dnc'))),
       product_interest: parseProduct(cell('product_interest')),
+      language: parseLanguage(cell('language'), defaultLanguage),
       attribution: { campaign_key: 'csv-import' },
       metadata: { imported: true },
     };

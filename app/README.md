@@ -19,7 +19,7 @@ It now covers leads, consent and attribution, bookings, inbox and web chat, call
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 110 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion), CSV lead import (quoted cells, residential and business rows, duplicate skip, row errors, fatal file errors, batched writes), stage and next-step editing, referrals, texts and voice drops (consent and DNC checks, queue, worker claim and complete, claim-time consent re-check), lead delete permissions (one lead at a time for owners, admins and agents with the delete switch; bulk delete only owners and admins; hidden from lists and reports; queued jobs canceled; re-add of the same contact), team management (owner/admin add agents, grant or revoke delete permission, deactivate accounts, audit rows), shared call scripts (one team library, default names Script 1, Script 2..., owner/admin edit gate, agent view and pick, lead picks, delete removes from all leads, deleted leads, audit rows), Carrier Match (starter carrier guide seeding, owner/admin edit gate, age, state, tobacco, coverage, senior limit, build and health rules, guaranteed issue carriers, saved qualification on the lead), and lead sorting and local calling hours (city, state and time zone sort, call window fields on list and detail, lead-local window with strict checks for states with two time zones, window edges, unknown state fallback), and click-to-call from the CRM with an iPhone through Twilio (iPhone number settings, Twilio setup check, Twilio REST call parameters, signed bridge token and TwiML, voicemail hangup, DNC and calling-hours blocks, error handling without credential leaks).
+- **Tests:** 114 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion), CSV lead import (quoted cells, residential and business rows, duplicate skip, row errors, fatal file errors, batched writes, upload callback language and CSV Language/Idioma column per row, English/Spanish lead filter and record language change with audit), stage and next-step editing, referrals, texts and voice drops (consent and DNC checks, queue, worker claim and complete, claim-time consent re-check), lead delete permissions (one lead at a time for owners, admins and agents with the delete switch; bulk delete only owners and admins; hidden from lists and reports; queued jobs canceled; re-add of the same contact), team management (owner/admin add agents, grant or revoke delete permission, deactivate accounts, audit rows), shared call scripts (one team library, default names Script 1, Script 2..., owner/admin edit gate, agent view and pick, lead picks, delete removes from all leads, deleted leads, audit rows), Carrier Match (starter carrier guide seeding, owner/admin edit gate, age, state, tobacco, coverage, senior limit, build and health rules, guaranteed issue carriers, saved qualification on the lead), and lead sorting and local calling hours (city, state and time zone sort, call window fields on list and detail, lead-local window with strict checks for states with two time zones, window edges, unknown state fallback), and click-to-call from the CRM with an iPhone through Twilio (iPhone number settings, Twilio setup check, Twilio REST call parameters, signed bridge token and TwiML, voicemail hangup, DNC and calling-hours blocks, error handling without credential leaks).
 
 ## Phase 2: communications and AI
 
@@ -94,7 +94,7 @@ A queue of leads for the phone agent to call, on the Dialer page (menu: **Dialer
 ### Lead record view and CSV import
 - **Lead record:** the Leads page shows the full list. Click a lead to open its record page: contact info, contact editor, activity, source, consent, bookings on the left; **Notes** in their own panel on the right (write a note, see all earlier notes). **← All leads** returns to the list.
 - **CSV import:** **Import CSV** on the Leads page opens a dialog. Choose a CSV file or paste rows, choose a default source, and import. The header row is required (English or Spanish column names; aliases such as `name` for first + last name work). Columns: first name, last name, email, phone, address, city, state (code or full name), ZIP, contact type, company, job title, phone type, DNC, product, source, notes. One row = one lead. Up to 1000 rows per import. Rows that match an existing lead (same email or phone) are skipped. Bad rows are listed with their row number and reason; good rows still import. Imported leads have no call consent. Notes become a note on the lead.
-- **Endpoint:** `POST /api/leads/import` (`{ csv, source_key? }`) returns `{ total, imported, skipped, failed, results }`. Fatal file errors: `422 empty_file`, `missing_columns`, `too_many_rows`.
+- **Endpoint:** `POST /api/leads/import` (`{ csv, source_key?, language? }`, where `language` is `en` or `es`) returns `{ total, imported, skipped, failed, results }`. Fatal file errors: `422 empty_file`, `missing_columns`, `too_many_rows`.
 
 ### Email warm-up and blasts (self-hosted, no subscription)
 The CRM keeps mailboxes, the warm-up ramp, campaigns, the send queue and the suppression list. A small Node worker (`app/worker/email_worker.mjs`, `nodemailer`) on your own machine does the SMTP send. SMTP passwords stay in the worker environment (`EMAIL_ACCOUNTS`), never in the CRM database.
@@ -198,6 +198,14 @@ The CRM keeps mailboxes, the warm-up ramp, campaigns, the send queue and the sup
 - **Errors:** if Twilio rejects the call, the API returns `twilio_error` (502) and the bar shows the error. Twilio credentials are never sent to the browser.
 - **Tables and code:** migration `018_dial_bridge.sql` adds `users.dial_phone`. Server code is `server/src/bridgeDial.ts`; web code is `web/src/components/DialButton.tsx`, `web/src/components/BridgeCallBar.tsx`, `web/src/components/CallSettings.tsx` and `web/src/bridgeDial.ts`. The audit log records `user.dial_phone_updated` (last 4 digits only) and `lead.bridge_call_started`.
 
+## Phase 18: call language for leads (English or Spanish)
+
+- **On upload:** in the Import CSV dialog, choose **Call language for these leads** (English or Spanish). Every imported row goes to that call list. If the CSV has a `Language`, `Lang`, `Call language` or `Idioma` column, each row uses its own value (`English`/`Spanish`, `en`/`es`, `ingles`/`espanol`); blank or unknown values fall back to the upload choice. A CSV without a language column uses the upload choice for every row. Imported leads without a choice default to English.
+- **In the CRM:** the Leads page has clickable buttons **All languages**, **English leads** and **Spanish leads**. Each lead row shows a small **EN** or **ES** tag. The filter combines with the stage tabs, search and sort.
+- **Change one lead:** on the lead record, the **Call language** select switches one lead between English and Spanish. The change is saved at once and recorded in the audit log as `lead.language_updated`.
+- **API:** `POST /api/leads/import` takes `language: "en" | "es"`; `GET /api/leads?language=es` or `?language=en` filters the list; `POST /api/leads` and `PATCH /api/leads/:id` accept `language`. List rows and the lead detail include `language`.
+- **Tables and code:** migration `020_lead_language.sql` adds `leads.language` (default `en`) and an index. Server code is `server/src/leadImport.ts` and `server/src/leads.ts`; web code is `web/src/components/ImportLeadsModal.tsx` and `web/src/pages/LeadsPage.tsx`.
+
 ## Quick start (this workspace)
 
 Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.
@@ -217,7 +225,7 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `npm test` | Runs the 110 integration tests against a temporary local libSQL file |
+| `npm test` | Runs the 114 integration tests against a temporary local libSQL file |
 | `npm run db:reset` | Drops the local tables and data, runs migrations and seeds again |
 | `npm run db:turso` | Creates the schema in your Turso database (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) |
 | `npm run db:copy` | Copies local data (leads, branding, bookings, users) to Turso |
@@ -382,7 +390,7 @@ All active API keys work for bookings. No provider allow-list or plan check exis
 | GET | `/api/settings/integrations` | Webhook paths and demo API key (owner or admin) |
 | GET | `/api/leads?tab=&q=&sort=` | List leads; tabs: `new`, `hot`, `followup`, `appointment`; sort: `city`, `state`, `timezone` (default score) |
 | POST | `/api/leads` | Add a lead by hand |
-| POST | `/api/leads/import` | Import leads from CSV text (`{ csv, source_key? }`) |
+| POST | `/api/leads/import` | Import leads from CSV text (`{ csv, source_key?, language? }`) |
 | GET | `/api/leads/:id` | Lead, person, attributions, consents, timeline, bookings |
 | POST | `/api/leads/:id/activities` | Add a note (`{ body }`) |
 | GET | `/api/bookings` | Calendar bookings with their leads |
@@ -401,7 +409,7 @@ All active API keys work for bookings. No provider allow-list or plan check exis
 | POST | `/api/email/worker/claim` | Email worker: claim the next warm-up or blast job (`x-email-token`) |
 | POST | `/api/email/worker/jobs/:id/complete` | Email worker: report a sent or failed job (`x-email-token`) |
 | POST | `/api/email/events` | Email worker/webhook: bounce, complaint or unsubscribe (`x-email-token`) |
-| PATCH | `/api/leads/:id` | Move a lead to a new stage and edit or clear its next step |
+| PATCH | `/api/leads/:id` | Move a lead to a new stage, edit or clear its next step, or set call language (`en` or `es`) |
 | POST | `/api/leads/:id/referrals` | Add one referral from this lead as a new linked lead |
 | GET | `/api/scripts` | List the shared call script library |
 | POST | `/api/scripts` | Add a call script to the library (owner or admin) |
@@ -418,7 +426,6 @@ All active API keys work for bookings. No provider allow-list or plan check exis
 | DELETE | `/api/carriers/:id` | Delete a carrier (owner or admin) |
 | POST | `/api/carriers/match` | Match answers to carriers without saving |
 | PUT | `/api/leads/:id/qualification` | Save the answers and new match on a lead (one per lead) |
-| DELETE | `/api/leads/:id` | Delete one lead (owner or admin only) |
 | DELETE | `/api/leads/:id` | Delete one lead (owner, admin, or agent with delete permission) |
 | POST | `/api/leads/bulk-delete` | Delete up to 500 leads (owner or admin only) |
 | GET | `/api/team` | List team members and delete permission (owner/admin only) |

@@ -24,6 +24,7 @@ export interface LeadListItem {
   status: string;
   score: number;
   product_interest: string | null;
+  language?: 'en' | 'es';
   next_step_label: string | null;
   next_step_at: string | null;
   first_seen_at: string;
@@ -236,6 +237,7 @@ export interface LeadDetailResponse {
     score: number;
     score_reasons: { code: string; points: number }[];
     product_interest: string | null;
+    language?: 'en' | 'es';
     next_step_label: string | null;
     next_step_at: string | null;
     first_seen_at: string;
@@ -892,11 +894,12 @@ export const api = {
       body: JSON.stringify({ current_password, new_password }),
     }),
   meta: () => request<MetaResponse>('/api/meta'),
-  leads: (params: { tab?: string; q?: string; sort?: string } = {}) => {
+  leads: (params: { tab?: string; q?: string; sort?: string; language?: string } = {}) => {
     const qs = new URLSearchParams();
     if (params.tab && params.tab !== 'all') qs.set('tab', params.tab);
     if (params.q && params.q.trim()) qs.set('q', params.q.trim());
     if (params.sort && params.sort !== 'score') qs.set('sort', params.sort);
+    if (params.language === 'en' || params.language === 'es') qs.set('language', params.language);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<{ leads: LeadListItem[] }>(`/api/leads${suffix}`);
   },
@@ -906,18 +909,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  importLeads: (csv: string, source_key?: string | null) =>
+  importLeads: (csv: string, source_key?: string | null, language?: 'en' | 'es') =>
     request<ImportLeadsResult>('/api/leads/import', {
       method: 'POST',
-      body: JSON.stringify({ csv, source_key: source_key || null }),
+      body: JSON.stringify({ csv, source_key: source_key || null, language: language || 'en' }),
     }),
   addNote: (leadId: string, body: string) =>
     request<{ activity: { id: string } }>(`/api/leads/${leadId}/activities`, {
       method: 'POST',
       body: JSON.stringify({ body }),
     }),
-  updateLead: (leadId: string, payload: { status?: string; next_step_label?: string | null; next_step_at?: string | null }) =>
-    request<{ lead_id: string; status: string; next_step_label: string | null; next_step_at: string | null }>(`/api/leads/${leadId}`, {
+  updateLead: (leadId: string, payload: { status?: string; language?: 'en' | 'es'; next_step_label?: string | null; next_step_at?: string | null }) =>
+    request<{ lead_id: string; status: string; language?: string; next_step_label: string | null; next_step_at: string | null }>(`/api/leads/${leadId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),

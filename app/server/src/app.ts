@@ -1281,8 +1281,10 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/leads', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const q = req.query as { tab?: string; q?: string; sort?: string };
-    const rows = await withTenant(config.tenantId, (c) => listLeads(c, { tab: q.tab, q: q.q, sort: q.sort }, config.tenantId));
+    const q = req.query as { tab?: string; q?: string; sort?: string; language?: string };
+    const rows = await withTenant(config.tenantId, (c) =>
+      listLeads(c, { tab: q.tab, q: q.q, sort: q.sort, language: q.language }, config.tenantId),
+    );
     return { leads: rows };
   });
 
@@ -1383,7 +1385,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       : validSources.has('manual')
         ? 'manual'
         : ([...validSources][0] ?? 'manual');
-    const prepared = prepareLeadImport(parsed.data.csv, validSources, defaultSourceKey);
+    const prepared = prepareLeadImport(parsed.data.csv, validSources, defaultSourceKey, parsed.data.language ?? 'en');
     if (prepared.fatal) return reply.code(422).send({ error: prepared.fatal });
 
     // Batched writes: one transaction per 50 rows, with a savepoint per row.

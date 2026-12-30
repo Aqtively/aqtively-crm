@@ -283,9 +283,9 @@ export async function createLead(
   const leadId = uuid();
   await client.query(
     `insert into leads (id, tenant_id, person_id, lead_source_id, campaign_id, status, score,
-                        score_reasons, product_interest, next_step_label, next_step_at,
+                        score_reasons, product_interest, language, next_step_label, next_step_at,
                         assigned_user_id, do_not_contact, source_detail, first_seen_at)
-     values ($1, $2, $3, $4, $5, 'new', $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+     values ($1, $2, $3, $4, $5, 'new', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
     [
       leadId,
       tenantId,
@@ -295,6 +295,7 @@ export async function createLead(
       score,
       JSON.stringify(reasons),
       input.product_interest ?? null,
+      input.language ?? 'en',
       str(input.next_step_label),
       input.next_step_at ?? null,
       ownerUserId,
@@ -383,6 +384,8 @@ export interface LeadListParams {
   q?: string | null;
   /** score (default), city, state or timezone (East to West). */
   sort?: string | null;
+  /** Callback language filter: en or es. */
+  language?: string | null;
   limit?: number;
 }
 
@@ -402,6 +405,11 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
   else if (params.tab === 'hot') where.push(`l.score >= 75 and l.status not in ('lost')`);
   else if (params.tab === 'followup') where.push(`l.status in ('contact_attempted', 'contacted', 'nurture')`);
   else if (params.tab === 'appointment') where.push(`l.status in ('appointment_scheduled', 'appointment_completed')`);
+
+  if (params.language === 'en' || params.language === 'es') {
+    values.push(params.language);
+    where.push(`l.language = $${i++}`);
+  }
 
   const q = str(params.q);
   if (q) {
@@ -429,7 +437,7 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
   }
 
   const sql = `
-    select l.id, l.status, l.score, l.product_interest, l.next_step_label, l.next_step_at,
+    select l.id, l.status, l.score, l.product_interest, l.language, l.next_step_label, l.next_step_at,
            l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.person_id,
            l.referred_by_lead_id,
            p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.contact_type, p.dnc,
@@ -455,7 +463,7 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
 
 export async function getLeadDetail(client: Db, leadId: string, tenantId: string): Promise<unknown | null> {
   const lead = await client.query(
-    `select l.id, l.status, l.score, l.score_reasons, l.product_interest, l.next_step_label,
+    `select l.id, l.status, l.score, l.score_reasons, l.product_interest, l.language, l.next_step_label,
             l.next_step_at, l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.source_detail,
             l.person_id, l.referred_by_lead_id,
             p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.zip,
@@ -558,7 +566,7 @@ export async function updateLead(
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (!UUID_RE.test(leadId)) throw new DomainError('not_found', 404, 'Lead not found.');
   const cur = await client.query(
-    'select id, person_id, status, next_step_label, next_step_at from leads where id = $1 and tenant_id = $2 and deleted_at is null limit 1',
+    'select id, person_id, status, language, next_step_label, next_step_at from leads where id = $1 and tenant_id = $2 and deleted_at is null limit 1',
     [leadId, tenantId],
   );
   const row = cur.rows[0];
@@ -567,7 +575,9 @@ export async function updateLead(
   const nextStatus = input.status ?? (row.status as string);
   const nextLabel = input.next_step_label !== undefined ? (input.next_step_label ?? null) : (row.next_step_label ?? null);
   const nextAt = input.next_step_at !== undefined ? (input.next_step_at ?? null) : (row.next_step_at ?? null);
+  const nextLanguage = input.language ?? (row.language as string);
   const stageChanged = Boolean(input.status && input.status !== row.status);
+  const languageChanged = Boolean(input.language && input.language !== row.language);
 
   if (stageChanged) {
     await client.query(
@@ -584,22 +594,23 @@ export async function updateLead(
 
   await client.query(
     `update leads
-        set status = $2, next_step_label = $3, next_step_at = $4, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-      where id = $1 and tenant_id = $5`,
-    [leadId, nextStatus, nextLabel, nextAt, tenantId],
+        set status = $2, next_step_label = $3, next_step_at = $4, language = $5,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      where id = $1 and tenant_id = $6`,
+    [leadId, nextStatus, nextLabel, nextAt, nextLanguage, tenantId],
   );
   await client.query(
     `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
      values ($1, 'user', $2, $3, 'lead', $4, $5, $6)`,
     [
       tenantId, userId,
-      stageChanged ? 'lead.stage_changed' : 'lead.next_step_updated',
+      stageChanged ? 'lead.stage_changed' : languageChanged ? 'lead.language_updated' : 'lead.next_step_updated',
       leadId,
-      JSON.stringify({ status: nextStatus, next_step_label: nextLabel, next_step_at: nextAt }),
+      JSON.stringify({ status: nextStatus, language: nextLanguage, next_step_label: nextLabel, next_step_at: nextAt }),
       ip ?? null,
     ],
   );
-  return { lead_id: leadId, status: nextStatus, next_step_label: nextLabel, next_step_at: nextAt };
+  return { lead_id: leadId, status: nextStatus, language: nextLanguage, next_step_label: nextLabel, next_step_at: nextAt };
 }
 
 /**

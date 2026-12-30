@@ -23,6 +23,7 @@ export function ImportLeadsModal({
   const [csv, setCsv] = useState('');
   const [fileName, setFileName] = useState('');
   const [source, setSource] = useState('manual');
+  const [language, setLanguage] = useState<'en' | 'es'>('en');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ImportLeadsResult | null>(null);
@@ -32,6 +33,7 @@ export function ImportLeadsModal({
     setCsv('');
     setFileName('');
     setSource('manual');
+    setLanguage('en');
     setBusy(false);
     setError(null);
     setResult(null);
@@ -68,7 +70,7 @@ export function ImportLeadsModal({
     setBusy(true);
     setError(null);
     try {
-      const res = await api.importLeads(csv, source);
+      const res = await api.importLeads(csv, source, language);
       setResult(res);
       if (res.imported > 0) onImported();
     } catch (err) {
@@ -129,6 +131,18 @@ export function ImportLeadsModal({
                       </option>
                     ))}
                   </select>
+                </div>
+                <div className="field">
+                  <span>{t('import.language')}</span>
+                  <select
+                    value={language}
+                    aria-label={t('import.language')}
+                    onChange={(e) => setLanguage(e.target.value as 'en' | 'es')}
+                  >
+                    <option value="en">{t('language.en')}</option>
+                    <option value="es">{t('language.es')}</option>
+                  </select>
+                  <p className="helper" style={{ marginTop: 6 }}>{t('import.languageHint')}</p>
                 </div>
                 <p className="helper" style={{ marginBottom: 6 }}>{t('import.columns')}</p>
                 <p className="helper">{t('import.notes')}</p>

@@ -101,6 +101,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   const [rowDelete, setRowDelete] = useState<{ id: string; name: string } | null>(null);
   const [dialer, setDialer] = useState<DialProvider>(() => getDialProvider());
   const [sort, setSort] = useState<LeadSort>('score');
+  const [langFilter, setLangFilter] = useState<'all' | 'en' | 'es'>('all');
   const now = useNow();
 
   // A new search always returns to the lead list.
@@ -108,17 +109,17 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
     if (query.trim()) setOpenId(null);
   }, [query]);
 
-  // A new tab, search or sort starts a new selection.
+  // A new tab, search, sort or language filter starts a new selection.
   useEffect(() => {
     setSelected(new Set());
-  }, [tab, query, sort]);
+  }, [tab, query, sort, langFilter]);
 
   // List + cards
   useEffect(() => {
     let cancel = false;
     setLoading(true);
     api
-      .leads({ tab, q: query, sort })
+      .leads({ tab, q: query, sort, language: langFilter === 'all' ? undefined : langFilter })
       .then((r) => {
         if (cancel) return;
         setLeads(r.leads);
@@ -138,7 +139,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
     return () => {
       cancel = true;
     };
-  }, [tab, query, sort, refresh]);
+  }, [tab, query, sort, langFilter, refresh]);
 
   useEffect(() => {
     let cancel = false;
@@ -240,6 +241,19 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
               {t(`leads.tabs.${tb}`)}
             </button>
           ))}
+          <div className="langpick" role="group" aria-label={t('leads.languageFilter')}>
+            {(['all', 'en', 'es'] as const).map((lf) => (
+              <button
+                key={lf}
+                type="button"
+                className={`btn sm langbtn${langFilter === lf ? ' primary' : ''}`}
+                aria-pressed={langFilter === lf}
+                onClick={() => setLangFilter(lf)}
+              >
+                {lf === 'all' ? t('leads.langAll') : lf === 'en' ? t('leads.langEnglish') : t('leads.langSpanish')}
+              </button>
+            ))}
+          </div>
           <label className="dialpick">
             <span>{t('leads.dialFrom')}</span>
             <select
@@ -361,6 +375,12 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
                         <div>
                           <b>
                             {l.first_name} {l.last_name}
+                            <span
+                              className={`langtag ${l.language === 'es' ? 'es' : 'en'}`}
+                              title={`${t('detail.callLanguage')}: ${t(l.language === 'es' ? 'language.es' : 'language.en')}`}
+                            >
+                              {l.language === 'es' ? 'ES' : 'EN'}
+                            </span>
                             {l.referred_by_lead_id && (
                               <span className="badge b-referral" title={t('referral.referredBy').replace('{name}', l.referred_by_name ?? '')}>
                                 {t('referral.badge')}
@@ -531,6 +551,8 @@ function LeadRecord({
   const [nextAt, setNextAt] = useState('');
   const [nextBusy, setNextBusy] = useState(false);
   const [nextError, setNextError] = useState(false);
+  const [langBusy, setLangBusy] = useState(false);
+  const [langError, setLangError] = useState(false);
 
   // Referral form (one referral at a time)
   const [refOpen, setRefOpen] = useState(false);
@@ -711,6 +733,20 @@ function LeadRecord({
     setNextAt(isoToLocalInput(detail?.lead.next_step_at ?? null));
     setNextError(false);
     setEditingNext(true);
+  }
+
+  async function changeLanguage(next: 'en' | 'es') {
+    setLangBusy(true);
+    setLangError(false);
+    try {
+      await api.updateLead(leadId, { language: next });
+      setLocalRefresh((r) => r + 1);
+      onChanged();
+    } catch {
+      setLangError(true);
+    } finally {
+      setLangBusy(false);
+    }
   }
 
   async function saveNext(e: FormEvent) {
@@ -924,6 +960,19 @@ function LeadRecord({
                           {' '}· {lead.timezone_label} {localTimeLabel(lead, now)}
                         </span>
                       )}
+                    </dd>
+                    <dt>{t('detail.callLanguage')}</dt>
+                    <dd>
+                      <select
+                        value={lead.language === 'es' ? 'es' : 'en'}
+                        disabled={langBusy}
+                        aria-label={t('detail.callLanguage')}
+                        onChange={(e) => void changeLanguage(e.target.value as 'en' | 'es')}
+                      >
+                        <option value="en">{t('language.en')}</option>
+                        <option value="es">{t('language.es')}</option>
+                      </select>
+                      {langError && <span className="err"> {t('detail.languageError')}</span>}
                     </dd>
                     <dt>{t('detail.email')}</dt>
                     <dd>{lead.email ?? <span className="muted">{t('leads.noEmail')}</span>}</dd>

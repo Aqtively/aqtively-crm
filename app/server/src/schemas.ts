@@ -54,6 +54,7 @@ export const leadInputSchema = z.object({
   zip: optionalText(12),
   ...contactProfileFields,
   product_interest: z.enum(PRODUCTS).optional().nullable(),
+  language: z.enum(['en', 'es']).optional(),
   next_step_label: optionalText(200),
   next_step_at: z.string().datetime().optional().nullable(),
   attribution: attributionSchema,
@@ -70,6 +71,7 @@ export const manualLeadSchema = leadInputSchema.extend({
 export const importLeadsSchema = z.object({
   csv: z.string().min(1).max(1_500_000),
   source_key: optionalText(80),
+  language: z.enum(['en', 'es']).optional(),
 });
 
 export const loginSchema = z.object({
@@ -411,6 +413,7 @@ export type MediaAvatarInput = z.infer<typeof mediaAvatarSchema>;
 // ---------- Phase 8: stage and next step, referrals, texts and voice drops ----------
 export const leadUpdateSchema = z.object({
   status: z.enum(STAGES).optional(),
+  language: z.enum(['en', 'es']).optional(),
   next_step_label: optionalText(200),
   next_step_at: z.string().datetime().optional().nullable(),
 });
