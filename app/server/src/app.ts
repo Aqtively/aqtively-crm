@@ -12,7 +12,7 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema } from './schemas.js';
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, kbDocumentSchema, aiStudySchema, aiLiveSchema } from './schemas.js';
 import {
   addNote, createLead, getDashboard, getLeadDetail, listLeads,
 } from './leads.js';
@@ -21,7 +21,8 @@ import { getLeadBookings, ingestBooking, listBookings } from './bookings.js';
 import { agentReply, getConversation, listConversations, startChat, visitorMessages, visitorSend } from './inbox.js';
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
-import { aiStatus, assistantAsk, coachReply, scoreCall, suggestReply } from './ai.js';
+import { aiStatus, assistantAsk, coachReply, liveSuggest, scoreCall, studyAnswer, suggestReply } from './ai.js';
+import { addDocument, deleteDocument, listDocuments } from './knowledge.js';
 import {
   claimJob, completeJob, createAvatarVideoJob, createSpeechJob, createVoiceClone, failJob, getJob, getJobAudio, listJobs, listVoices,
   mediaStatus, workerAuthorized,
@@ -527,7 +528,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = aiScoreSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await scoreCall(parsed.data);
+      return await scoreCall(parsed.data, pool, config.tenantId);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -545,6 +546,68 @@ export async function buildApp(): Promise<FastifyInstance> {
     try {
       const result = await withTenant(config.tenantId, (c) => suggestReply(c, config.tenantId, id, parsed.data.model ?? null));
       return result;
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- Phase 4: knowledge base, study coach and live call copilot ----------
+  app.get('/api/kb/documents', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => listDocuments(c, config.tenantId));
+  });
+
+  app.post('/api/kb/documents', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = kbDocumentSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const doc = await withTenant(config.tenantId, (c) => addDocument(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send({ document: doc });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.delete('/api/kb/documents/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteDocument(c, config.tenantId, id, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/ai/study', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = aiStudySchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await studyAnswer(pool, config.tenantId, parsed.data, user.id, req.ip);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/ai/live-suggest', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = aiLiveSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await liveSuggest(pool, config.tenantId, parsed.data, user.id, req.ip);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;

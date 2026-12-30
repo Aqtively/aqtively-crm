@@ -19,7 +19,7 @@ Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, b
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 38 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude) and Media Studio (job queue, provider router, voice clone, speech and avatar video).
+- **Tests:** 45 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video), the knowledge base, study coach and live call copilot.
 
 ## Phase 2: communications and AI
 
@@ -31,7 +31,7 @@ Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, b
 - **AI Coach (optional):** role-play a call with a simulated prospect, or paste a transcript to get a score and tips. A score is coaching feedback, not a compliance approval.
 - **AI setup (free models in turn):** add one or more free keys in Render → Environment (or as project secrets): `OPENROUTER_API_KEY` (free models on OpenRouter such as GLM 5.3, Nemotron, Gemma 4, INTELLECT-4 and Flint), `GROQ_API_KEY` (Groq free tier: GPT-OSS), `GEMINI_API_KEY` (Google Gemini 2.5 Flash). The router uses the free models in turn. When a model fails, times out (6 seconds per model, 18 seconds per request) or hits its free limit, it moves to the next one. Every answer shows which model replied. A model picker on the Assistant and Coach pages switches between any configured model for one chat; "Auto" keeps the free rotation. Optional paid keys: `ANTHROPIC_API_KEY` (Claude Sonnet and Haiku, selectable in the picker), `DEEPSEEK_API_KEY` (DeepSeek direct). Each key can override its model list with `<PROVIDER>_MODELS` (comma separated). Legacy custom endpoint: `AI_API_KEY`, `AI_BASE_URL` and `AI_MODEL`. Without a key the AI pages show "not connected" and the rest of the CRM works.
 - **OpenRouter live list:** when `OPENROUTER_API_KEY` is set and `OPENROUTER_MODELS` is empty, the CRM loads the current free text models from openrouter.ai (cached one hour; falls back to a built-in list and retries in 5 minutes if the list cannot be loaded). Free model names cannot go stale.
-- **Database:** migration `003_calls.sql` adds `call_logs`, `004_media.sql` adds `media_voices` and `media_jobs`, and `005_media_avatar.sql` adds the `avatar_video` job kind and avatar image columns. Run `npm run db:turso` to apply them to Turso.
+- **Database:** migrations `003_calls.sql` (call log), `004_media.sql` (media voices and jobs), `005_media_avatar.sql` (avatar_video kind and image columns) and `006_knowledge.sql` (knowledge base) apply with `npm run db:turso`.
 
 ## Phase 3: Media Studio (voice clone and speech)
 
@@ -41,6 +41,14 @@ Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, b
 - **Avatar video (lip sync):** choose a ready voice, upload one front-facing photo (JPG, PNG or WEBP, 5 MB max) and a script (1500 characters max). The worker makes the speech audio, then runs its lip sync engine to make an MP4 (16 MB max). Start with EchoMimic (Apache-2.0, single photo) or SadTalker; MuseTalk (MIT) is the best lip sync engine but needs a talking-head video clip. See `app/worker/README.md`.
 - **Self-hosted voice and avatar worker:** `app/worker/voice_worker.py` polls the CRM with `x-worker-token` (`MEDIA_WORKER_TOKEN` on the CRM, `CRM_WORKER_TOKEN` on the worker) and runs jobs with Chatterbox (MIT, open source) and a lip sync command (`LIPSYNC_COMMAND` or `SADTALKER_DIR`). See `app/worker/README.md`. The worker needs a GPU machine; Hetzner does not rent GPUs, so use your own PC or a rented GPU server. The worker script is not yet run on a GPU in this build.
 - **Worker API:** `POST /api/media/worker/claim`, `POST /api/media/worker/jobs/:id/complete`, `POST /api/media/worker/jobs/:id/fail` (token auth, no login).
+
+## Phase 4: knowledge base and live call copilot
+
+- **Knowledge base (Coach → Knowledge tab):** paste text or load a `.txt` / `.md` file (title, optional source). The CRM splits documents into short sections in `kb_documents` / `kb_chunks`. `GET/POST /api/kb/documents`, `DELETE /api/kb/documents/:id` (login required).
+- **Study coach (Coach → Study tab):** `POST /api/ai/study`. Answers come only from the matching library sections and show their source titles. When nothing matches, it says so instead of guessing. Questions are audited (`ai.study_asked`).
+- **Upgraded Coach:** role-play accepts a custom scenario (`custom_scenario`) as well as the five presets. Call scoring adds the library sections that match the transcript and is told to check accuracy against them.
+- **Live Call Copilot (Live Call menu):** `POST /api/ai/live-suggest`. The page listens through the browser microphone (Chrome/Edge speech recognition), shows a live transcript, and shows the next line to say, the likely objection, the next question and why, with library sources and the model name. Typing lines works in any browser. The transcript can be saved to the lead timeline as a note. Consent notice is on the page; check your state recording rules.
+- **Notes:** keyword search (no embedding service); up to 5000 chunks are scanned per question. A document holds up to 200k characters, 900 characters per section, 400 sections max.
 
 ## Quick start (this workspace)
 
@@ -61,7 +69,7 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `npm test` | Runs the 38 integration tests against a temporary local libSQL file |
+| `npm test` | Runs the 45 integration tests against a temporary local libSQL file |
 | `npm run db:reset` | Drops the local tables and data, runs migrations and seeds again |
 | `npm run db:turso` | Creates the schema in your Turso database (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) |
 | `npm run db:copy` | Copies local data (leads, branding, bookings, users) to Turso |

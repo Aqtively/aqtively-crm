@@ -1,8 +1,9 @@
 import type { Db } from './db.js';
 import { DomainError } from './errors.js';
-import type { AiAssistantInput, AiCoachInput, AiScoreInput, CoachScenario } from './schemas.js';
+import type { AiAssistantInput, AiCoachInput, AiLiveInput, AiScoreInput, AiStudyInput, CoachScenario } from './schemas.js';
 import { getDashboard } from './leads.js';
 import { callHistory } from './calls.js';
+import { formatSources, searchKnowledge } from './knowledge.js';
 
 /**
  * AI provider router. Uses free models in turn and moves to the next model when
@@ -546,8 +547,16 @@ const SCENARIOS: Record<CoachScenario, string> = {
   objection_no_need: 'A 55-year-old who says they do not need life insurance right now. Polite but doubtful and asks why they should care.',
 };
 
+/** Use a custom scenario when given, else a preset. */
+function resolveScenario(input: { scenario?: CoachScenario | null; custom_scenario?: string | null }): string {
+  const custom = (input.custom_scenario ?? '').trim();
+  if (custom) return custom;
+  if (input.scenario) return SCENARIOS[input.scenario];
+  throw new DomainError('validation_error', 422, 'Choose a scenario or write a custom one.');
+}
+
 export async function coachReply(input: AiCoachInput): Promise<{ reply: string; model: string; model_id: string }> {
-  const persona = SCENARIOS[input.scenario];
+  const persona = resolveScenario(input);
   const history: ChatMessage[] = (input.history ?? []).map((h) => ({ role: h.role, content: h.content }));
   const result = await chat(
     [
@@ -598,8 +607,25 @@ function parseScore(raw: string): CallScore {
 }
 
 /** Score a call transcript (or role-play transcript) and give coaching tips. */
-export async function scoreCall(input: AiScoreInput): Promise<CallScore & { model: string; model_id: string }> {
-  const scenario = input.scenario ? `Scenario: ${SCENARIOS[input.scenario]}\n` : '';
+export async function scoreCall(
+  input: AiScoreInput,
+  client?: Db,
+  tenantId?: string,
+): Promise<CallScore & { model: string; model_id: string }> {
+  let scenario = '';
+  if ((input.custom_scenario ?? '').trim() || input.scenario) {
+    scenario = `Scenario: ${resolveScenario(input)}\n`;
+  }
+  let kbSection = '';
+  if (client && tenantId) {
+    const hits = await searchKnowledge(client, tenantId, input.transcript, 3);
+    if (hits.length > 0) {
+      kbSection =
+        '\n\nReference library (check accuracy against it; never invent facts):\n' +
+        hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n') +
+        '\n';
+    }
+  }
   const result = await chat(
     [
       {
@@ -611,11 +637,166 @@ export async function scoreCall(input: AiScoreInput): Promise<CallScore & { mode
           'Do not give legal advice. ' +
           'Return ONLY a JSON object with this exact shape: ' +
           '{"score": number, "summary": string, "strengths": string[], "improvements": string[]}. ' +
-          'Use at most 4 short items per list. Reply in the language of the transcript.',
+          'Use at most 4 short items per list. Reply in the language of the transcript.' +
+          kbSection,
       },
       { role: 'user', content: `${scenario}Transcript:\n${input.transcript}` },
     ],
     { temperature: 0.2, maxTokens: 600, modelId: input.model ?? null },
   );
   return { ...parseScore(result.text), model: result.model, model_id: result.modelId };
+}
+
+interface SourceRef {
+  document_id: string;
+  title: string;
+}
+
+/** Study coach: answer questions ONLY from the uploaded life insurance library, with sources. */
+export async function studyAnswer(
+  client: Db,
+  tenantId: string,
+  input: AiStudyInput,
+  userId: string,
+  ip?: string | null,
+): Promise<{ answer: string; sources: SourceRef[]; model: string | null; model_id: string | null }> {
+  const query = [input.question, ...(input.history ?? []).slice(-2).map((h) => h.content)].join(' ');
+  const hits = await searchKnowledge(client, tenantId, query, 5);
+  const sources = formatSources(hits);
+  const audit = async (modelId: string | null) => {
+    await client.query(
+      `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+       values ($1, 'user', $2, 'ai.study_asked', 'user', $2, $3, $4)`,
+      [tenantId, userId, JSON.stringify({ question_chars: input.question.length, sources: sources.length, model_id: modelId }), ip ?? null],
+    );
+  };
+  if (hits.length === 0) {
+    await audit(null);
+    return {
+      answer:
+        'I could not find this in the knowledge library. Add a carrier guide, product sheet or agency note about it in the Knowledge tab, then ask again.',
+      sources: [],
+      model: null,
+      model_id: null,
+    };
+  }
+  const library = hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n');
+  const history: ChatMessage[] = (input.history ?? []).map((h) => ({ role: h.role, content: h.content }));
+  const result = await chat(
+    [
+      {
+        role: 'system',
+        content:
+          `${BASE_RULES}\n\nYou are a life insurance study coach for a licensed agent. ` +
+          'Answer ONLY from the reference library below. If the library does not contain the answer, say so and name what document or topic is missing. ' +
+          'Cite sources by their number, like [1]. Never invent rates, carriers, policy terms, laws or numbers.\n\n' +
+          `REFERENCE LIBRARY:\n${library}`,
+      },
+      ...history,
+      { role: 'user', content: input.question },
+    ],
+    { temperature: 0.2, maxTokens: 700, modelId: input.model ?? null },
+  );
+  await audit(result.modelId);
+  return { answer: result.text, sources, model: result.model, model_id: result.modelId };
+}
+
+/** Live call copilot: read the room transcript and suggest the agent's next line. */
+export async function liveSuggest(
+  client: Db,
+  tenantId: string,
+  input: AiLiveInput,
+  userId: string,
+  ip?: string | null,
+): Promise<{
+  suggest: string;
+  objection: string;
+  next_question: string;
+  why: string;
+  sources: SourceRef[];
+  model: string;
+  model_id: string;
+}> {
+  let leadLine = 'No lead record is linked. Ask for the details you need before giving advice.';
+  if (input.lead_id) {
+    const leadRes = await client.query(
+      `select p.first_name, p.last_name, p.city, p.state, l.status, l.score, l.product_interest,
+              l.next_step_label, l.next_step_at
+         from leads l join persons p on p.id = l.person_id
+        where l.id = $1 and l.tenant_id = $2 limit 1`,
+      [input.lead_id, tenantId],
+    );
+    const l = leadRes.rows[0];
+    if (!l) throw new DomainError('not_found', 404, 'Lead not found.');
+    const place = l.city || l.state ? ` (${[l.city, l.state].filter(Boolean).join(', ')})` : '';
+    leadLine =
+      `Lead: ${l.first_name} ${l.last_name}${place}. Stage: ${l.status}. Score: ${l.score}. ` +
+      `Product interest: ${l.product_interest ?? 'unknown'}. ` +
+      `Next step: ${l.next_step_label ?? 'none'}${l.next_step_at ? ` at ${l.next_step_at}` : ''}.`;
+  }
+
+  const transcriptText = input.transcript
+    .map((t) => `${t.speaker === 'agent' ? 'Agent' : t.speaker === 'client' ? 'Client' : 'Call'}: ${t.text}`)
+    .join('\n');
+  const recent = input.transcript.slice(-4).map((t) => t.text).join(' ');
+  const hits = await searchKnowledge(client, tenantId, recent, 4);
+  const sources = formatSources(hits);
+  const kbSection =
+    hits.length > 0
+      ? '\n\nREFERENCE LIBRARY (use when relevant; never invent facts):\n' +
+        hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n')
+      : '';
+
+  const result = await chat(
+    [
+      {
+        role: 'system',
+        content:
+          `${BASE_RULES}\n\nYou help a licensed life insurance agent during a LIVE call. ` +
+          'The transcript comes from a microphone in the room, so it can include both the agent and the client. Infer who is who from context. ' +
+          "Suggest the agent's next line: 2 or 3 short, natural sentences the agent can say out loud now. " +
+          'Name any objection you hear, the next question to ask, and a short reason. Reply in the language of the conversation. ' +
+          'Return ONLY a JSON object with this exact shape: ' +
+          '{"suggest": string, "objection": string, "next_question": string, "why": string}.' +
+          kbSection,
+      },
+      { role: 'user', content: `${leadLine}\n\nLIVE TRANSCRIPT (oldest first):\n${transcriptText}` },
+    ],
+    { temperature: 0.4, maxTokens: 450, modelId: input.model ?? null },
+  );
+
+  let obj: { suggest?: unknown; objection?: unknown; next_question?: unknown; why?: unknown } = {};
+  const start = result.text.indexOf('{');
+  const end = result.text.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    try {
+      obj = JSON.parse(result.text.slice(start, end + 1)) as typeof obj;
+    } catch {
+      obj = {};
+    }
+  }
+  const textOf = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const suggest = textOf(obj.suggest, 1200) || result.text.slice(0, 800);
+
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'ai.live_suggested', $3, $4, $5, $6)`,
+    [
+      tenantId,
+      userId,
+      input.lead_id ? 'lead' : 'user',
+      input.lead_id ?? userId,
+      JSON.stringify({ turns: input.transcript.length, sources: sources.length, model_id: result.modelId }),
+      ip ?? null,
+    ],
+  );
+  return {
+    suggest,
+    objection: textOf(obj.objection, 300),
+    next_question: textOf(obj.next_question, 400),
+    why: textOf(obj.why, 400),
+    sources,
+    model: result.model,
+    model_id: result.modelId,
+  };
 }

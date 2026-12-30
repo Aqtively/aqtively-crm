@@ -130,7 +130,8 @@ export const aiAssistantSchema = z.object({
 export type AiAssistantInput = z.infer<typeof aiAssistantSchema>;
 
 export const aiCoachSchema = z.object({
-  scenario: z.enum(COACH_SCENARIOS),
+  scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  custom_scenario: z.string().trim().min(5).max(500).optional().nullable(),
   message: z.string().trim().min(1).max(1500),
   history: z.array(aiTurnSchema).max(30).optional(),
   model: aiModelChoiceSchema,
@@ -139,10 +140,37 @@ export type AiCoachInput = z.infer<typeof aiCoachSchema>;
 
 export const aiScoreSchema = z.object({
   scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  custom_scenario: z.string().trim().min(5).max(500).optional().nullable(),
   transcript: z.string().trim().min(10).max(10000),
   model: aiModelChoiceSchema,
 });
 export type AiScoreInput = z.infer<typeof aiScoreSchema>;
+
+// ---------- Phase 4: knowledge base and live call copilot ----------
+export const kbDocumentSchema = z.object({
+  title: z.string().trim().min(1).max(160),
+  source: optionalText(300),
+  text: z.string().trim().min(20).max(200000),
+});
+export type KbDocumentInput = z.infer<typeof kbDocumentSchema>;
+
+export const aiStudySchema = z.object({
+  question: z.string().trim().min(2).max(2000),
+  history: z.array(aiTurnSchema).max(10).optional(),
+  model: aiModelChoiceSchema,
+});
+export type AiStudyInput = z.infer<typeof aiStudySchema>;
+
+export const liveTurnSchema = z.object({
+  speaker: z.enum(['agent', 'client', 'unknown']).optional(),
+  text: z.string().trim().min(1).max(1500),
+});
+export const aiLiveSchema = z.object({
+  lead_id: z.string().trim().max(64).optional().nullable(),
+  transcript: z.array(liveTurnSchema).min(1).max(40),
+  model: aiModelChoiceSchema,
+});
+export type AiLiveInput = z.infer<typeof aiLiveSchema>;
 
 export const inboxSuggestSchema = z.object({ model: aiModelChoiceSchema });
 

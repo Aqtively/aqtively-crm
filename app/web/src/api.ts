@@ -249,6 +249,30 @@ export interface CallScore {
   model_id?: string;
 }
 
+export interface KbDocument {
+  id: string;
+  title: string;
+  source: string | null;
+  chunk_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KbSource {
+  document_id: string;
+  title: string;
+}
+
+export interface LiveSuggestion {
+  suggest: string;
+  objection: string;
+  next_question: string;
+  why: string;
+  sources: KbSource[];
+  model: string;
+  model_id: string;
+}
+
 export interface MediaProviderInfo {
   key: string;
   label: string;
@@ -451,13 +475,35 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ question, history, model: model ?? null }),
     }),
-  aiCoach: (payload: { scenario: string; message: string; history: { role: 'user' | 'assistant'; content: string }[]; model?: string | null }) =>
+  aiCoach: (payload: { scenario?: string | null; custom_scenario?: string | null; message: string; history: { role: 'user' | 'assistant'; content: string }[]; model?: string | null }) =>
     request<{ reply: string; model: string; model_id: string }>('/api/ai/coach', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  aiScore: (payload: { scenario?: string | null; transcript: string; model?: string | null }) =>
+  aiScore: (payload: { scenario?: string | null; custom_scenario?: string | null; transcript: string; model?: string | null }) =>
     request<CallScore>('/api/ai/score', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  kbDocuments: () => request<{ documents: KbDocument[]; chunks: number }>('/api/kb/documents'),
+  addKbDocument: (payload: { title: string; source?: string | null; text: string }) =>
+    request<{ document: KbDocument }>('/api/kb/documents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteKbDocument: (id: string) =>
+    request<{ ok: boolean }>(`/api/kb/documents/${id}`, { method: 'DELETE' }),
+  aiStudy: (question: string, history: { role: 'user' | 'assistant'; content: string }[], model?: string | null) =>
+    request<{ answer: string; sources: KbSource[]; model: string | null; model_id: string | null }>('/api/ai/study', {
+      method: 'POST',
+      body: JSON.stringify({ question, history, model: model ?? null }),
+    }),
+  aiLiveSuggest: (payload: {
+    lead_id?: string | null;
+    transcript: { speaker?: 'agent' | 'client' | 'unknown'; text: string }[];
+    model?: string | null;
+  }) =>
+    request<LiveSuggestion>('/api/ai/live-suggest', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
