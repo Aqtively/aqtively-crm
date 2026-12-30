@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CONSENT_CHANNELS, CONSENT_PURPOSES, PRODUCTS, STATE_CODES } from './constants.js';
+import { CONSENT_CHANNELS, CONSENT_PURPOSES, PRODUCTS, STAGES, STATE_CODES } from './constants.js';
 
 const optionalText = (max: number) => z.string().trim().max(max).optional().nullable();
 
@@ -407,3 +407,37 @@ export const mediaAvatarSchema = z.object({
   provider: mediaProviderChoice,
 });
 export type MediaAvatarInput = z.infer<typeof mediaAvatarSchema>;
+
+// ---------- Phase 8: stage and next step, referrals, texts and voice drops ----------
+export const leadUpdateSchema = z.object({
+  status: z.enum(STAGES).optional(),
+  next_step_label: optionalText(200),
+  next_step_at: z.string().datetime().optional().nullable(),
+});
+export type LeadUpdateInput = z.infer<typeof leadUpdateSchema>;
+
+export const referralCreateSchema = z.object({
+  first_name: z.string().trim().min(1).max(120),
+  last_name: z.string().trim().min(1).max(120),
+  phone: optionalText(40),
+  email: optionalText(320),
+  notes: optionalText(500),
+  consent: z.boolean().optional(),
+  consent_text: optionalText(500),
+});
+export type ReferralCreateInput = z.infer<typeof referralCreateSchema>;
+
+export const messageCampaignSchema = z.object({
+  channel: z.enum(['sms', 'voice_drop']),
+  body: z.string().trim().min(1).max(1600),
+  lead_ids: z.array(z.string().trim().min(1).max(64)).min(1).max(500),
+});
+export type MessageCampaignInput = z.infer<typeof messageCampaignSchema>;
+
+export const messageWorkerClaimSchema = z.object({ worker_id: z.string().trim().max(80).optional() });
+export const messageWorkerCompleteSchema = z.object({
+  ok: z.boolean(),
+  error: optionalText(300),
+  provider_id: optionalText(120),
+});
+export type MessageWorkerCompleteInput = z.infer<typeof messageWorkerCompleteSchema>;

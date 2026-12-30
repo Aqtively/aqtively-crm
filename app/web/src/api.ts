@@ -31,6 +31,45 @@ export interface LeadListItem {
   owner_name: string | null;
   contact_type?: 'residential' | 'business';
   company_name?: string | null;
+  referred_by_lead_id?: string | null;
+  referred_by_name?: string | null;
+}
+
+export interface LeadReferral {
+  lead_id: string;
+  first_name: string;
+  last_name: string;
+  email: string | null;
+  phone_e164: string | null;
+  status?: string;
+  score?: number;
+  created_at?: string;
+}
+
+export interface ReferralPayload {
+  first_name: string;
+  last_name: string;
+  phone?: string | null;
+  email?: string | null;
+  notes?: string | null;
+  consent?: boolean;
+  consent_text?: string | null;
+}
+
+export type MessageChannel = 'sms' | 'voice_drop';
+
+export interface MessageCampaignResult {
+  campaign_id: string | null;
+  queued: { job_id: string; lead_id: string }[];
+  skipped: { lead_id: string; reason: string }[];
+}
+
+export interface MessageStatus {
+  configured: boolean;
+  counts: Record<string, number>;
+  campaigns: { id: string; channel: MessageChannel; body: string; status: string; created_at: string; total: number; pending: number }[];
+  worker: { claim_path: string; complete_path: string };
+  env: { worker: string };
 }
 
 export interface ImportLeadRowOutcome {
@@ -111,9 +150,12 @@ export interface LeadDetailResponse {
     dnc?: boolean;
     household_id?: string | null;
     company_id?: string | null;
+    referred_by_lead_id?: string | null;
   };
   company?: LeadCompany | null;
   household?: LeadHousehold | null;
+  referred_by?: LeadReferral | null;
+  referrals?: LeadReferral[];
   attributions: {
     id: string;
     source_key: string;
@@ -754,6 +796,22 @@ export const api = {
     request<{ activity: { id: string } }>(`/api/leads/${leadId}/activities`, {
       method: 'POST',
       body: JSON.stringify({ body }),
+    }),
+  updateLead: (leadId: string, payload: { status?: string; next_step_label?: string | null; next_step_at?: string | null }) =>
+    request<{ lead_id: string; status: string; next_step_label: string | null; next_step_at: string | null }>(`/api/leads/${leadId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  createReferral: (leadId: string, payload: ReferralPayload) =>
+    request<{ referral: LeadReferral & { referred_by_lead_id: string; referred_by_name: string } }>(`/api/leads/${leadId}/referrals`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  messageStatus: () => request<MessageStatus>('/api/messages/status'),
+  sendMessages: (payload: { channel: MessageChannel; body: string; lead_ids: string[] }) =>
+    request<MessageCampaignResult>('/api/messages/campaigns', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   dashboard: () => request<DashboardResponse>('/api/dashboard'),
   branding: () => request<Branding>('/api/branding'),

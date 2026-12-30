@@ -3,7 +3,7 @@ import type { Db } from './db.js';
 import { DomainError } from './errors.js';
 import { normalizeEmail, normalizePhone, normalizeState, normalizeName, isEmail } from './normalize.js';
 import { getLeadBookings } from './bookings.js';
-import type { LeadInput } from './schemas.js';
+import type { LeadInput, LeadUpdateInput, ReferralCreateInput } from './schemas.js';
 import { applyContactProfile } from './contacts.js';
 import { STAGES } from './constants.js';
 
@@ -406,13 +406,17 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
   const sql = `
     select l.id, l.status, l.score, l.product_interest, l.next_step_label, l.next_step_at,
            l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.person_id,
+           l.referred_by_lead_id,
            p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.contact_type,
            c.name as company_name,
+           trim(coalesce(rp.first_name, '') || ' ' || coalesce(rp.last_name, '')) as referred_by_name,
            ls.label as source_label, ls.source_key as source_key, ls.channel as source_channel,
            u.full_name as owner_name
       from leads l
       join persons p on p.id = l.person_id
       left join companies c on c.id = p.company_id and c.tenant_id = l.tenant_id
+      left join leads rl on rl.id = l.referred_by_lead_id and rl.tenant_id = l.tenant_id
+      left join persons rp on rp.id = rl.person_id
       join lead_sources ls on ls.id = l.lead_source_id
       left join users u on u.id = l.assigned_user_id
      where ${where.join(' and ')}
@@ -427,7 +431,8 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
   const lead = await client.query(
     `select l.id, l.status, l.score, l.score_reasons, l.product_interest, l.next_step_label,
             l.next_step_at, l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.source_detail,
-            l.person_id, p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.zip,
+            l.person_id, l.referred_by_lead_id,
+            p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.zip,
             p.contact_type, p.job_title, p.phone_type, p.dnc, p.household_id, p.company_id,
             ls.label as source_label, ls.source_key as source_key, ls.channel as source_channel,
             u.full_name as owner_name
@@ -474,14 +479,201 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
       where a.lead_id = $1 and a.tenant_id = $2 order by a.occurred_at desc`,
     [leadId, tenantId],
   );
+
+  // Referral links: who referred this lead, and who this lead referred.
+  const referredByLeadId = (leadRow.referred_by_lead_id as string | null) ?? null;
+  let referredBy: Record<string, any> | null = null;
+  if (referredByLeadId) {
+    const rb = await client.query(
+      `select l.id as lead_id, p.first_name, p.last_name, p.email, p.phone_e164
+         from leads l join persons p on p.id = l.person_id
+        where l.id = $1 and l.tenant_id = $2 limit 1`,
+      [referredByLeadId, tenantId],
+    );
+    referredBy = rb.rows[0] ?? null;
+  }
+  const referrals = await client.query(
+    `select l.id as lead_id, l.status, l.score, l.created_at, p.first_name, p.last_name, p.email, p.phone_e164
+       from leads l join persons p on p.id = l.person_id
+      where l.tenant_id = $1 and l.referred_by_lead_id = $2
+      order by l.created_at desc`,
+    [tenantId, leadId],
+  );
+
   return {
     lead: leadRow,
     company,
     household,
+    referred_by: referredBy,
+    referrals: referrals.rows,
     attributions: attributions.rows,
     consents: consents.rows,
     activities: activities.rows,
     bookings: await getLeadBookings(client, leadId, tenantId),
+  };
+}
+
+/** Move a lead to a new stage and/or set its next step. Records a stage_change activity. */
+export async function updateLead(
+  client: Db,
+  tenantId: string,
+  leadId: string,
+  input: LeadUpdateInput,
+  userId: string,
+  ip?: string | null,
+) {
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!UUID_RE.test(leadId)) throw new DomainError('not_found', 404, 'Lead not found.');
+  const cur = await client.query(
+    'select id, person_id, status, next_step_label, next_step_at from leads where id = $1 and tenant_id = $2 limit 1',
+    [leadId, tenantId],
+  );
+  const row = cur.rows[0];
+  if (!row) throw new DomainError('not_found', 404, 'Lead not found.');
+
+  const nextStatus = input.status ?? (row.status as string);
+  const nextLabel = input.next_step_label !== undefined ? (input.next_step_label ?? null) : (row.next_step_label ?? null);
+  const nextAt = input.next_step_at !== undefined ? (input.next_step_at ?? null) : (row.next_step_at ?? null);
+  const stageChanged = Boolean(input.status && input.status !== row.status);
+
+  if (stageChanged) {
+    await client.query(
+      `insert into lead_activities (id, tenant_id, lead_id, person_id, type, body, metadata, actor_user_id)
+       values ($1, $2, $3, $4, 'stage_change', $5, $6, $7)`,
+      [
+        uuid(), tenantId, leadId, row.person_id,
+        `Stage: ${row.status} → ${nextStatus}`,
+        JSON.stringify({ from: row.status, to: nextStatus }),
+        userId,
+      ],
+    );
+  }
+
+  await client.query(
+    `update leads
+        set status = $2, next_step_label = $3, next_step_at = $4, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      where id = $1 and tenant_id = $5`,
+    [leadId, nextStatus, nextLabel, nextAt, tenantId],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, $3, 'lead', $4, $5, $6)`,
+    [
+      tenantId, userId,
+      stageChanged ? 'lead.stage_changed' : 'lead.next_step_updated',
+      leadId,
+      JSON.stringify({ status: nextStatus, next_step_label: nextLabel, next_step_at: nextAt }),
+      ip ?? null,
+    ],
+  );
+  return { lead_id: leadId, status: nextStatus, next_step_label: nextLabel, next_step_at: nextAt };
+}
+
+/**
+ * Add one referral to a lead. The referral becomes a new lead (source "referral" when
+ * it exists) linked back to the referring lead through leads.referred_by_lead_id.
+ * One call = one referral, so the agent adds people one at a time.
+ */
+export async function createReferral(
+  client: Db,
+  tenantId: string,
+  referrerLeadId: string,
+  input: ReferralCreateInput,
+  userId: string,
+  ip?: string | null,
+  userAgent?: string | null,
+) {
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!UUID_RE.test(referrerLeadId)) throw new DomainError('not_found', 404, 'Lead not found.');
+  const refRes = await client.query(
+    `select l.id, p.first_name, p.last_name
+       from leads l join persons p on p.id = l.person_id
+      where l.id = $1 and l.tenant_id = $2 limit 1`,
+    [referrerLeadId, tenantId],
+  );
+  const referrer = refRes.rows[0];
+  if (!referrer) throw new DomainError('not_found', 404, 'Lead not found.');
+  const referrerName = `${referrer.first_name} ${referrer.last_name}`.trim();
+
+  const email = str(input.email);
+  const phone = str(input.phone);
+  if (!email && !phone) throw new DomainError('contact_required', 422, 'Provide an email or a phone number.');
+
+  // Do not create a second lead for a person who is already in the CRM.
+  const emailNorm = normalizeEmail(email);
+  const phoneE164 = normalizePhone(phone);
+  if ((email && !emailNorm) || (email && !isEmail(email))) throw new DomainError('invalid_email', 422, 'Email is not valid.');
+  if (phone && !phoneE164) throw new DomainError('invalid_phone', 422, 'Phone is not valid.');
+  const dup = await client.query(
+    `select l.id from leads l join persons p on p.id = l.person_id
+      where l.tenant_id = $1
+        and ((p.email_normalized is not null and p.email_normalized = $2)
+          or (p.phone_normalized is not null and p.phone_normalized = $3))
+      limit 1`,
+    [tenantId, emailNorm ?? '', phoneE164 ?? ''],
+  );
+  if (dup.rows[0]) throw new DomainError('already_a_lead', 409, 'This phone or email is already a lead.');
+
+  const sourceRes = await client.query(
+    "select source_key from lead_sources where tenant_id = $1 and source_key in ('referral', 'manual') order by case when source_key = 'referral' then 0 else 1 end limit 1",
+    [tenantId],
+  );
+  const sourceKey = (sourceRes.rows[0]?.source_key as string | undefined) ?? 'manual';
+
+  const consentText =
+    str(input.consent_text) ??
+    'I agree to be contacted by phone and text message about life insurance options. I understand I can opt out at any time.';
+  const consent = input.consent
+    ? [
+        { channel: 'call' as const, purpose: 'marketing' as const, status: 'granted' as const, text: consentText, source: 'referral' },
+        { channel: 'sms' as const, purpose: 'marketing' as const, status: 'granted' as const, text: consentText, source: 'referral' },
+      ]
+    : undefined;
+
+  const leadInput: LeadInput = {
+    first_name: normalizeName(input.first_name),
+    last_name: normalizeName(input.last_name),
+    email,
+    phone,
+    attribution: { campaign_key: 'referral' },
+    metadata: { referred_by_lead_id: referrerLeadId },
+    consent,
+  };
+
+  const created = await createLead(client, tenantId, leadInput, {
+    sourceKey,
+    assignedUserId: userId,
+    actorType: 'user',
+    actorUserId: userId,
+    ip: ip ?? null,
+    userAgent: userAgent ?? null,
+  });
+
+  await client.query(
+    'update leads set referred_by_lead_id = $2, updated_at = strftime(\'%Y-%m-%dT%H:%M:%fZ\', \'now\') where id = $1 and tenant_id = $3',
+    [created.leadId, referrerLeadId, tenantId],
+  );
+
+  const newName = `${leadInput.first_name} ${leadInput.last_name}`.trim();
+  if (input.notes) await addNote(client, tenantId, created.leadId, input.notes, userId, ip ?? null);
+  await addNote(client, tenantId, created.leadId, `Referred by ${referrerName}.`, userId, ip ?? null);
+  await client.query(
+    `insert into lead_activities (id, tenant_id, lead_id, person_id, type, body, metadata, actor_user_id)
+     select $1, $2, $3, l.person_id, 'system', $4, $5, $6 from leads l where l.id = $3 and l.tenant_id = $2`,
+    [uuid(), tenantId, referrerLeadId, `Referral added: ${newName}`, JSON.stringify({ referral_lead_id: created.leadId }), userId],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'lead.referral_added', 'lead', $3, $4, $5)`,
+    [tenantId, userId, referrerLeadId, JSON.stringify({ referral_lead_id: created.leadId, name: newName }), ip ?? null],
+  );
+  return {
+    lead_id: created.leadId,
+    person_id: created.personId,
+    score: created.score,
+    name: newName,
+    referred_by_lead_id: referrerLeadId,
+    referred_by_name: referrerName,
   };
 }
 

@@ -1,10 +1,25 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { api, type DashboardResponse, type LeadContactPayload, type LeadDetailResponse, type LeadListItem } from '../api';
+import {
+  api,
+  type DashboardResponse,
+  type LeadContactPayload,
+  type LeadDetailResponse,
+  type LeadListItem,
+  type LeadReferral,
+  type MessageChannel,
+} from '../api';
 import { useI18n } from '../i18nContext';
 import { NewLeadModal } from '../components/NewLeadModal';
 import { ImportLeadsModal } from '../components/ImportLeadsModal';
+import { MessageComposerModal } from '../components/MessageComposerModal';
 
 const TABS = ['all', 'new', 'hot', 'followup', 'appointment'] as const;
+const STAGE_KEYS = [
+  'new', 'contact_attempted', 'contacted', 'appointment_scheduled', 'appointment_completed',
+  'needs_analysis', 'presentation', 'application_submitted', 'underwriting', 'approved',
+  'issued', 'paid', 'lost', 'nurture',
+];
+const REF_ERRORS = ['already_a_lead', 'contact_required', 'invalid_phone', 'invalid_email'];
 
 function avatarClass(id: string): string {
   let sum = 0;
@@ -30,6 +45,14 @@ function scoreColor(score: number): string {
   if (score >= 75) return '#e0574a';
   if (score >= 60) return '#e59a1d';
   return '#2f9e6e';
+}
+
+function isoToLocalInput(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function useDateFmt() {
@@ -61,11 +84,18 @@ export function LeadsPage({ query }: { query: string }) {
   const [refresh, setRefresh] = useState(0);
   const [modalOpen, setModalOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkChannel, setBulkChannel] = useState<MessageChannel | null>(null);
 
   // A new search always returns to the lead list.
   useEffect(() => {
     if (query.trim()) setOpenId(null);
   }, [query]);
+
+  // A new tab or search starts a new selection.
+  useEffect(() => {
+    setSelected(new Set());
+  }, [tab, query]);
 
   // List + cards
   useEffect(() => {
@@ -77,6 +107,11 @@ export function LeadsPage({ query }: { query: string }) {
         if (cancel) return;
         setLeads(r.leads);
         setError(false);
+        setSelected((prev) => {
+          const ids = new Set(r.leads.map((l) => l.id));
+          const next = new Set([...prev].filter((id) => ids.has(id)));
+          return next.size === prev.size ? prev : next;
+        });
       })
       .catch(() => {
         if (!cancel) setError(true);
@@ -123,11 +158,27 @@ export function LeadsPage({ query }: { query: string }) {
     [dash, t],
   );
 
+  function toggleSelect(id: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleAll() {
+    setSelected((prev) => (prev.size === leads.length ? new Set() : new Set(leads.map((l) => l.id))));
+  }
+
+  const selectedLeads = leads.filter((l) => selected.has(l.id));
+
   if (openId) {
     return (
       <LeadRecord
         leadId={openId}
         onBack={() => setOpenId(null)}
+        onOpenLead={(id) => setOpenId(id)}
         onChanged={() => setRefresh((r) => r + 1)}
       />
     );
@@ -175,6 +226,21 @@ export function LeadsPage({ query }: { query: string }) {
           <span style={{ marginLeft: 'auto', color: 'var(--muted)', fontSize: 11.5 }}>{t('leads.sorted')}</span>
         </div>
 
+        {selected.size > 0 && (
+          <div className="bulkbar">
+            <b>{t('messages.selected').replace('{n}', String(selected.size))}</b>
+            <button type="button" className="btn sm primary" onClick={() => setBulkChannel('sms')}>
+              {t('messages.textSelected')}
+            </button>
+            <button type="button" className="btn sm" onClick={() => setBulkChannel('voice_drop')}>
+              {t('messages.voiceDropSelected')}
+            </button>
+            <button type="button" className="btn sm" onClick={() => setSelected(new Set())}>
+              {t('messages.clear')}
+            </button>
+          </div>
+        )}
+
         {error ? (
           <div className="errorbox">{t('leads.loadError')}</div>
         ) : loading ? (
@@ -198,6 +264,14 @@ export function LeadsPage({ query }: { query: string }) {
             <table>
               <thead>
                 <tr>
+                  <th className="selcol">
+                    <input
+                      type="checkbox"
+                      checked={leads.length > 0 && selected.size === leads.length}
+                      onChange={toggleAll}
+                      aria-label={t('leads.selectAll')}
+                    />
+                  </th>
                   <th>{t('leads.table.prospect')}</th>
                   <th>{t('leads.table.source')}</th>
                   <th>{t('leads.table.interest')}</th>
@@ -211,7 +285,7 @@ export function LeadsPage({ query }: { query: string }) {
                 {leads.map((l) => (
                   <tr
                     key={l.id}
-                    className="row"
+                    className={`row${selected.has(l.id) ? ' checked' : ''}`}
                     tabIndex={0}
                     title={t('record.open')}
                     onClick={() => setOpenId(l.id)}
@@ -222,11 +296,26 @@ export function LeadsPage({ query }: { query: string }) {
                       }
                     }}
                   >
+                    <td className="selcol" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={selected.has(l.id)}
+                        onChange={() => toggleSelect(l.id)}
+                        aria-label={t('leads.selectLead')}
+                      />
+                    </td>
                     <td>
                       <div className="who">
                         <div className={`ava ${avatarClass(l.person_id)}`}>{initialsOf(l.first_name, l.last_name)}</div>
                         <div>
-                          <b>{l.first_name} {l.last_name}</b>
+                          <b>
+                            {l.first_name} {l.last_name}
+                            {l.referred_by_lead_id && (
+                              <span className="badge b-referral" title={t('referral.referredBy').replace('{name}', l.referred_by_name ?? '')}>
+                                {t('referral.badge')}
+                              </span>
+                            )}
+                          </b>
                           <span>
                             {l.contact_type === 'business' && l.company_name
                               ? l.company_name
@@ -281,23 +370,77 @@ export function LeadsPage({ query }: { query: string }) {
         onClose={() => setImportOpen(false)}
         onImported={() => setRefresh((r) => r + 1)}
       />
+      {bulkChannel && (
+        <MessageComposerModal
+          open={Boolean(bulkChannel)}
+          channel={bulkChannel}
+          targets={selectedLeads.map((l) => ({ id: l.id, name: `${l.first_name} ${l.last_name}` }))}
+          onClose={() => setBulkChannel(null)}
+          onDone={() => {
+            setSelected(new Set());
+            setRefresh((r) => r + 1);
+          }}
+        />
+      )}
     </>
   );
 }
 
 // Full lead record, like HubSpot or Salesforce: click a lead in the list to open it.
-// Notes sit in their own panel on the right. Activity (calls, stage changes, chat) is on the left.
-function LeadRecord({ leadId, onBack, onChanged }: { leadId: string; onBack: () => void; onChanged: () => void }) {
+// Notes and referrals sit in their own panels on the right. Activity is on the left.
+function LeadRecord({
+  leadId,
+  onBack,
+  onOpenLead,
+  onChanged,
+}: {
+  leadId: string;
+  onBack: () => void;
+  onOpenLead: (id: string) => void;
+  onChanged: () => void;
+}) {
   const { t } = useI18n();
   const { fmtDateTime } = useDateFmt();
   const [detail, setDetail] = useState<LeadDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [localRefresh, setLocalRefresh] = useState(0);
+  const [meName, setMeName] = useState('');
   const [note, setNote] = useState('');
   const [noteBusy, setNoteBusy] = useState(false);
   const [noteError, setNoteError] = useState(false);
   const noteRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Stage and next step
+  const [stageBusy, setStageBusy] = useState(false);
+  const [stageError, setStageError] = useState(false);
+  const [editingNext, setEditingNext] = useState(false);
+  const [nextLabel, setNextLabel] = useState('');
+  const [nextAt, setNextAt] = useState('');
+  const [nextBusy, setNextBusy] = useState(false);
+  const [nextError, setNextError] = useState(false);
+
+  // Referral form (one referral at a time)
+  const [refOpen, setRefOpen] = useState(false);
+  const [refFirst, setRefFirst] = useState('');
+  const [refLast, setRefLast] = useState('');
+  const [refPhone, setRefPhone] = useState('');
+  const [refEmail, setRefEmail] = useState('');
+  const [refNotes, setRefNotes] = useState('');
+  const [refConsent, setRefConsent] = useState(false);
+  const [refBusy, setRefBusy] = useState(false);
+  const [refError, setRefError] = useState<string | null>(null);
+
+  // Text composer
+  const [textOpen, setTextOpen] = useState(false);
+  const [textBody, setTextBody] = useState('');
+
+  useEffect(() => {
+    api
+      .me()
+      .then((r) => setMeName(r.user.full_name))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let cancel = false;
@@ -325,6 +468,13 @@ function LeadRecord({ leadId, onBack, onChanged }: { leadId: string; onBack: () 
     };
   }, [leadId, localRefresh]);
 
+  // Reset per-lead edit state when another lead opens.
+  useEffect(() => {
+    setEditingNext(false);
+    setRefOpen(false);
+    setStageError(false);
+  }, [leadId]);
+
   const productLabel = (key: string | null) => (key ? t(`product.${key}`) : '—');
   const sourceLabel = (key: string, fallback: string) => {
     const translated = t(`source.${key}`);
@@ -348,10 +498,119 @@ function LeadRecord({ leadId, onBack, onChanged }: { leadId: string; onBack: () 
     }
   }
 
+  async function changeStage(status: string) {
+    if (!detail?.lead || status === detail.lead.status) return;
+    setStageBusy(true);
+    setStageError(false);
+    try {
+      await api.updateLead(leadId, { status });
+      setLocalRefresh((r) => r + 1);
+      onChanged();
+    } catch {
+      setStageError(true);
+    } finally {
+      setStageBusy(false);
+    }
+  }
+
+  function startNextEdit() {
+    setNextLabel(detail?.lead.next_step_label ?? '');
+    setNextAt(isoToLocalInput(detail?.lead.next_step_at ?? null));
+    setNextError(false);
+    setEditingNext(true);
+  }
+
+  async function saveNext(e: FormEvent) {
+    e.preventDefault();
+    setNextBusy(true);
+    setNextError(false);
+    try {
+      await api.updateLead(leadId, {
+        next_step_label: nextLabel.trim() || null,
+        next_step_at: nextAt ? new Date(nextAt).toISOString() : null,
+      });
+      setEditingNext(false);
+      setLocalRefresh((r) => r + 1);
+      onChanged();
+    } catch {
+      setNextError(true);
+    } finally {
+      setNextBusy(false);
+    }
+  }
+
+  async function clearNext() {
+    setNextBusy(true);
+    setNextError(false);
+    try {
+      await api.updateLead(leadId, { next_step_label: null, next_step_at: null });
+      setEditingNext(false);
+      setLocalRefresh((r) => r + 1);
+      onChanged();
+    } catch {
+      setNextError(true);
+    } finally {
+      setNextBusy(false);
+    }
+  }
+
+  async function saveReferral(e: FormEvent) {
+    e.preventDefault();
+    if (!detail?.lead) return;
+    setRefBusy(true);
+    setRefError(null);
+    try {
+      const consentText = t('new.consentText');
+      await api.createReferral(leadId, {
+        first_name: refFirst.trim(),
+        last_name: refLast.trim(),
+        phone: refPhone.trim() || null,
+        email: refEmail.trim() || null,
+        notes: refNotes.trim() || null,
+        consent: refConsent,
+        consent_text: consentText,
+      });
+      setRefFirst('');
+      setRefLast('');
+      setRefPhone('');
+      setRefEmail('');
+      setRefNotes('');
+      setRefConsent(false);
+      setRefOpen(false);
+      setLocalRefresh((r) => r + 1);
+      onChanged();
+    } catch (err) {
+      const code = (err as { code?: string }).code ?? '';
+      setRefError(REF_ERRORS.includes(code) ? t(`referral.error.${code}`) : t('referral.error.generic'));
+    } finally {
+      setRefBusy(false);
+    }
+  }
+
+  function introFor(leadName: { first_name: string; last_name: string }, referrer: LeadReferral | null | undefined): string {
+    if (referrer) {
+      const refName = `${referrer.first_name} ${referrer.last_name}`.trim();
+      const template = meName ? t('referral.introTemplate') : t('referral.introTemplateNoMe');
+      return template
+        .replace('{first}', leadName.first_name)
+        .replace('{me}', meName)
+        .replace('{referrer}', refName);
+    }
+    return meName ? t('messages.textIntro').replace('{first}', leadName.first_name).replace('{me}', meName) : `Hi ${leadName.first_name}, `;
+  }
+
+  function openText() {
+    if (!detail?.lead) return;
+    setTextBody(introFor(detail.lead, detail.referred_by));
+    setTextOpen(true);
+  }
+
   const lead = detail?.lead;
   const firstAttr = detail?.attributions?.[0];
   const notes = detail?.activities?.filter((a) => a.type === 'note') ?? [];
   const timeline = detail?.activities?.filter((a) => a.type !== 'note') ?? [];
+  const referrals = detail?.referrals ?? [];
+  const referredBy = detail?.referred_by ?? null;
   const isBusiness = lead?.contact_type === 'business';
   const addr = isBusiness ? detail?.company : detail?.household;
   const addressText = addr
@@ -376,6 +635,17 @@ function LeadRecord({ leadId, onBack, onChanged }: { leadId: string; onBack: () 
       ) : (
         <>
           <div className="panel record-top">
+            {referredBy && (
+              <div className="referral-banner">
+                <span className="badge b-referral">{t('referral.badge')}</span>
+                <span>
+                  {t('referral.referredBy').replace('{name}', `${referredBy.first_name} ${referredBy.last_name}`)}
+                </span>
+                <button type="button" className="linkbtn" onClick={() => onOpenLead(referredBy.lead_id)}>
+                  {t('referral.openReferrer').replace('{name}', `${referredBy.first_name} ${referredBy.last_name}`)}
+                </button>
+              </div>
+            )}
             <div className="dhead">
               <div className={`ava ${avatarClass(lead.person_id)}`}>
                 {initialsOf(lead.first_name, lead.last_name)}
@@ -388,7 +658,19 @@ function LeadRecord({ leadId, onBack, onChanged }: { leadId: string; onBack: () 
                 </p>
               </div>
               <div className="record-badges">
-                <span className={`badge ${stageBadge(lead.status)}`}>{t(`stage.${lead.status}`)}</span>
+                <select
+                  className="stage-select"
+                  value={lead.status}
+                  onChange={(e) => changeStage(e.target.value)}
+                  disabled={stageBusy}
+                  aria-label={t('detail.stage')}
+                  title={t('record.stageHint')}
+                >
+                  {STAGE_KEYS.map((s) => (
+                    <option key={s} value={s}>{t(`stage.${s}`)}</option>
+                  ))}
+                </select>
+                {stageError && <span className="err">{t('record.stageError')}</span>}
                 <span className="score">
                   <span className="sdot" style={{ background: scoreColor(lead.score) }} />
                   {lead.score}
@@ -397,7 +679,7 @@ function LeadRecord({ leadId, onBack, onChanged }: { leadId: string; onBack: () 
             </div>
             <div className="actions">
               <button type="button" className="btn amber" disabled title={t('detail.phase2Title')}>{t('detail.call')}</button>
-              <button type="button" className="btn" disabled title={t('detail.phase2Title')}>{t('detail.text')}</button>
+              <button type="button" className="btn" onClick={openText}>{t('detail.text')}</button>
               <button type="button" className="btn" disabled title={t('detail.phase2Title')}>{t('detail.emailBtn')}</button>
               <button type="button" className="btn" onClick={() => noteRef.current?.focus()}>{t('detail.note')}</button>
             </div>
@@ -424,8 +706,34 @@ function LeadRecord({ leadId, onBack, onChanged }: { leadId: string; onBack: () 
                     <dd><span className={`badge ${stageBadge(lead.status)}`}>{t(`stage.${lead.status}`)}</span></dd>
                     <dt>{t('detail.nextStep')}</dt>
                     <dd>
-                      {lead.next_step_label ?? t('leads.noNextStep')}
-                      {lead.next_step_at ? <div className="muted" style={{ fontWeight: 400 }}>{fmtDateTime(lead.next_step_at)}</div> : null}
+                      {editingNext ? (
+                        <form className="nextform" onSubmit={saveNext}>
+                          <input
+                            value={nextLabel}
+                            onChange={(e) => setNextLabel(e.target.value)}
+                            placeholder={t('record.nextStepPh')}
+                            aria-label={t('record.nextStepLabel')}
+                          />
+                          <input
+                            type="datetime-local"
+                            value={nextAt}
+                            onChange={(e) => setNextAt(e.target.value)}
+                            aria-label={t('record.nextStepWhen')}
+                          />
+                          <div className="row">
+                            <button type="submit" className="btn primary sm" disabled={nextBusy}>{t('record.nextStepSave')}</button>
+                            <button type="button" className="btn sm" onClick={clearNext} disabled={nextBusy}>{t('record.nextStepClear')}</button>
+                            <button type="button" className="btn sm" onClick={() => setEditingNext(false)} disabled={nextBusy}>{t('contact.cancel')}</button>
+                          </div>
+                          {nextError && <span className="err">{t('record.nextStepError')}</span>}
+                        </form>
+                      ) : (
+                        <>
+                          {lead.next_step_label ?? t('leads.noNextStep')}
+                          {lead.next_step_at ? <div className="muted" style={{ fontWeight: 400 }}>{fmtDateTime(lead.next_step_at)}</div> : null}
+                          <button type="button" className="linkbtn" onClick={startNextEdit}>{t('record.nextStepEdit')}</button>
+                        </>
+                      )}
                     </dd>
                     {lead.owner_name && (
                       <>
@@ -543,7 +851,7 @@ function LeadRecord({ leadId, onBack, onChanged }: { leadId: string; onBack: () 
               )}
             </div>
 
-            <aside className="record-side">
+            <aside className="record-side stack">
               <section className="panel notescard" aria-label={t('record.notes')}>
                 <div className="notehead">
                   <h3>{t('record.notes')}</h3>
@@ -578,8 +886,86 @@ function LeadRecord({ leadId, onBack, onChanged }: { leadId: string; onBack: () 
                   </div>
                 )}
               </section>
+
+              <section className="panel referralscard" aria-label={t('referral.title')}>
+                <div className="notehead">
+                  <h3>{t('referral.title')}</h3>
+                  <span className="notecount">{referrals.length}</span>
+                </div>
+                <div className="refbody">
+                  <p className="helper">{t('referral.subtitle')}</p>
+                  {referrals.length > 0 && (
+                    <div className="reflist">
+                      {referrals.map((r) => (
+                        <button type="button" key={r.lead_id} className="refitem" onClick={() => onOpenLead(r.lead_id)}>
+                          <div>
+                            <b>{r.first_name} {r.last_name}</b>
+                            <span>{r.phone_e164 ?? r.email ?? ''}</span>
+                          </div>
+                          {r.status && <span className={`badge ${stageBadge(r.status)}`}>{t(`stage.${r.status}`)}</span>}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {!refOpen ? (
+                    <button type="button" className="btn amber sm" onClick={() => { setRefError(null); setRefOpen(true); }}>
+                      + {t('referral.add').replace('{n}', String(referrals.length + 1))}
+                    </button>
+                  ) : (
+                    <form className="refform" onSubmit={saveReferral}>
+                      {refError && <div className="form-error" role="alert">{refError}</div>}
+                      <div className="grid2">
+                        <div className="field">
+                          <span>{t('referral.firstName')} *</span>
+                          <input value={refFirst} onChange={(e) => setRefFirst(e.target.value)} required />
+                        </div>
+                        <div className="field">
+                          <span>{t('referral.lastName')} *</span>
+                          <input value={refLast} onChange={(e) => setRefLast(e.target.value)} required />
+                        </div>
+                      </div>
+                      <div className="field">
+                        <span>{t('referral.phone')}</span>
+                        <input value={refPhone} onChange={(e) => setRefPhone(e.target.value)} placeholder="(813) 555-0100" />
+                      </div>
+                      <div className="field">
+                        <span>{t('referral.email')}</span>
+                        <input type="email" value={refEmail} onChange={(e) => setRefEmail(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <span>{t('referral.notes')}</span>
+                        <input value={refNotes} onChange={(e) => setRefNotes(e.target.value)} placeholder={t('referral.notesPh')} />
+                      </div>
+                      <label className="check">
+                        <input type="checkbox" checked={refConsent} onChange={(e) => setRefConsent(e.target.checked)} />
+                        <span>{t('referral.consent')}</span>
+                      </label>
+                      <div className="row" style={{ display: 'flex', gap: 8 }}>
+                        <button type="submit" className="btn primary sm" disabled={refBusy}>
+                          {refBusy ? t('referral.saving') : t('referral.save')}
+                        </button>
+                        <button type="button" className="btn sm" onClick={() => setRefOpen(false)} disabled={refBusy}>
+                          {t('contact.cancel')}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              </section>
             </aside>
           </div>
+
+          <MessageComposerModal
+            open={textOpen}
+            channel="sms"
+            targets={[{ id: lead.id, name: `${lead.first_name} ${lead.last_name}` }]}
+            initialBody={textBody}
+            onClose={() => setTextOpen(false)}
+            onDone={() => {
+              setLocalRefresh((r) => r + 1);
+              onChanged();
+            }}
+          />
         </>
       )}
     </>

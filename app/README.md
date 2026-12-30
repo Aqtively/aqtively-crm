@@ -19,7 +19,7 @@ It now covers leads, consent and attribution, bookings, inbox and web chat, call
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 84 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion), and CSV lead import (quoted cells, residential and business rows, duplicate skip, row errors, fatal file errors).
+- **Tests:** 89 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion), CSV lead import (quoted cells, residential and business rows, duplicate skip, row errors, fatal file errors, batched writes), stage and next-step editing, referrals, and texts and voice drops (consent and DNC checks, queue, worker claim and complete, claim-time consent re-check).
 
 ## Phase 2: communications and AI
 
@@ -108,6 +108,35 @@ The CRM keeps mailboxes, the warm-up ramp, campaigns, the send queue and the sup
 - **Tables:** `email_settings`, `email_mailboxes`, `email_campaigns`, `email_jobs` (migration `011_email.sql`).
 - **Deliverability:** before real sending, set SPF, DKIM and DMARC on your domain. Send small volumes at first, and keep spam complaints under 0.10% (never above 0.30%).
 
+## Phase 8: stage and next step, referrals, texts and voice drops
+
+### Batched CSV import
+- The import writes in batches of 50 rows (`IMPORT_BATCH_SIZE`), each batch in one database transaction, with a savepoint per row. A large file makes fewer round trips to Turso and does not time out. A bad row rolls back alone; good rows in the same batch still import.
+
+### Stage and next step on the lead record
+- On the lead record, the **stage** pill in the header is a drop-down: pick a new stage to move the lead forward. Each change adds a `stage_change` activity and an audit entry.
+- **Next step** shows the task and when it is due. Click **Edit** to change the text or the date and time, **Save** to keep it, or **Clear** to remove it.
+- **Endpoint:** `PATCH /api/leads/:id` (`{ stage?, next_step?, next_step_at? }`). Send `next_step: null` or `next_step_at: null` to clear.
+
+### Referrals (one at a time)
+- On every lead record, the **Referrals** panel on the right has one form: first name, last name, phone, email, note, and an optional consent box. **Add referral 1** creates a new lead, links it to this lead (`leads.referred_by_lead_id`), sets its source to `referral` (or `manual` if no referral source exists), and logs `Referral added: {name}` on the referrer. The next form shows **Add referral 2**, and so on, one at a time.
+- The consent box is off by default. When ticked, the new lead gets granted call and SMS consent records.
+- An existing phone or email is not duplicated: the route returns `409 already_a_lead`.
+- Open a referral lead to see a violet banner: **Referral · Referred by {name} · Open {name}**. The list shows a **Referral** badge.
+- **Text** on a referral lead opens the composer with an intro that names both people: "Hi {first}, this is {me}. {referrer} suggested I reach out about life insurance options that can protect your family. Is now a good time to chat?"
+- **Endpoint:** `POST /api/leads/:id/referrals` (`{ first_name, last_name, phone?, email?, notes?, consent? }`). Table change: migration `013_referrals.sql`.
+
+### Texts (SMS) and voice drops (bulk and single)
+- On the Leads page, tick leads (or the header box for all). The bulk bar shows **Text selected** and **Voice drop selected**. On a lead record, **Text** sends one text. The same dialog opens for both.
+- The CRM only queues jobs (`message_campaigns`, `message_jobs`). A small Node worker (`app/worker/message_worker.mjs`) sends them with Twilio: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, optional `VOICE_NAME` and `VOICE_LANG`. No SDK: it uses `fetch`.
+- **Consent and DNC:** a text needs a granted `sms` consent on the lead. A voice drop needs a granted `call` consent. A voice drop also skips leads in a closed stage (`lost`, `paid`, `application_submitted`, `underwriting`, `approved`, `issued`). Both skip leads marked Do Not Contact, leads with `dnc = 1` (the DNC list), leads with no phone, phones on the suppression list, and leads already in the queue. Consent is checked again when the worker claims the job: if consent was revoked, the job is `canceled`. The dialog lists each skipped lead with the reason.
+- **Limits:** text up to 1600 characters, voice drop up to 1000 characters (`422 body_too_long`). A claimed job with no result after 10 minutes goes back to the queue; after 3 tries it fails.
+- **Setup:** set `MESSAGE_WORKER_TOKEN` on the CRM. On the worker machine set `CRM_URL`, `CRM_MESSAGE_WORKER_TOKEN` (same value) and the Twilio variables, then run `node worker/message_worker.mjs`. Without `MESSAGE_WORKER_TOKEN` the status shows "No message worker is connected yet" and the worker routes return `503 messages_not_configured`.
+- **Owner routes (login):** `GET /api/messages/status`, `POST /api/messages/campaigns` (`{ channel: "sms" | "voice_drop", body, lead_ids }`).
+- **Worker routes (`x-message-token`):** `POST /api/messages/worker/claim` (`{ worker_id }`), `POST /api/messages/worker/jobs/:id/complete` (`{ ok, error? }`).
+- **Tables:** `message_campaigns`, `message_jobs` (migration `012_messages.sql`).
+- **Delivered activity:** when a text or voice drop completes, the lead timeline gets a `sms` or `call` activity.
+
 ## Quick start (this workspace)
 
 Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.
@@ -127,7 +156,7 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `npm test` | Runs the 67 integration tests against a temporary local libSQL file |
+| `npm test` | Runs the 89 integration tests against a temporary local libSQL file |
 | `npm run db:reset` | Drops the local tables and data, runs migrations and seeds again |
 | `npm run db:turso` | Creates the schema in your Turso database (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) |
 | `npm run db:copy` | Copies local data (leads, branding, bookings, users) to Turso |
@@ -311,6 +340,12 @@ All active API keys work for bookings. No provider allow-list or plan check exis
 | POST | `/api/email/worker/claim` | Email worker: claim the next warm-up or blast job (`x-email-token`) |
 | POST | `/api/email/worker/jobs/:id/complete` | Email worker: report a sent or failed job (`x-email-token`) |
 | POST | `/api/email/events` | Email worker/webhook: bounce, complaint or unsubscribe (`x-email-token`) |
+| PATCH | `/api/leads/:id` | Move a lead to a new stage and edit or clear its next step |
+| POST | `/api/leads/:id/referrals` | Add one referral from this lead as a new linked lead |
+| GET | `/api/messages/status` | Message worker status and channel limits |
+| POST | `/api/messages/campaigns` | Queue a text or voice drop for one or more leads |
+| POST | `/api/messages/worker/claim` | Message worker: claim the next queued text or voice drop (`x-message-token`) |
+| POST | `/api/messages/worker/jobs/:id/complete` | Message worker: report a sent or failed job (`x-message-token`) |
 | GET | `/api/dashboard` | Counts, stages, source mix |
 | GET | `/api/meta` | States, stages, products |
 | GET | `/api/health` | Health check |
@@ -366,4 +401,4 @@ app/
 
 ## Next phase (not built)
 
-Email (Microsoft 365 Graph), SMS/WhatsApp adapters, browser softphone (WebRTC + Asterisk/FreeSWITCH), call recording and voicemail, services for applications/policies/commissions, tasks and reminders, full export, teams and permissions beyond owner/admin, multi-tenant login selector, two-way calendar sync, national Do Not Call screening, and the phone agent server that runs the inbound and outbound calls.
+Email (Microsoft 365 Graph), two-way SMS inbox and WhatsApp adapters, browser softphone (WebRTC + Asterisk/FreeSWITCH), call recording and voicemail, services for applications/policies/commissions, tasks and reminders, full export, teams and permissions beyond owner/admin, multi-tenant login selector, two-way calendar sync, national Do Not Call screening, and the phone agent server that runs the inbound and outbound calls.

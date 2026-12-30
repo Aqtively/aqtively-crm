@@ -1,4 +1,5 @@
 import type { Db } from './db.js';
+import { DomainError } from './errors.js';
 import { isEmail, normalizeEmail, normalizePhone, normalizeState } from './normalize.js';
 import { PRODUCTS, US_STATES } from './constants.js';
 import { leadInputSchema, type LeadInput } from './schemas.js';
@@ -14,6 +15,8 @@ import { addNote, createLead } from './leads.js';
  */
 
 export const MAX_IMPORT_ROWS = 1000;
+// Rows per write transaction. A big file makes a few round trips to Turso instead of one per row.
+export const IMPORT_BATCH_SIZE = 50;
 
 const STATE_BY_NAME = new Map(US_STATES.map((s) => [s.name.toLowerCase(), s.code]));
 
@@ -319,4 +322,38 @@ export async function runLeadImportRow(
   });
   if (row.notes) await addNote(client, tenantId, created.leadId, row.notes, opts.userId, opts.ip ?? null);
   return { row: row.row, name: row.name, status: 'imported', lead_id: created.leadId };
+}
+
+/**
+ * Run a batch of rows inside one tenant transaction.
+ * Uses a savepoint per row, so one bad row rolls back only that row and the rest of
+ * the batch commits. A batch keeps Turso round trips low for big files.
+ */
+export async function runLeadImportBatch(
+  client: Db,
+  tenantId: string,
+  rows: PreparedImportRow[],
+  opts: { userId: string; ip?: string | null },
+): Promise<ImportRowOutcome[]> {
+  const outcomes: ImportRowOutcome[] = [];
+  for (const row of rows) {
+    if (row.error || !row.input) {
+      outcomes.push({ row: row.row, name: row.name, status: 'failed', code: row.error ?? 'invalid_row' });
+      continue;
+    }
+    await client.query('savepoint import_row');
+    try {
+      outcomes.push(await runLeadImportRow(client, tenantId, row, opts));
+      await client.query('release savepoint import_row');
+    } catch (e) {
+      await client.query('rollback to savepoint import_row');
+      await client.query('release savepoint import_row');
+      if (e instanceof DomainError) {
+        outcomes.push({ row: row.row, name: row.name, status: 'failed', code: e.code });
+      } else {
+        throw e;
+      }
+    }
+  }
+  return outcomes;
 }

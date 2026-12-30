@@ -15,11 +15,15 @@ import {
 import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
   dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema,
   contactUpdateSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
-  emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema } from './schemas.js';
-import { prepareLeadImport, runLeadImportRow, type ImportRowOutcome } from './leadImport.js';
+  emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
+  leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema } from './schemas.js';
+import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
-  addNote, createLead, getDashboard, getLeadDetail, listLeads,
+  addNote, createLead, createReferral, getDashboard, getLeadDetail, listLeads, updateLead,
 } from './leads.js';
+import {
+  claimMessageJob, completeMessageJob, createMessageCampaign, getMessageStatus, messageWorkerAuthorized,
+} from './messages.js';
 import { getBranding, updateBranding } from './branding.js';
 import { getLeadBookings, ingestBooking, listBookings } from './bookings.js';
 import { agentReply, getConversation, listConversations, startChat, visitorMessages, visitorSend } from './inbox.js';
@@ -1258,25 +1262,14 @@ export async function buildApp(): Promise<FastifyInstance> {
     const prepared = prepareLeadImport(parsed.data.csv, validSources, defaultSourceKey);
     if (prepared.fatal) return reply.code(422).send({ error: prepared.fatal });
 
+    // Batched writes: one transaction per 50 rows, with a savepoint per row.
     const results: ImportRowOutcome[] = [];
-    for (const row of prepared.rows) {
-      if (row.error || !row.input) {
-        results.push({ row: row.row, name: row.name, status: 'failed', code: row.error ?? 'invalid_row' });
-        continue;
-      }
-      try {
-        results.push(
-          await withTenant(config.tenantId, (c) =>
-            runLeadImportRow(c, config.tenantId, row, { userId: user.id, ip: req.ip }),
-          ),
-        );
-      } catch (e) {
-        if (e instanceof DomainError) {
-          results.push({ row: row.row, name: row.name, status: 'failed', code: e.code });
-        } else {
-          throw e;
-        }
-      }
+    for (let i = 0; i < prepared.rows.length; i += IMPORT_BATCH_SIZE) {
+      const batch = prepared.rows.slice(i, i + IMPORT_BATCH_SIZE);
+      const batchResults = await withTenant(config.tenantId, (c) =>
+        runLeadImportBatch(c, config.tenantId, batch, { userId: user.id, ip: req.ip }),
+      );
+      results.push(...batchResults);
     }
     const imported = results.filter((r) => r.status === 'imported').length;
     const skipped = results.filter((r) => r.status === 'skipped').length;
@@ -1292,6 +1285,103 @@ export async function buildApp(): Promise<FastifyInstance> {
     const detail = await withTenant(config.tenantId, (c) => getLeadDetail(c, id, config.tenantId));
     if (!detail) return reply.code(404).send({ error: 'not_found' });
     return detail;
+  });
+
+  // Move a lead to a new stage and/or set its next step.
+  app.patch('/api/leads/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = leadUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => updateLead(c, config.tenantId, id, parsed.data, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Add one referral to a lead. The referral becomes a new lead linked to this one.
+  app.post('/api/leads/:id/referrals', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = referralCreateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const referral = await withTenant(config.tenantId, (c) =>
+        createReferral(
+          c, config.tenantId, id, parsed.data, user.id, req.ip,
+          typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        ),
+      );
+      return reply.code(201).send({ referral });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- Phase 8: texts (SMS) and voice drops ----------
+  app.get('/api/messages/status', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => getMessageStatus(c, config.tenantId));
+  });
+
+  app.post('/api/messages/campaigns', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = messageCampaignSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) =>
+        createMessageCampaign(c, config.tenantId, parsed.data, user.id, req.ip),
+      );
+      return reply.code(201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Worker routes (x-message-token), no user login.
+  const messageGate = (req: FastifyRequest, reply: FastifyReply): boolean => {
+    const header = req.headers['x-message-token'];
+    const token = typeof header === 'string' && header.trim() ? header.trim() : null;
+    if (!process.env.MESSAGE_WORKER_TOKEN?.trim()) {
+      reply.code(503).send({ error: 'messages_not_configured' });
+      return false;
+    }
+    if (!messageWorkerAuthorized(token)) {
+      reply.code(401).send({ error: 'message_worker_unauthorized' });
+      return false;
+    }
+    return true;
+  };
+
+  app.post('/api/messages/worker/claim', async (req, reply) => {
+    if (!messageGate(req, reply)) return;
+    const parsed = messageWorkerClaimSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    return withTenant(config.tenantId, (c) => claimMessageJob(c, config.tenantId, parsed.data.worker_id || 'worker'));
+  });
+
+  app.post('/api/messages/worker/jobs/:id/complete', async (req, reply) => {
+    if (!messageGate(req, reply)) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = messageWorkerCompleteSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => completeMessageJob(c, config.tenantId, id, parsed.data));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
   });
 
   app.post('/api/leads/:id/activities', async (req, reply) => {

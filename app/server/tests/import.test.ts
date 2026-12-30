@@ -5,7 +5,7 @@ import { buildApp } from '../src/app.js';
 import { client, db, closeDb } from '../src/db.js';
 import { dropAll, runMigrations } from '../src/migrate.js';
 import { hashPassword } from '../src/auth.js';
-import { MAX_IMPORT_ROWS, parseCsv } from '../src/leadImport.js';
+import { IMPORT_BATCH_SIZE, MAX_IMPORT_ROWS, parseCsv } from '../src/leadImport.js';
 
 const TENANT_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const OWNER_EMAIL = 'owner@test.local';
@@ -155,5 +155,23 @@ describe('CSV lead import', () => {
     const tooMany = await importCsv(many.join('\n'));
     expect(tooMany.statusCode).toBe(422);
     expect(tooMany.json().error).toBe('too_many_rows');
+  });
+
+  it('imports across write batches: rows past the batch boundary commit, bad rows fail alone', async () => {
+    const lines = ['first_name,last_name,email,phone'];
+    for (let i = 0; i < IMPORT_BATCH_SIZE + 5; i += 1) {
+      if (i === 3 || i === IMPORT_BATCH_SIZE + 1) lines.push(`Bad${i},Row${i},not-an-email,`);
+      else lines.push(`Batch${i},Lead${i},batch${i}@example.com,(813) 555-${String(2000 + i).padStart(4, '0')}`);
+    }
+    const res = await importCsv(lines.join('\n'));
+    expect(res.statusCode, JSON.stringify(res.json()).slice(0, 400)).toBe(201);
+    const body = res.json();
+    expect(body).toMatchObject({ total: IMPORT_BATCH_SIZE + 5, imported: IMPORT_BATCH_SIZE + 3, skipped: 0, failed: 2 });
+    expect(body.results.filter((r: { status: string }) => r.status === 'failed').map((r: { row: number }) => r.row)).toEqual([5, IMPORT_BATCH_SIZE + 3]);
+    const leads = (await app.inject({ method: 'GET', url: '/api/leads', headers: { cookie } })).json().leads;
+    expect(leads).toHaveLength(IMPORT_BATCH_SIZE + 3);
+    // A lead from each batch is in the database.
+    expect(leads.some((l: { first_name: string }) => l.first_name === 'Batch0')).toBe(true);
+    expect(leads.some((l: { first_name: string }) => l.first_name === `Batch${IMPORT_BATCH_SIZE + 4}`)).toBe(true);
   });
 });
