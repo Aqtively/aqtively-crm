@@ -145,6 +145,8 @@ export interface LeadHousehold {
 }
 
 export interface LeadContactPayload {
+  first_name?: string;
+  last_name?: string;
   contact_type?: 'residential' | 'business';
   company_name?: string | null;
   job_title?: string | null;

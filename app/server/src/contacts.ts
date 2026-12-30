@@ -130,7 +130,7 @@ export async function applyContactProfile(
   client: Db,
   tenantId: string,
   personId: string,
-  input: ContactProfileInput,
+  input: ContactProfileInput | ContactUpdateInput,
   replace: boolean,
 ): Promise<void> {
   const res = await client.query(
@@ -140,13 +140,16 @@ export async function applyContactProfile(
   const cur = res.rows[0] as PersonContactRow | undefined;
   if (!cur) return;
 
+  const edit = input as ContactUpdateInput;
+  const nextFirst = replace && edit.first_name !== undefined ? str(edit.first_name) ?? cur.first_name : cur.first_name;
+  const nextLast = replace && edit.last_name !== undefined ? str(edit.last_name) ?? cur.last_name : cur.last_name;
   const type = input.contact_type ?? cur.contact_type ?? 'residential';
   const phoneType = input.phone_type ?? cur.phone_type ?? 'mobile';
   const dnc = input.dnc === true ? 1 : replace && input.dnc === false ? 0 : cur.dnc ?? 0;
   const address = addressFields(input);
   const hasAddress = Boolean(address.address_line1 || address.city || address.state || address.zip);
   const companyName = str(input.company_name);
-  const fullName = `${cur.first_name} ${cur.last_name}`.trim();
+  const fullName = `${nextFirst} ${nextLast}`.trim();
 
   let companyId = cur.company_id;
   let householdId = cur.household_id;
@@ -165,10 +168,20 @@ export async function applyContactProfile(
             household_id = $5,
             company_id = $6,
             job_title = coalesce($7, job_title),
+            first_name = $9,
+            last_name = $10,
             version = version + 1
       where id = $1 and tenant_id = $8`,
-    [personId, type, phoneType, dnc, householdId, companyId, str(input.job_title), tenantId],
+    [personId, type, phoneType, dnc, householdId, companyId, str(input.job_title), tenantId, nextFirst, nextLast],
   );
+  // Keep the household label in step with the contact name when this person named it.
+  const oldFullName = `${cur.first_name} ${cur.last_name}`.trim();
+  if (replace && householdId && cur.household_id === householdId && fullName !== oldFullName) {
+    await client.query(
+      'update households set name = $3 where id = $1 and tenant_id = $2 and name = $4',
+      [householdId, tenantId, fullName, oldFullName],
+    );
+  }
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -194,6 +207,11 @@ export async function updateLeadContact(
   const cur = curRes.rows[0] as { contact_type: string; company_id: string | null } | undefined;
   if (!cur) throw new DomainError('not_found', 404, 'Lead not found.');
 
+  const nextFirst = input.first_name === undefined ? null : str(input.first_name);
+  const nextLast = input.last_name === undefined ? null : str(input.last_name);
+  if ((input.first_name !== undefined && !nextFirst) || (input.last_name !== undefined && !nextLast)) {
+    throw new DomainError('name_required', 422, 'First name and last name are required.');
+  }
   const nextType = (input.contact_type ?? cur.contact_type) as 'residential' | 'business';
   let companyName = str(input.company_name);
   if (nextType === 'business' && !companyName && !cur.company_id) {
@@ -213,6 +231,8 @@ export async function updateLeadContact(
     tenantId,
     personId,
     {
+      first_name: nextFirst ?? undefined,
+      last_name: nextLast ?? undefined,
       contact_type: nextType,
       company_name: companyName,
       job_title: str(input.job_title),
@@ -231,7 +251,7 @@ export async function updateLeadContact(
      values ($1, 'user', $2, 'lead.contact_updated', 'lead', $3, $4, $5)`,
     [
       tenantId, userId, leadId,
-      JSON.stringify({ contact_type: nextType, company_name: companyName, phone_type: input.phone_type ?? null, dnc: input.dnc ?? null }),
+      JSON.stringify({ first_name: nextFirst, last_name: nextLast, contact_type: nextType, company_name: companyName, phone_type: input.phone_type ?? null, dnc: input.dnc ?? null }),
       ip ?? null,
     ],
   );

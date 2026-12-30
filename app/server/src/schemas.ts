@@ -310,6 +310,8 @@ export const voiceBookSchema = z.object({
 export type VoiceBookInput = z.infer<typeof voiceBookSchema>;
 
 export const contactUpdateSchema = z.object({
+  first_name: optionalText(120),
+  last_name: optionalText(120),
   contact_type: z.enum(CONTACT_TYPES).optional(),
   company_name: optionalText(160),
   job_title: optionalText(120),

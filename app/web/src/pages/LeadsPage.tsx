@@ -100,10 +100,12 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [rowDelete, setRowDelete] = useState<{ id: string; name: string } | null>(null);
   const [dialer, setDialer] = useState<DialProvider>(() => getDialProvider());
+  const [dialConfigured, setDialConfigured] = useState<boolean | null>(null);
   const [sort, setSort] = useState<LeadSort>('score');
   const [langFilter, setLangFilter] = useState<'all' | 'en' | 'es'>('all');
   const [queue, setQueue] = useState({ active: false, paused: false, finished: false });
   const pendingAdvanceRef = useRef(false);
+  const queueTimerRef = useRef<number | null>(null);
   const now = useNow();
 
   // A new search always returns to the lead list.
@@ -115,6 +117,10 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   useEffect(() => {
     setSelected(new Set());
     pendingAdvanceRef.current = false;
+    if (queueTimerRef.current !== null) {
+      window.clearTimeout(queueTimerRef.current);
+      queueTimerRef.current = null;
+    }
     setQueue((q) => (q.active ? { active: false, paused: false, finished: false } : q));
   }, [tab, query, sort, langFilter]);
 
@@ -144,6 +150,32 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
       cancel = true;
     };
   }, [tab, query, sort, langFilter, refresh]);
+
+  useEffect(() => () => {
+    if (queueTimerRef.current !== null) window.clearTimeout(queueTimerRef.current);
+  }, []);
+
+  // Check whether the server can place CRM calls. If My iPhone was saved but
+  // Twilio is not set up, use Google Voice so click-to-dial still works.
+  useEffect(() => {
+    let cancel = false;
+    api
+      .dialSettings()
+      .then((s) => {
+        if (cancel) return;
+        setDialConfigured(s.configured);
+        if (!s.configured && getDialProvider() === 'my_iphone') {
+          setDialer('google_voice');
+          setDialProvider('google_voice');
+        }
+      })
+      .catch(() => {
+        if (!cancel) setDialConfigured(null);
+      });
+    return () => {
+      cancel = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancel = false;
@@ -202,9 +234,17 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   const queueIndex = openId ? callableLeads.findIndex((l) => l.id === openId) : -1;
   const queueLead = queueIndex >= 0 ? callableLeads[queueIndex] : null;
 
+  function cancelQueueTimer() {
+    if (queueTimerRef.current !== null) {
+      window.clearTimeout(queueTimerRef.current);
+      queueTimerRef.current = null;
+    }
+  }
+
   function startQueue(startId?: string | null) {
     if (callableLeads.length === 0) return;
     const target = startId && callableLeads.some((l) => l.id === startId) ? startId : callableLeads[0].id;
+    cancelQueueTimer();
     pendingAdvanceRef.current = false;
     setQueue({ active: true, paused: false, finished: false });
     setOpenId(target);
@@ -213,6 +253,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   function moveToNextLead(fromId: string | null) {
     const idx = fromId ? callableLeads.findIndex((l) => l.id === fromId) : -1;
     const next = idx >= 0 ? callableLeads[idx + 1] : callableLeads[0];
+    cancelQueueTimer();
     pendingAdvanceRef.current = false;
     if (!next) {
       setQueue((q) => ({ ...q, paused: false, finished: true }));
@@ -223,12 +264,14 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   }
 
   function pauseQueue() {
+    cancelQueueTimer();
     setQueue((q) => ({ ...q, paused: true }));
   }
 
   function resumeQueue() {
     const shouldAdvance = pendingAdvanceRef.current;
     pendingAdvanceRef.current = false;
+    cancelQueueTimer();
     setQueue((q) => ({ ...q, paused: false, finished: false }));
     if (!shouldAdvance) return;
     const idx = openId ? callableLeads.findIndex((l) => l.id === openId) : -1;
@@ -238,11 +281,13 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   }
 
   function stopQueue() {
+    cancelQueueTimer();
     pendingAdvanceRef.current = false;
     setQueue({ active: false, paused: false, finished: false });
   }
 
   // After a call starts, jump to the next callable lead. Paused: wait for Resume.
+  // The small delay lets the browser open the dial link before the page changes.
   useEffect(() => {
     function onDialed(ev: Event) {
       if (!queue.active || queue.finished) return;
@@ -255,11 +300,15 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
         return;
       }
       const next = callableLeads[idx + 1];
+      cancelQueueTimer();
       if (!next) {
         setQueue((q) => ({ ...q, paused: false, finished: true }));
         return;
       }
-      setOpenId(next.id);
+      queueTimerRef.current = window.setTimeout(() => {
+        queueTimerRef.current = null;
+        setOpenId(next.id);
+      }, 250);
     }
     window.addEventListener(LEAD_DIALED_EVENT, onDialed);
     return () => window.removeEventListener(LEAD_DIALED_EVENT, onDialed);
@@ -325,6 +374,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
           onChanged={() => setRefresh((r) => r + 1)}
           onStartQueue={() => startQueue(openId)}
           queueActive={queue.active}
+          dialProvider={dialer}
         />
       </>
     );
@@ -404,7 +454,9 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
               }}
             >
               {DIAL_PROVIDERS.map((p) => (
-                <option key={p.id} value={p.id}>{t(`dial.provider.${p.id}`)}</option>
+                <option key={p.id} value={p.id} disabled={p.id === 'my_iphone' && dialConfigured === false}>
+                  {t(`dial.provider.${p.id}`)}{p.id === 'my_iphone' && dialConfigured === false ? ` (${t('dial.provider.notSetUp')})` : ''}
+                </option>
               ))}
             </select>
           </label>
@@ -422,6 +474,10 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
             </select>
           </label>
         </div>
+
+        {dialConfigured === false && (
+          <div className="dialnotice" role="status">{t('dial.notConfiguredShort')}</div>
+        )}
 
         {selected.size > 0 && (
           <div className="bulkbar">
@@ -663,6 +719,7 @@ function LeadRecord({
   onChanged,
   onStartQueue,
   queueActive,
+  dialProvider,
 }: {
   leadId: string;
   canDelete: boolean;
@@ -671,6 +728,7 @@ function LeadRecord({
   onChanged: () => void;
   onStartQueue?: () => void;
   queueActive?: boolean;
+  dialProvider: DialProvider;
 }) {
   const { t } = useI18n();
   const { fmtDateTime } = useDateFmt();
@@ -1095,6 +1153,7 @@ function LeadRecord({
                           dnc={Boolean(lead.do_not_contact || lead.dnc)}
                           windowLead={lead}
                           now={now}
+                          provider={dialProvider}
                         />
                       ) : (
                         <span className="muted">{t('leads.noPhone')}</span>
@@ -1655,6 +1714,8 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
   const initialAddr = initialType === 'business' ? company : household;
 
   const [open, setOpen] = useState(false);
+  const [firstName, setFirstName] = useState(lead?.first_name ?? '');
+  const [lastName, setLastName] = useState(lead?.last_name ?? '');
   const [contactType, setContactType] = useState<'residential' | 'business'>(initialType);
   const [companyName, setCompanyName] = useState(company?.name ?? '');
   const [jobTitle, setJobTitle] = useState(lead?.job_title ?? '');
@@ -1676,6 +1737,8 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
     setError(null);
     try {
       const payload: LeadContactPayload = {
+        first_name: firstName.trim(),
+        last_name: lastName.trim(),
         contact_type: contactType,
         company_name: contactType === 'business' ? companyName.trim() : null,
         job_title: jobTitle.trim() || null,
@@ -1691,7 +1754,13 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
       onSaved();
     } catch (err) {
       const code = (err as { code?: string }).code;
-      setError(code === 'company_required' ? t('contact.companyRequired') : t('contact.error'));
+      setError(
+        code === 'company_required'
+          ? t('contact.companyRequired')
+          : code === 'name_required'
+            ? t('contact.nameRequired')
+            : t('contact.error'),
+      );
     } finally {
       setBusy(false);
     }
@@ -1707,6 +1776,16 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
 
   return (
     <form className="contact-edit" onSubmit={save}>
+      <div className="grid2">
+        <div className="field">
+          <span>{t('contact.firstName')}</span>
+          <input value={firstName} onChange={(e) => setFirstName(e.target.value)} required />
+        </div>
+        <div className="field">
+          <span>{t('contact.lastName')}</span>
+          <input value={lastName} onChange={(e) => setLastName(e.target.value)} required />
+        </div>
+      </div>
       <div className="field">
         <span>{t('contact.type')}</span>
         <select value={contactType} onChange={(e) => setContactType(e.target.value as 'residential' | 'business')}>
@@ -1758,7 +1837,11 @@ function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null;
       </label>
       {error && <div className="err" style={{ marginBottom: 8 }}>{error}</div>}
       <div style={{ display: 'flex', gap: 8 }}>
-        <button type="submit" className="btn primary sm" disabled={busy || (contactType === 'business' && !companyName.trim())}>
+        <button
+          type="submit"
+          className="btn primary sm"
+          disabled={busy || !firstName.trim() || !lastName.trim() || (contactType === 'business' && !companyName.trim())}
+        >
           {busy ? t('contact.saving') : t('contact.save')}
         </button>
         <button type="button" className="btn sm" disabled={busy} onClick={() => setOpen(false)}>{t('contact.cancel')}</button>

@@ -238,6 +238,13 @@ start does not move the queue.
 The queue lives in the browser page. It does not start calls by itself and does
 not change any server data.
 
+## Phase 21: edit contact names and click-to-dial fallback
+
+- **Edit contact:** the lead record contact editor now has **First name** and **Last name** fields at the top, next to contact type, address, phone type and DNC. Both are required. Saving updates the person name on the lead list and the lead record. `PATCH /api/leads/:id/contact` accepts `first_name` and `last_name`; an empty name returns 422 `name_required`.
+- **Click to dial when Twilio is missing:** the Leads page checks `GET /api/dial/settings`. If My iPhone (CRM call) is saved in the browser but the server has no Twilio keys, the page switches to Google Voice, marks My iPhone as **not set up** in the Dial from picker, and shows a notice. My iPhone calls need `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` and `TWILIO_PHONE_NUMBER` in the Render service environment, plus the agent's iPhone number in Settings.
+- **Dial queue delay:** after a dial link click, the queue opens the next record 250 ms later so the browser can open the dial link with the current lead's number first.
+- **Lead record provider:** the phone link in the lead record now uses the same Dial from provider as the list.
+
 ## Quick start (this workspace)
 
 Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.

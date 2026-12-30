@@ -107,13 +107,14 @@ describe('residential and business contacts', () => {
     const toBusiness = await app.inject({
       method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie },
       payload: {
+        first_name: 'Jonathan', last_name: 'Smith-Jones',
         contact_type: 'business', company_name: 'Smith & Sons HVAC', job_title: 'Partner', phone_type: 'work',
         address_line1: '88 Industrial Way', city: 'Miami', state: 'FL', zip: '33101', dnc: true,
       },
     });
     expect(toBusiness.statusCode).toBe(200);
     const detail = (await app.inject({ method: 'GET', url: `/api/leads/${leadId}`, headers: { cookie } })).json();
-    expect(detail.lead).toMatchObject({ contact_type: 'business', job_title: 'Partner', phone_type: 'work', dnc: true });
+    expect(detail.lead).toMatchObject({ first_name: 'Jonathan', last_name: 'Smith-Jones', contact_type: 'business', job_title: 'Partner', phone_type: 'work', dnc: true });
     expect(detail.company).toMatchObject({ name: 'Smith & Sons HVAC', address_line1: '88 Industrial Way' });
 
     // Back to residential with a home address; the company link stays on record.
@@ -126,6 +127,21 @@ describe('residential and business contacts', () => {
     expect(after.lead).toMatchObject({ contact_type: 'residential', dnc: false });
     expect(after.household).toMatchObject({ address_line1: '12 Palm Ave', city: 'Miami' });
     expect(after.company).toMatchObject({ name: 'Smith & Sons HVAC' });
+
+    // Names can be edited too, and an empty name is rejected.
+    const rename = await app.inject({
+      method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie },
+      payload: { first_name: 'Jane', last_name: 'Doe', address_line1: '12 Palm Ave', city: 'Miami', state: 'FL', zip: '33102' },
+    });
+    expect(rename.statusCode).toBe(200);
+    const renamed = (await app.inject({ method: 'GET', url: `/api/leads/${leadId}`, headers: { cookie } })).json();
+    expect(renamed.lead).toMatchObject({ first_name: 'Jane', last_name: 'Doe' });
+    const blank = await app.inject({
+      method: 'PATCH', url: `/api/leads/${leadId}/contact`, headers: { cookie },
+      payload: { first_name: '   ', last_name: 'Doe' },
+    });
+    expect(blank.statusCode).toBe(422);
+    expect(blank.json().error).toBe('name_required');
   });
 
   it('keeps a DNC lead out of the call list and the dialer queue', async () => {

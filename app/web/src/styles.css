@@ -597,3 +597,5 @@ html.dim .chip.on{background:#3a2622;color:var(--red)}
 .queuebar-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 
 body:has(.dialbar) .queuebar{bottom:140px}
+
+.dialnotice{margin:10px 0 0;padding:8px 10px;border:1px solid #e6b450;background:rgba(230,180,80,.12);border-radius:8px;font-size:12px;line-height:1.45}
