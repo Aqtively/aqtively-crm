@@ -1,18 +1,57 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { api, type AiStatus, type CallScore, type KbDocument, type KbSource } from '../api';
+import {
+  api,
+  type AiStatus,
+  type CallScore,
+  type CoachProgress,
+  type KbDocument,
+  type KbSource,
+  type LiveSuggestion,
+} from '../api';
 import { useI18n } from '../i18nContext';
 import { getAiModel, setAiModel } from '../aiModel';
 import { ModelSelect } from '../ModelSelect';
 
 const EMPTY_STATUS: AiStatus = { configured: false, model: null, models: [], free_count: 0 };
 
-const SCENARIOS = ['final_expense', 'term_life', 'mortgage_protection', 'objection_price', 'objection_no_need'] as const;
+const SCENARIOS = [
+  'final_expense',
+  'term_life',
+  'mortgage_protection',
+  'objection_price',
+  'objection_no_need',
+  'cold_call',
+  'appointment_setter',
+  'policy_review',
+  'term_vs_whole',
+  'iul_cash_value',
+  'retirement_annuity',
+  'referral_ask',
+  'health_hesitation',
+  'follow_up',
+] as const;
 type Scenario = (typeof SCENARIOS)[number];
+
+const DIFFICULTIES = ['easy', 'normal', 'hard'] as const;
+type Difficulty = (typeof DIFFICULTIES)[number];
 
 type Turn = { role: 'user' | 'assistant'; content: string; model?: string };
 
-function ScorePanel({ score }: { score: CallScore }) {
+function scoreColor(n: number): string {
+  if (n >= 80) return '#2e7d4f';
+  if (n >= 60) return '#b07d1a';
+  return '#b23b3b';
+}
+
+function ScorePanel({ score, onPractice }: { score: CallScore; onPractice?: (scenario: string) => void }) {
   const { t } = useI18n();
+  const rubric = score.rubric ?? [];
+  const flags = score.compliance_flags ?? [];
+  const missed = score.missed_opportunities ?? [];
+  const sources = score.sources ?? [];
+  const drillScenario = score.next_scenario && (SCENARIOS as readonly string[]).includes(score.next_scenario)
+    ? score.next_scenario
+    : null;
   return (
     <div className="scorepanel">
       <div className="scorehead">
@@ -24,6 +63,41 @@ function ScorePanel({ score }: { score: CallScore }) {
           <p style={{ margin: '3px 0 0', fontSize: 13 }}>{score.summary}</p>
         </div>
       </div>
+
+      {rubric.length > 0 && (
+        <>
+          <div className="section-title">{t('coach.rubric')}</div>
+          <div className="stack" style={{ gap: 8 }}>
+            {rubric.map((r) => (
+              <div key={r.key}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, fontWeight: 600, marginBottom: 3 }}>
+                  <span>{t(`coach.skill.${r.key}`)}</span>
+                  <span>{r.score}/10</span>
+                </div>
+                <div className="skillbar">
+                  <i style={{ width: `${Math.max(0, Math.min(10, r.score)) * 10}%`, background: scoreColor(r.score * 10) }} />
+                </div>
+                {r.note && <p className="helper" style={{ margin: '3px 0 0' }}>{r.note}</p>}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      <div className="section-title">{t('coach.complianceFlags')}</div>
+      {flags.length === 0 ? (
+        <p className="helper" style={{ margin: 0 }}>{t('coach.complianceClear')}</p>
+      ) : (
+        <div className="stack" style={{ gap: 8 }}>
+          {flags.map((f, i) => (
+            <div key={i} className={`flagbox ${f.severity}`}>
+              <b>{f.severity === 'high' ? t('coach.flagHigh') : t('coach.flagMedium')}:</b> {f.issue}
+              {f.fix && <div className="helper" style={{ marginTop: 3 }}>{f.fix}</div>}
+            </div>
+          ))}
+        </div>
+      )}
+
       {score.strengths.length > 0 && (
         <>
           <div className="section-title">{t('coach.strengths')}</div>
@@ -40,8 +114,181 @@ function ScorePanel({ score }: { score: CallScore }) {
           </ul>
         </>
       )}
+      {missed.length > 0 && (
+        <>
+          <div className="section-title">{t('coach.missed')}</div>
+          <ul className="steps">
+            {missed.map((s, i) => <li key={i}>{s}</li>)}
+          </ul>
+        </>
+      )}
+      {score.better_response && (
+        <>
+          <div className="section-title">{t('coach.betterResponse')}</div>
+          <div className="scorepanel" style={{ background: 'var(--soft)', borderStyle: 'dashed' }}>
+            <p style={{ margin: 0, fontSize: 13 }}>{score.better_response}</p>
+          </div>
+        </>
+      )}
+
+      {(drillScenario || score.next_drill) && (
+        <>
+          <div className="section-title">{t('coach.nextDrill')}</div>
+          {score.next_drill && <p style={{ margin: '0 0 8px', fontSize: 13 }}>{score.next_drill}</p>}
+          {drillScenario && onPractice && (
+            <button type="button" className="btn sm" onClick={() => onPractice(drillScenario)}>
+              {t('coach.practiceNext')}: {t(`coach.scenario.${drillScenario}`)}
+            </button>
+          )}
+        </>
+      )}
+
+      {sources.length > 0 && (
+        <>
+          <div className="section-title">{t('coach.sources')}</div>
+          <p className="helper" style={{ margin: 0 }}>{sources.map((s) => s.title).join(' · ')}</p>
+        </>
+      )}
       {score.model && <p className="helper" style={{ marginTop: 10 }}>{t('ai.via', { model: score.model })}</p>}
       <p className="helper" style={{ marginTop: 10 }}>{t('coach.scoreHint')}</p>
+    </div>
+  );
+}
+
+function ProgressPanel({ onPractice }: { onPractice: (scenario: string) => void }) {
+  const { t } = useI18n();
+  const [data, setData] = useState<CoachProgress | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setData(await api.coachProgress());
+      setError(false);
+    } catch {
+      setError(true);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (loading && !data) return <div className="panelpad"><p className="helper">{t('common.loading')}</p></div>;
+  if (error && !data) {
+    return (
+      <div className="panelpad">
+        <div className="form-error">{t('progress.loadError')}</div>
+      </div>
+    );
+  }
+  if (!data) return null;
+
+  const { totals, skills, readiness, drills, recent, trend } = data;
+  const readinessClass = readiness === 'ready' ? 'good' : readiness === 'developing' ? 'mid' : 'low';
+  const readinessLabel = readiness === 'ready' ? t('progress.ready') : readiness === 'developing' ? t('progress.developing') : t('progress.notReady');
+  const maxTrend = Math.max(100, ...trend.map((s) => s.score));
+
+  return (
+    <div className="panelpad">
+      <div className="coachbar" style={{ marginBottom: 12 }}>
+        <div>
+          <div className="helper" style={{ margin: 0 }}>{t('progress.readiness')}</div>
+          <span className={`badge ${readinessClass}`}>{readinessLabel}</span>
+          <p className="helper" style={{ margin: '6px 0 0', maxWidth: 520 }}>{t('progress.readinessHint')}</p>
+        </div>
+        <button type="button" className="btn sm" onClick={() => void load()} disabled={loading}>
+          {t('progress.refresh')}
+        </button>
+      </div>
+      {error && <div className="form-error" style={{ marginBottom: 10 }}>{t('progress.loadError')}</div>}
+
+      {totals.sessions === 0 ? (
+        <p className="helper">{t('progress.empty')}</p>
+      ) : (
+        <>
+          <div className="statgrid">
+            <div className="statbox"><span className="helper">{t('progress.sessions')}</span><b>{totals.sessions}</b></div>
+            <div className="statbox"><span className="helper">{t('progress.avg')}</span><b>{totals.avg_score ?? '—'}</b></div>
+            <div className="statbox"><span className="helper">{t('progress.best')}</span><b>{totals.best_score ?? '—'}</b></div>
+            <div className="statbox"><span className="helper">{t('progress.streak')}</span><b>{totals.streak_days}</b></div>
+          </div>
+
+          {trend.length > 1 && (
+            <>
+              <div className="section-title">{t('progress.trend')}</div>
+              <div className="trendrow">
+                {trend.map((s) => (
+                  <div key={s.id} className="trendcol" title={`${s.score}`}>
+                    <div
+                      className="trendbar"
+                      style={{ height: `${Math.max(6, (s.score / maxTrend) * 64)}px`, background: scoreColor(s.score) }}
+                    />
+                    <small>{s.score}</small>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="section-title">{t('progress.skills')}</div>
+          {skills.every((s) => s.count === 0) ? (
+            <p className="helper">{t('progress.noSkills')}</p>
+          ) : (
+            <div className="stack" style={{ gap: 8 }}>
+              {skills.map((s) => (
+                <div key={s.key}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, fontWeight: 600, marginBottom: 3 }}>
+                    <span>{t(`coach.skill.${s.key}`)}</span>
+                    <span>{s.avg !== null ? `${s.avg}/10` : '—'}</span>
+                  </div>
+                  <div className="skillbar">
+                    <i style={{ width: `${s.avg !== null ? Math.max(0, Math.min(10, s.avg)) * 10 : 0}%`, background: scoreColor((s.avg ?? 0) * 10) }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="section-title">{t('progress.drills')}</div>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            {drills.map((d) => (
+              <button
+                key={`${d.scenario}-${d.skill}`}
+                type="button"
+                className="btn sm"
+                onClick={() => onPractice(d.scenario)}
+                disabled={!(SCENARIOS as readonly string[]).includes(d.scenario)}
+              >
+                {t(`coach.scenario.${d.scenario}`)}
+                {d.score !== null && ` · ${t(`coach.skill.${d.skill}`)} ${d.score}/10`}
+              </button>
+            ))}
+          </div>
+
+          <div className="section-title">{t('progress.recent')}</div>
+          <ul className="steps" style={{ listStyle: 'none', paddingLeft: 0 }}>
+            {recent.map((s) => (
+              <li key={s.id} style={{ display: 'flex', gap: 10, alignItems: 'baseline', marginBottom: 6 }}>
+                <b style={{ color: scoreColor(s.score), minWidth: 30 }}>{s.score}</b>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontSize: 13 }}>
+                    {s.scenario && (SCENARIOS as readonly string[]).includes(s.scenario)
+                      ? t(`coach.scenario.${s.scenario}`)
+                      : t('coach.scenario.custom')}
+                    {s.difficulty ? ` · ${t(`coach.diff.${s.difficulty}`)}` : ''}
+                  </div>
+                  {s.summary && <div className="helper">{s.summary}</div>}
+                </div>
+                <small className="muted">{String(s.created_at).slice(0, 10)}</small>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </div>
   );
 }
@@ -307,14 +554,15 @@ function KnowledgePanel() {
 }
 
 export function CoachPage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [status, setStatus] = useState<AiStatus | null>(null);
-  const [tab, setTab] = useState<'roleplay' | 'score' | 'study' | 'knowledge'>('roleplay');
+  const [tab, setTab] = useState<'roleplay' | 'score' | 'progress' | 'study' | 'knowledge'>('roleplay');
   const [modelChoice, setModelChoice] = useState<string>(() => getAiModel() ?? '');
 
   // Role-play
   const [scenario, setScenario] = useState<Scenario | 'custom'>('final_expense');
   const [customScenario, setCustomScenario] = useState('');
+  const [difficulty, setDifficulty] = useState<Difficulty>('normal');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -322,6 +570,10 @@ export function CoachPage() {
   const [feedback, setFeedback] = useState<CallScore | null>(null);
   const [scoring, setScoring] = useState(false);
   const [scoreError, setScoreError] = useState<string | null>(null);
+  const [hint, setHint] = useState<LiveSuggestion | null>(null);
+  const [hintBusy, setHintBusy] = useState(false);
+  const [hintError, setHintError] = useState(false);
+  const [speak, setSpeak] = useState(false);
   const endRef = useRef<HTMLDivElement | null>(null);
 
   // Score a pasted transcript
@@ -337,11 +589,38 @@ export function CoachPage() {
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: 'end' });
-  }, [turns.length, busy]);
+  }, [turns.length, busy, hint]);
+
+  useEffect(
+    () => () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+    },
+    [],
+  );
 
   function chooseModel(id: string) {
     setModelChoice(id);
     setAiModel(id || null);
+  }
+
+  function say(text: string) {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = lang === 'es' ? 'es-US' : 'en-US';
+      window.speechSynthesis.speak(u);
+    } catch {
+      // speech is optional
+    }
+  }
+
+  function toggleSpeak() {
+    setSpeak((prev) => {
+      const next = !prev;
+      if (!next && typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+      return next;
+    });
   }
 
   function scenarioPayload() {
@@ -362,17 +641,38 @@ export function CoachPage() {
     setAskError(false);
     setFeedback(null);
     setScoreError(null);
+    setHint(null);
+    setHintError(false);
     setBusy(true);
     const history = turns.slice(-20).map((m) => ({ role: m.role, content: m.content }));
     setTurns((prev) => [...prev, { role: 'user', content: text }]);
     setInput('');
     try {
-      const res = await api.aiCoach({ ...scenarioPayload(), message: text, history, model: modelChoice || null });
+      const res = await api.aiCoach({ ...scenarioPayload(), difficulty, message: text, history, model: modelChoice || null });
       setTurns((prev) => [...prev, { role: 'assistant', content: res.reply, model: res.model }]);
+      if (speak) say(res.reply);
     } catch {
       setAskError(true);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function getHint() {
+    if (hintBusy || turns.length === 0) return;
+    setHintError(false);
+    setHintBusy(true);
+    try {
+      const res = await api.aiLiveSuggest({
+        lead_id: null,
+        transcript: turns.slice(-14).map((m) => ({ speaker: m.role === 'user' ? 'agent' : 'client', text: m.content })),
+        model: modelChoice || null,
+      });
+      setHint(res);
+    } catch {
+      setHintError(true);
+    } finally {
+      setHintBusy(false);
     }
   }
 
@@ -393,7 +693,7 @@ export function CoachPage() {
     setAskError(false);
     setScoring(true);
     try {
-      const res = await api.aiScore({ ...scenarioPayload(), transcript: text, model: modelChoice || null });
+      const res = await api.aiScore({ ...scenarioPayload(), difficulty, source: 'roleplay', transcript: text, model: modelChoice || null });
       setFeedback(res);
     } catch {
       setScoreError(t('coach.scoreError'));
@@ -408,6 +708,16 @@ export function CoachPage() {
     setFeedback(null);
     setScoreError(null);
     setAskError(false);
+    setHint(null);
+    setHintError(false);
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+  }
+
+  function practice(next: string) {
+    if (!(SCENARIOS as readonly string[]).includes(next)) return;
+    setScenario(next as Scenario);
+    reset();
+    setTab('roleplay');
   }
 
   async function scoreTranscript(e: FormEvent) {
@@ -417,7 +727,14 @@ export function CoachPage() {
     setPasteError(false);
     setPasteBusy(true);
     try {
-      const res = await api.aiScore({ scenario: scoreScenario || null, custom_scenario: null, transcript: text, model: modelChoice || null });
+      const res = await api.aiScore({
+        scenario: scoreScenario || null,
+        custom_scenario: null,
+        difficulty,
+        source: 'transcript',
+        transcript: text,
+        model: modelChoice || null,
+      });
       setPasteScore(res);
     } catch {
       setPasteError(true);
@@ -467,6 +784,9 @@ export function CoachPage() {
           <button type="button" className={`tab${tab === 'score' ? ' on' : ''}`} onClick={() => setTab('score')}>
             {t('coach.tab.score')}
           </button>
+          <button type="button" className={`tab${tab === 'progress' ? ' on' : ''}`} onClick={() => setTab('progress')}>
+            {t('coach.tab.progress')}
+          </button>
           <button type="button" className={`tab${tab === 'study' ? ' on' : ''}`} onClick={() => setTab('study')}>
             {t('coach.tab.study')}
           </button>
@@ -494,7 +814,30 @@ export function CoachPage() {
                   <option value="custom">{t('coach.scenario.custom')}</option>
                 </select>
               </div>
+              <div className="field" style={{ marginBottom: 0, minWidth: 190 }}>
+                <label htmlFor="coach-difficulty">{t('coach.difficulty')}</label>
+                <select
+                  id="coach-difficulty"
+                  value={difficulty}
+                  onChange={(e) => setDifficulty(e.target.value as Difficulty)}
+                >
+                  {DIFFICULTIES.map((d) => (
+                    <option key={d} value={d}>{t(`coach.diff.${d}`)}</option>
+                  ))}
+                </select>
+              </div>
               <div className="coachbar-actions">
+                <button type="button" className="btn" onClick={() => void getHint()} disabled={hintBusy || busy || turns.length === 0}>
+                  {hintBusy ? t('coach.hinting') : t('coach.hint')}
+                </button>
+                <button
+                  type="button"
+                  className={`btn${speak ? ' primary' : ''}`}
+                  aria-pressed={speak}
+                  onClick={toggleSpeak}
+                >
+                  {speak ? t('coach.speakOn') : t('coach.speakOff')}
+                </button>
                 <button type="button" className="btn" onClick={getFeedback} disabled={scoring || busy || turns.length === 0}>
                   {scoring ? t('coach.scoring') : t('coach.feedback')}
                 </button>
@@ -538,6 +881,21 @@ export function CoachPage() {
               <div ref={endRef} />
             </div>
 
+            {hintError && <div className="form-error" style={{ marginTop: 10 }}>{t('coach.hintError')}</div>}
+            {hint && (
+              <div className="scorepanel" style={{ marginTop: 12 }}>
+                <div className="section-title" style={{ marginTop: 0 }}>{t('coach.hintTitle')}</div>
+                <p style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>{hint.suggest}</p>
+                {hint.objection && <p style={{ margin: '8px 0 0', fontSize: 13 }}><b>{t('live.objection')}:</b> {hint.objection}</p>}
+                {hint.next_question && <p style={{ margin: '4px 0 0', fontSize: 13 }}><b>{t('live.nextQuestion')}:</b> {hint.next_question}</p>}
+                {hint.sources.length > 0 && (
+                  <p className="helper" style={{ margin: '6px 0 0' }}>
+                    {t('coach.sources')}: {hint.sources.map((s) => s.title).join(' · ')}
+                  </p>
+                )}
+              </div>
+            )}
+
             {askError && <div className="form-error" style={{ marginTop: 10 }}>{t('coach.askError')}</div>}
             {scoreError && <div className="form-error" style={{ marginTop: 10 }}>{scoreError}</div>}
 
@@ -558,7 +916,7 @@ export function CoachPage() {
 
             {feedback && (
               <div style={{ marginTop: 14 }}>
-                <ScorePanel score={feedback} />
+                <ScorePanel score={feedback} onPractice={practice} />
               </div>
             )}
           </div>
@@ -566,14 +924,24 @@ export function CoachPage() {
 
         {tab === 'score' && (
           <form className="panelpad" onSubmit={scoreTranscript}>
-            <div className="field" style={{ maxWidth: 320 }}>
-              <label htmlFor="score-scenario">{t('coach.scenario')}</label>
-              <select id="score-scenario" value={scoreScenario} onChange={(e) => setScoreScenario(e.target.value as Scenario | '')}>
-                <option value="">—</option>
-                {SCENARIOS.map((s) => (
-                  <option key={s} value={s}>{t(`coach.scenario.${s}`)}</option>
-                ))}
-              </select>
+            <div className="coachbar" style={{ marginBottom: 12 }}>
+              <div className="field" style={{ maxWidth: 320, marginBottom: 0, flex: '1 1 240px' }}>
+                <label htmlFor="score-scenario">{t('coach.scenario')}</label>
+                <select id="score-scenario" value={scoreScenario} onChange={(e) => setScoreScenario(e.target.value as Scenario | '')}>
+                  <option value="">—</option>
+                  {SCENARIOS.map((s) => (
+                    <option key={s} value={s}>{t(`coach.scenario.${s}`)}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field" style={{ maxWidth: 220, marginBottom: 0 }}>
+                <label htmlFor="score-difficulty">{t('coach.difficulty')}</label>
+                <select id="score-difficulty" value={difficulty} onChange={(e) => setDifficulty(e.target.value as Difficulty)}>
+                  {DIFFICULTIES.map((d) => (
+                    <option key={d} value={d}>{t(`coach.diff.${d}`)}</option>
+                  ))}
+                </select>
+              </div>
             </div>
             <div className="field">
               <label htmlFor="score-transcript">{t('coach.transcript')}</label>
@@ -592,12 +960,13 @@ export function CoachPage() {
             </button>
             {pasteScore && (
               <div style={{ marginTop: 14 }}>
-                <ScorePanel score={pasteScore} />
+                <ScorePanel score={pasteScore} onPractice={practice} />
               </div>
             )}
           </form>
         )}
 
+        {tab === 'progress' && <ProgressPanel onPractice={practice} />}
         {tab === 'study' && <StudyPanel modelChoice={modelChoice} />}
         {tab === 'knowledge' && <KnowledgePanel />}
       </div>

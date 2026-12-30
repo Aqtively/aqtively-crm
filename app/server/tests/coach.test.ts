@@ -320,3 +320,144 @@ describe('live call copilot', () => {
     expect(missingLead.statusCode).toBe(404);
   });
 });
+
+describe('elite coach: scenarios, rubric scoring and progress', () => {
+  it('runs new scenarios with a difficulty level and grounds the prospect on the library', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    await addDoc();
+    let sentBody: { messages: { role: string; content: string }[] } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        sentBody = JSON.parse(String(init?.body));
+        return jsonResponse({ choices: [{ message: { content: 'Who is this? I am at work.' } }] });
+      }),
+    );
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/ai/coach',
+      headers: { cookie },
+      payload: {
+        scenario: 'cold_call',
+        difficulty: 'hard',
+        message: 'Hi, this is Walter with Aqtively about life insurance. Do you have a minute?',
+        history: [],
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(sentBody).not.toBeNull();
+    const system = sentBody!.messages[0].content;
+    expect(system).toContain('did not expect your call');
+    expect(system).toContain('Difficulty: hard');
+    expect(system).toContain('skeptical and busy');
+    expect(system).toContain('Reference facts');
+    expect(system).toContain('funeral costs');
+
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/api/ai/coach',
+      headers: { cookie },
+      payload: { scenario: 'cold_call', difficulty: 'extreme', message: 'Hello there', history: [] },
+    });
+    expect(bad.statusCode).toBe(422);
+  });
+
+  it('scores with a rubric, compliance flags and a stronger line, then saves progress per agent', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    await addDoc();
+    let scoreBody: { messages: { role: string; content: string }[] } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        scoreBody = JSON.parse(String(init?.body));
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  score: 84,
+                  summary: 'Solid call with weak discovery.',
+                  strengths: ['Clear opening'],
+                  improvements: ['Ask about budget earlier'],
+                  rubric: [
+                    { key: 'opening', score: 8, note: 'Clear intro.' },
+                    { key: 'discovery', score: 5, note: 'Skipped budget questions.' },
+                    { key: 'accuracy', score: 8, note: 'Accurate.' },
+                    { key: 'objections', score: 7, note: 'Good pause.' },
+                    { key: 'compliance', score: 9, note: 'No promises.' },
+                    { key: 'next_step', score: 6, note: 'Vague time.' },
+                  ],
+                  compliance_flags: [
+                    { severity: 'medium', issue: 'Did not state the agency name.', fix: 'State your name and agency at the start.' },
+                  ],
+                  missed_opportunities: ['Did not ask about other policies'],
+                  better_response: 'Before we talk price, can I ask what monthly amount feels comfortable?',
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    const scored = await app.inject({
+      method: 'POST',
+      url: '/api/ai/score',
+      headers: { cookie },
+      payload: {
+        scenario: 'final_expense',
+        difficulty: 'normal',
+        source: 'roleplay',
+        transcript: 'Agent: Hi, this is Walter. Prospect: I need help with funeral costs for my family.',
+      },
+    });
+    expect(scored.statusCode).toBe(200);
+    const body = scored.json();
+    expect(body.score).toBe(84);
+    expect(body.rubric).toHaveLength(6);
+    expect(body.rubric[1]).toEqual({ key: 'discovery', score: 5, note: 'Skipped budget questions.' });
+    expect(body.compliance_flags).toEqual([
+      { severity: 'medium', issue: 'Did not state the agency name.', fix: 'State your name and agency at the start.' },
+    ]);
+    expect(body.missed_opportunities).toEqual(['Did not ask about other policies']);
+    expect(body.better_response).toContain('monthly amount');
+    expect(body.next_scenario).toBe('policy_review');
+    expect(body.next_drill).toBe('Skipped budget questions.');
+    expect(body.sources).toEqual([{ document_id: expect.any(String), title: 'Final Expense Guide' }]);
+    expect(body.session_id).toEqual(expect.any(String));
+    expect(scoreBody).not.toBeNull();
+    const system = scoreBody!.messages[0].content;
+    expect(system).toContain('6-point rubric');
+    expect(system).toContain('compliance_flags');
+    expect(system).toContain('Reference library');
+
+    expect((await app.inject({ method: 'GET', url: '/api/coach/progress' })).statusCode).toBe(401);
+    const progress = await app.inject({ method: 'GET', url: '/api/coach/progress', headers: { cookie } });
+    expect(progress.statusCode).toBe(200);
+    const p = progress.json();
+    expect(p.totals).toMatchObject({ sessions: 1, avg_score: 84, best_score: 84, last_score: 84, streak_days: 1, high_flags_recent: 0 });
+    expect(p.readiness).toBe('ready');
+    expect(p.skills).toHaveLength(6);
+    expect(p.skills.find((s: { key: string }) => s.key === 'discovery')).toMatchObject({ avg: 5, count: 1 });
+    expect(p.drills[0]).toEqual({ scenario: 'policy_review', skill: 'discovery', score: 5 });
+    expect(p.trend).toHaveLength(1);
+    expect(p.recent[0]).toMatchObject({ score: 84, scenario: 'final_expense', source: 'roleplay' });
+
+    // A second agent sees only their own progress.
+    const otherEmail = 'agent2@test.local';
+    await db.query(
+      `INSERT INTO users (id, tenant_id, email, email_normalized, password_hash, full_name, role)
+       VALUES ($1, $2, $3, $3, $4, 'Agent Two', 'agent')`,
+      [uuid(), TENANT_A, otherEmail, await hashPassword(OWNER_PASSWORD)],
+    );
+    const otherLogin = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: otherEmail, password: OWNER_PASSWORD } });
+    const raw = otherLogin.headers['set-cookie'];
+    const otherCookie = (Array.isArray(raw) ? raw[0] : String(raw)).split(';')[0];
+    const other = await app.inject({ method: 'GET', url: '/api/coach/progress', headers: { cookie: otherCookie } });
+    expect(other.statusCode).toBe(200);
+    expect(other.json().totals.sessions).toBe(0);
+    expect(other.json().readiness).toBe('not_ready');
+    expect(other.json().drills[0]).toEqual({ scenario: 'cold_call', skill: 'opening', score: null });
+  });
+});

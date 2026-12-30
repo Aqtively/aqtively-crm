@@ -112,8 +112,13 @@ export type CallLogInput = z.infer<typeof callLogSchema>;
 
 export const COACH_SCENARIOS = [
   'final_expense', 'term_life', 'mortgage_protection', 'objection_price', 'objection_no_need',
+  'cold_call', 'appointment_setter', 'policy_review', 'term_vs_whole', 'iul_cash_value',
+  'retirement_annuity', 'referral_ask', 'health_hesitation', 'follow_up',
 ] as const;
 export type CoachScenario = (typeof COACH_SCENARIOS)[number];
+
+export const COACH_DIFFICULTIES = ['easy', 'normal', 'hard'] as const;
+export type CoachDifficulty = (typeof COACH_DIFFICULTIES)[number];
 
 const aiTurnSchema = z.object({
   role: z.enum(['user', 'assistant']),
@@ -132,6 +137,7 @@ export type AiAssistantInput = z.infer<typeof aiAssistantSchema>;
 export const aiCoachSchema = z.object({
   scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
   custom_scenario: z.string().trim().min(5).max(500).optional().nullable(),
+  difficulty: z.enum(COACH_DIFFICULTIES).optional().nullable(),
   message: z.string().trim().min(1).max(1500),
   history: z.array(aiTurnSchema).max(30).optional(),
   model: aiModelChoiceSchema,
@@ -141,6 +147,8 @@ export type AiCoachInput = z.infer<typeof aiCoachSchema>;
 export const aiScoreSchema = z.object({
   scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
   custom_scenario: z.string().trim().min(5).max(500).optional().nullable(),
+  difficulty: z.enum(COACH_DIFFICULTIES).optional().nullable(),
+  source: z.enum(['roleplay', 'transcript']).optional(),
   transcript: z.string().trim().min(10).max(10000),
   model: aiModelChoiceSchema,
 });

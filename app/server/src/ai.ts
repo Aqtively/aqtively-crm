@@ -1,6 +1,15 @@
+import crypto from 'node:crypto';
 import type { Db } from './db.js';
 import { DomainError } from './errors.js';
-import type { AiAssistantInput, AiCoachInput, AiLiveInput, AiScoreInput, AiStudyInput, CoachScenario } from './schemas.js';
+import type {
+  AiAssistantInput,
+  AiCoachInput,
+  AiLiveInput,
+  AiScoreInput,
+  AiStudyInput,
+  CoachDifficulty,
+  CoachScenario,
+} from './schemas.js';
 import { getDashboard } from './leads.js';
 import { callHistory } from './calls.js';
 import { formatSources, searchKnowledge } from './knowledge.js';
@@ -545,6 +554,21 @@ const SCENARIOS: Record<CoachScenario, string> = {
   mortgage_protection: 'A 42-year-old homeowner who just refinanced and wants the mortgage paid off if they pass away. Busy and skeptical of sales calls.',
   objection_price: 'A 48-year-old who wants coverage but says every quote is too expensive. Pushes back on price and asks about cheaper alternatives.',
   objection_no_need: 'A 55-year-old who says they do not need life insurance right now. Polite but doubtful and asks why they should care.',
+  cold_call: 'A 45-year-old who did not expect your call. You are at work, you did not ask for a quote, and you want to know quickly why you are calling.',
+  appointment_setter: 'A 38-year-old who filled out a website form for a life insurance quote two days ago. You want a price idea soon, but you do not want a long call now.',
+  policy_review: 'A 52-year-old who bought a whole life policy five years ago and does not remember the details. You want to know if the policy still fits your family and if the price is fair.',
+  term_vs_whole: 'A 40-year-old who is deciding between term and whole life. You want low cost now, but you also like the idea of cash value and coverage for life.',
+  iul_cash_value: 'A 46-year-old who heard about indexed universal life as a savings tool. You are curious about cash value and tax-free loans, but you are afraid of market risk and high fees.',
+  retirement_annuity: 'A 64-year-old who retires in one year. You worry your savings will not last, and an advisor mentioned an annuity with lifetime income.',
+  referral_ask: 'A 58-year-old existing client who just thanked you for help with a claim. You are happy with the service, but you do not expect a request for referrals.',
+  health_hesitation: 'A 51-year-old with high blood pressure and a past knee surgery. You worry about health questions and that you may be declined.',
+  follow_up: 'A 44-year-old who asked for a quote three weeks ago and never replied. You are polite but vague and say you have been busy.',
+};
+
+const DIFFICULTY_GUIDE: Record<CoachDifficulty, string> = {
+  easy: 'The prospect is warm and patient. Accept reasonable answers, raise only 1 or 2 mild objections, and agree to a next step if the agent asks clearly.',
+  normal: 'The prospect is realistic. Raise 2 or 3 natural objections, ask for details, and agree to a next step only when the agent handles concerns well.',
+  hard: 'The prospect is skeptical and busy. Push back on price and trust, compare other options, question the value of the meeting, and move toward a next step only when the agent earns it with clear, honest answers.',
 };
 
 /** Use a custom scenario when given, else a preset. */
@@ -555,19 +579,39 @@ function resolveScenario(input: { scenario?: CoachScenario | null; custom_scenar
   throw new DomainError('validation_error', 422, 'Choose a scenario or write a custom one.');
 }
 
-export async function coachReply(input: AiCoachInput): Promise<{ reply: string; model: string; model_id: string }> {
+/**
+ * Role-play: the AI plays a life insurance prospect. The knowledge library grounds
+ * product facts so the prospect stays realistic and does not invent policy terms.
+ */
+export async function coachReply(
+  client: Db,
+  tenantId: string,
+  input: AiCoachInput,
+): Promise<{ reply: string; model: string; model_id: string }> {
   const persona = resolveScenario(input);
+  const difficulty: CoachDifficulty = input.difficulty ?? 'normal';
   const history: ChatMessage[] = (input.history ?? []).map((h) => ({ role: h.role, content: h.content }));
+  const recentAgentText = [...history]
+    .reverse()
+    .find((h) => h.role === 'user')?.content;
+  const hits = await searchKnowledge(client, tenantId, `${persona} ${input.message} ${recentAgentText ?? ''}`, 3);
+  const kbSection =
+    hits.length > 0
+      ? '\n\nReference facts (use ONLY when the agent mentions these topics; stay in character; never invent rates, carriers or policy terms beyond this):\n' +
+        hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n')
+      : '';
   const result = await chat(
     [
       {
         role: 'system',
         content:
-          'You are role-playing a prospective life insurance client for agent training. ' +
+          'You are role-playing a prospective life insurance client for licensed agent training. ' +
           `Scenario: ${persona}. ` +
+          `Difficulty: ${difficulty}. ${DIFFICULTY_GUIDE[difficulty]} ` +
           'Stay in character as the prospect. Reply like a real person on a phone call: 1 to 3 short sentences. ' +
           'Share realistic details when asked (age, family, budget, goals) and raise natural concerns or objections. ' +
-          'Never break character, never give insurance advice, never approve or sell a policy. Do not mention that you are an AI.',
+          'Never break character, never give insurance advice, never approve or sell a policy. Do not mention that you are an AI.' +
+          kbSection,
       },
       ...history,
       { role: 'user', content: input.message },
@@ -577,14 +621,49 @@ export async function coachReply(input: AiCoachInput): Promise<{ reply: string; 
   return { reply: result.text, model: result.model, model_id: result.modelId };
 }
 
+const SKILL_KEYS = ['opening', 'discovery', 'accuracy', 'objections', 'compliance', 'next_step'] as const;
+type SkillKey = (typeof SKILL_KEYS)[number];
+
+/** Practice scenario recommended for the weakest skill. */
+const SKILL_TO_SCENARIO: Record<SkillKey, CoachScenario> = {
+  opening: 'cold_call',
+  discovery: 'policy_review',
+  accuracy: 'term_vs_whole',
+  objections: 'objection_price',
+  compliance: 'policy_review',
+  next_step: 'appointment_setter',
+};
+
+export interface ScoreCriterion {
+  key: SkillKey;
+  score: number; // 0-10
+  note: string;
+}
+
+export interface ComplianceFlag {
+  severity: 'high' | 'medium';
+  issue: string;
+  fix: string;
+}
+
 export interface CallScore {
   score: number;
   summary: string;
   strengths: string[];
   improvements: string[];
+  rubric: ScoreCriterion[];
+  compliance_flags: ComplianceFlag[];
+  missed_opportunities: string[];
+  better_response: string;
+  next_drill: string;
+  next_scenario: CoachScenario | null;
+  sources: SourceRef[];
+  model: string;
+  model_id: string;
+  session_id: string | null;
 }
 
-function parseScore(raw: string): CallScore {
+function parseScore(raw: string): Omit<CallScore, 'sources' | 'model' | 'model_id' | 'session_id'> {
   const start = raw.indexOf('{');
   const end = raw.lastIndexOf('}');
   if (start < 0 || end <= start) throw new DomainError('ai_bad_response', 502, 'The AI answer could not be read.');
@@ -594,31 +673,91 @@ function parseScore(raw: string): CallScore {
   } catch {
     throw new DomainError('ai_bad_response', 502, 'The AI answer could not be read.');
   }
+  const list = (v: unknown, max = 6): string[] =>
+    Array.isArray(v)
+      ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim()).slice(0, max)
+      : [];
+
+  const byKey = new Map<SkillKey, ScoreCriterion>();
+  if (Array.isArray(obj.rubric)) {
+    for (const item of obj.rubric) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      const key = String(r.key ?? '') as SkillKey;
+      if (!SKILL_KEYS.includes(key) || byKey.has(key)) continue;
+      const rawScore = Number(r.score);
+      byKey.set(key, {
+        key,
+        score: Number.isFinite(rawScore) ? Math.max(0, Math.min(10, Math.round(rawScore))) : 0,
+        note: typeof r.note === 'string' ? r.note.trim().slice(0, 400) : '',
+      });
+    }
+  }
+  const rubric = SKILL_KEYS.filter((k) => byKey.has(k)).map((k) => byKey.get(k)!);
+
   const scoreRaw = Number(obj.score);
-  const score = Number.isFinite(scoreRaw) ? Math.max(0, Math.min(100, Math.round(scoreRaw))) : 0;
-  const list = (v: unknown): string[] =>
-    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, 6) : [];
+  let score = Number.isFinite(scoreRaw) ? Math.max(0, Math.min(100, Math.round(scoreRaw))) : NaN;
+  if (!Number.isFinite(score) && rubric.length > 0) {
+    score = Math.round((rubric.reduce((sum, r) => sum + r.score, 0) / rubric.length) * 10);
+  }
+  if (!Number.isFinite(score)) score = 0;
+
+  const flags: ComplianceFlag[] = [];
+  const rawFlags = Array.isArray(obj.compliance_flags) ? obj.compliance_flags : Array.isArray(obj.compliance) ? obj.compliance : [];
+  for (const item of rawFlags) {
+    if (flags.length >= 6) break;
+    if (typeof item === 'string' && item.trim()) {
+      flags.push({ severity: 'medium', issue: item.trim().slice(0, 300), fix: '' });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const f = item as Record<string, unknown>;
+    const issue = typeof f.issue === 'string' ? f.issue.trim().slice(0, 300) : '';
+    if (!issue) continue;
+    flags.push({
+      severity: /high|critical|severe/i.test(String(f.severity ?? '')) ? 'high' : 'medium',
+      issue,
+      fix: typeof f.fix === 'string' ? f.fix.trim().slice(0, 300) : '',
+    });
+  }
+
+  const improvements = list(obj.improvements);
+  let weakest: ScoreCriterion | null = null;
+  for (const r of rubric) {
+    if (!weakest || r.score < weakest.score) weakest = r;
+  }
+
   return {
     score,
     summary: typeof obj.summary === 'string' ? obj.summary.trim().slice(0, 1000) : '',
     strengths: list(obj.strengths),
-    improvements: list(obj.improvements),
+    improvements,
+    rubric,
+    compliance_flags: flags,
+    missed_opportunities: list(obj.missed_opportunities, 4),
+    better_response: typeof obj.better_response === 'string' ? obj.better_response.trim().slice(0, 1200) : '',
+    next_drill: (weakest?.note || improvements[0] || '').slice(0, 400),
+    next_scenario: weakest ? SKILL_TO_SCENARIO[weakest.key] : null,
   };
 }
 
-/** Score a call transcript (or role-play transcript) and give coaching tips. */
+/** Score a call transcript (or role-play transcript) against a 6-point rubric, check compliance, and save the session. */
 export async function scoreCall(
   input: AiScoreInput,
   client?: Db,
   tenantId?: string,
-): Promise<CallScore & { model: string; model_id: string }> {
+  userId?: string,
+): Promise<CallScore> {
   let scenario = '';
   if ((input.custom_scenario ?? '').trim() || input.scenario) {
     scenario = `Scenario: ${resolveScenario(input)}\n`;
   }
+  const difficulty: CoachDifficulty = input.difficulty ?? 'normal';
   let kbSection = '';
+  let sources: SourceRef[] = [];
   if (client && tenantId) {
     const hits = await searchKnowledge(client, tenantId, input.transcript, 3);
+    sources = formatSources(hits);
     if (hits.length > 0) {
       kbSection =
         '\n\nReference library (check accuracy against it; never invent facts):\n' +
@@ -631,20 +770,186 @@ export async function scoreCall(
       {
         role: 'system',
         content:
-          'You are a sales coach for licensed life insurance agents. Score the agent in the transcript from 0 to 100. ' +
-          'Judge: opening and rapport, needs discovery, accurate and non-misleading product talk, objection handling, ' +
-          'consent and compliance (no guaranteed returns, no pressure, clear identification), and a clear next step. ' +
+          'You are a sales coach for licensed life insurance agents. Score the agent in the transcript against a 6-point rubric. ' +
+          `Difficulty level of this call: ${difficulty}. ` +
+          'Score each rubric skill from 0 to 10, and give an overall score from 0 to 100. ' +
+          'Rubric keys (use ALL six, exact keys): ' +
+          '"opening" (identifies self and agency, sets a clear reason for the call, builds rapport), ' +
+          '"discovery" (asks about family, income, budget, existing coverage, goals, and needs before presenting), ' +
+          '"accuracy" (product talk is correct and not misleading; no invented rates, carriers or policy terms), ' +
+          '"objections" (acknowledges the concern, answers it with a question and honest facts, does not argue or pressure), ' +
+          '"compliance" (no guaranteed returns or approval, no false urgency, clear identity, no legal/tax/medical advice, records or consent handled), ' +
+          '"next_step" (asks for a clear, specific next step and confirms time and contact method). ' +
+          'Compliance flags: list anything risky the agent said, even if small. Use severity "high" for false promises, ' +
+          'guaranteed returns or approval, pressure or misleading claims, and "medium" for missing or unclear items. ' +
+          'If there are no issues, return an empty list. ' +
           'Do not give legal advice. ' +
           'Return ONLY a JSON object with this exact shape: ' +
-          '{"score": number, "summary": string, "strengths": string[], "improvements": string[]}. ' +
+          '{"score": number, "summary": string, "strengths": string[], "improvements": string[], ' +
+          '"rubric": [{"key": string, "score": number, "note": string}], ' +
+          '"compliance_flags": [{"severity": "high"|"medium", "issue": string, "fix": string}], ' +
+          '"missed_opportunities": string[], "better_response": string}. ' +
+          'In "better_response", write one stronger example line for the key moment the agent handled weakly. ' +
           'Use at most 4 short items per list. Reply in the language of the transcript.' +
           kbSection,
       },
       { role: 'user', content: `${scenario}Transcript:\n${input.transcript}` },
     ],
-    { temperature: 0.2, maxTokens: 600, modelId: input.model ?? null },
+    { temperature: 0.2, maxTokens: 800, modelId: input.model ?? null },
   );
-  return { ...parseScore(result.text), model: result.model, model_id: result.modelId };
+  const parsed = parseScore(result.text);
+  let sessionId: string | null = null;
+  if (client && tenantId && userId) {
+    sessionId = crypto.randomUUID();
+    try {
+      await client.query(
+        `insert into coach_sessions
+           (id, tenant_id, user_id, source, scenario, difficulty, score, summary, strengths, improvements,
+            rubric, compliance_flags, missed_opportunities, better_response, next_drill, next_scenario, model_id, created_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+        [
+          sessionId,
+          tenantId,
+          userId,
+          input.source ?? 'transcript',
+          input.custom_scenario?.trim() ? 'custom' : input.scenario ?? null,
+          difficulty,
+          parsed.score,
+          parsed.summary,
+          JSON.stringify(parsed.strengths),
+          JSON.stringify(parsed.improvements),
+          JSON.stringify(parsed.rubric),
+          JSON.stringify(parsed.compliance_flags),
+          JSON.stringify(parsed.missed_opportunities),
+          parsed.better_response,
+          parsed.next_drill,
+          parsed.next_scenario,
+          result.modelId,
+          new Date().toISOString(),
+        ],
+      );
+    } catch {
+      sessionId = null;
+    }
+  }
+  return { ...parsed, sources, model: result.model, model_id: result.modelId, session_id: sessionId };
+}
+
+export type CoachReadiness = 'ready' | 'developing' | 'not_ready';
+
+export interface CoachSessionSummary {
+  id: string;
+  score: number;
+  scenario: string | null;
+  difficulty: string | null;
+  source: string;
+  summary: string | null;
+  created_at: string;
+}
+
+/** Progress, skill gaps and readiness for one agent, built from saved coach sessions. */
+export async function coachProgress(client: Db, tenantId: string, userId: string) {
+  const res = await client.query(
+    `select id, score, scenario, difficulty, source, summary, rubric, compliance_flags, created_at
+       from coach_sessions
+      where tenant_id = $1 and user_id = $2
+      order by created_at desc limit 50`,
+    [tenantId, userId],
+  );
+  const rows = res.rows as {
+    id: string;
+    score: number;
+    scenario: string | null;
+    difficulty: string | null;
+    source: string;
+    summary: string | null;
+    rubric: string | null;
+    compliance_flags: string | null;
+    created_at: string;
+  }[];
+
+  const toSummary = (r: (typeof rows)[number]): CoachSessionSummary => ({
+    id: r.id,
+    score: Number(r.score),
+    scenario: r.scenario ?? null,
+    difficulty: r.difficulty ?? null,
+    source: r.source,
+    summary: r.summary ?? null,
+    created_at: r.created_at,
+  });
+
+  const scores = rows.map((r) => Number(r.score));
+  const total = rows.length;
+  const avg = total > 0 ? Math.round(scores.reduce((a, b) => a + b, 0) / total) : null;
+  const best = total > 0 ? Math.max(...scores) : null;
+
+  const highFlag = (raw: string | null): boolean => {
+    if (!raw) return false;
+    try {
+      const flags = JSON.parse(raw) as { severity?: string }[];
+      return Array.isArray(flags) && flags.some((f) => f?.severity === 'high');
+    } catch {
+      return false;
+    }
+  };
+  const highFlagsRecent = rows.slice(0, 3).filter((r) => highFlag(r.compliance_flags)).length;
+
+  const days = new Set(rows.map((r) => String(r.created_at).slice(0, 10)));
+  let streak = 0;
+  const day = new Date();
+  if (!days.has(day.toISOString().slice(0, 10))) day.setUTCDate(day.getUTCDate() - 1);
+  while (days.has(day.toISOString().slice(0, 10))) {
+    streak += 1;
+    day.setUTCDate(day.getUTCDate() - 1);
+  }
+
+  const sums = new Map<SkillKey, { total: number; count: number }>();
+  for (const r of rows.slice(0, 20)) {
+    if (!r.rubric) continue;
+    try {
+      const rubric = JSON.parse(r.rubric) as { key?: string; score?: number }[];
+      if (!Array.isArray(rubric)) continue;
+      for (const item of rubric) {
+        const key = String(item?.key ?? '') as SkillKey;
+        if (!SKILL_KEYS.includes(key)) continue;
+        const n = Number(item?.score);
+        if (!Number.isFinite(n)) continue;
+        const cur = sums.get(key) ?? { total: 0, count: 0 };
+        cur.total += n;
+        cur.count += 1;
+        sums.set(key, cur);
+      }
+    } catch {
+      // ignore a damaged row
+    }
+  }
+  const skills = SKILL_KEYS.map((key) => {
+    const s = sums.get(key);
+    return { key, avg: s && s.count > 0 ? Math.round((s.total / s.count) * 10) / 10 : null, count: s?.count ?? 0 };
+  });
+
+  const last5 = scores.slice(0, 5);
+  const avgRecent = last5.length > 0 ? last5.reduce((a, b) => a + b, 0) / last5.length : 0;
+  let readiness: CoachReadiness = 'not_ready';
+  if (total > 0) {
+    if (avgRecent >= 80 && highFlagsRecent === 0) readiness = 'ready';
+    else if (avgRecent >= 60) readiness = 'developing';
+  }
+
+  const ranked = skills.filter((s) => s.avg !== null && s.count > 0).sort((a, b) => (a.avg ?? 0) - (b.avg ?? 0));
+  const drills = ranked.slice(0, 2).map((s) => ({ scenario: SKILL_TO_SCENARIO[s.key], skill: s.key, score: s.avg }));
+  if (drills.length === 0) {
+    drills.push({ scenario: 'cold_call', skill: 'opening', score: null });
+  }
+
+  return {
+    totals: { sessions: total, avg_score: avg, best_score: best, last_score: total > 0 ? scores[0] : null, streak_days: streak, high_flags_recent: highFlagsRecent },
+    skills,
+    readiness,
+    drills,
+    trend: rows.slice(0, 12).reverse().map(toSummary),
+    recent: rows.slice(0, 10).map(toSummary),
+  };
 }
 
 interface SourceRef {

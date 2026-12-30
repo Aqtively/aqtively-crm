@@ -349,7 +349,9 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
     expect(score.statusCode).toBe(200);
     expect(score.json()).toEqual({
       score: 82, summary: 'Good call.', strengths: ['Clear opening'], improvements: ['Ask about budget'],
-      model: 'gpt-4o-mini', model_id: 'custom:gpt-4o-mini',
+      rubric: [], compliance_flags: [], missed_opportunities: [], better_response: '',
+      next_drill: 'Ask about budget', next_scenario: null, sources: [],
+      model: 'gpt-4o-mini', model_id: 'custom:gpt-4o-mini', session_id: expect.any(String),
     });
   });
 

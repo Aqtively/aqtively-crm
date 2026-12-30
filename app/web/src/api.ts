@@ -240,13 +240,61 @@ export interface ReportsResponse {
   }[];
 }
 
+export interface ScoreCriterion {
+  key: string;
+  score: number;
+  note: string;
+}
+
+export interface ComplianceFlag {
+  severity: 'high' | 'medium';
+  issue: string;
+  fix: string;
+}
+
 export interface CallScore {
   score: number;
   summary: string;
   strengths: string[];
   improvements: string[];
+  rubric?: ScoreCriterion[];
+  compliance_flags?: ComplianceFlag[];
+  missed_opportunities?: string[];
+  better_response?: string;
+  next_drill?: string;
+  next_scenario?: string | null;
+  sources?: KbSource[];
   model?: string;
   model_id?: string;
+  session_id?: string | null;
+}
+
+export type CoachReadiness = 'ready' | 'developing' | 'not_ready';
+
+export interface CoachSessionSummary {
+  id: string;
+  score: number;
+  scenario: string | null;
+  difficulty: string | null;
+  source: string;
+  summary: string | null;
+  created_at: string;
+}
+
+export interface CoachProgress {
+  totals: {
+    sessions: number;
+    avg_score: number | null;
+    best_score: number | null;
+    last_score: number | null;
+    streak_days: number;
+    high_flags_recent: number;
+  };
+  skills: { key: string; avg: number | null; count: number }[];
+  readiness: CoachReadiness;
+  drills: { scenario: string; skill: string; score: number | null }[];
+  trend: CoachSessionSummary[];
+  recent: CoachSessionSummary[];
 }
 
 export interface KbDocument {
@@ -475,16 +523,31 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ question, history, model: model ?? null }),
     }),
-  aiCoach: (payload: { scenario?: string | null; custom_scenario?: string | null; message: string; history: { role: 'user' | 'assistant'; content: string }[]; model?: string | null }) =>
+  aiCoach: (payload: {
+    scenario?: string | null;
+    custom_scenario?: string | null;
+    difficulty?: string | null;
+    message: string;
+    history: { role: 'user' | 'assistant'; content: string }[];
+    model?: string | null;
+  }) =>
     request<{ reply: string; model: string; model_id: string }>('/api/ai/coach', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  aiScore: (payload: { scenario?: string | null; custom_scenario?: string | null; transcript: string; model?: string | null }) =>
+  aiScore: (payload: {
+    scenario?: string | null;
+    custom_scenario?: string | null;
+    difficulty?: string | null;
+    source?: 'roleplay' | 'transcript';
+    transcript: string;
+    model?: string | null;
+  }) =>
     request<CallScore>('/api/ai/score', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  coachProgress: () => request<CoachProgress>('/api/coach/progress'),
   kbDocuments: () => request<{ documents: KbDocument[]; chunks: number }>('/api/kb/documents'),
   addKbDocument: (payload: { title: string; source?: string | null; text: string }) =>
     request<{ document: KbDocument }>('/api/kb/documents', {

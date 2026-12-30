@@ -301,3 +301,24 @@ html.dim .chatmsg.out .bubble{background:#3a342d;color:#f3ede2}
   .view{padding:14px}
   .grid2{grid-template-columns:1fr}
 }
+
+/* AI Coach: rubric bars, compliance flags, progress */
+.skillbar{height:6px;background:var(--soft);border-radius:99px;overflow:hidden}
+.skillbar>i{display:block;height:100%;border-radius:99px}
+.flagbox{border-left:3px solid var(--line);padding:6px 10px;font-size:13px;background:var(--soft);border-radius:0 8px 8px 0}
+.flagbox.high{border-left-color:#b23b3b}
+.flagbox.medium{border-left-color:#b07d1a}
+.badge{display:inline-block;font-size:12px;font-weight:700;padding:3px 10px;border-radius:99px;margin-top:3px}
+.badge.good{background:#dff3e6;color:#1f5c39}
+.badge.mid{background:#f8ecc9;color:#7a5610}
+.badge.low{background:#f6dcdc;color:#8c2c2c}
+html.dim .badge.good{background:#22402e;color:#a8e2bd}
+html.dim .badge.mid{background:#40341c;color:#f0d48f}
+html.dim .badge.low{background:#462423;color:#f2b3b3}
+.statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-bottom:12px}
+.statbox{border:1px solid var(--line);border-radius:10px;padding:9px 11px;display:flex;flex-direction:column;gap:2px}
+.statbox b{font-size:20px}
+.trendrow{display:flex;align-items:flex-end;gap:6px;height:90px;padding:4px 0 0}
+.trendcol{flex:1 1 0;max-width:34px;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:2px}
+.trendbar{width:100%;border-radius:4px 4px 0 0}
+.trendcol small{font-size:10px;color:var(--muted)}
