@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Db } from './db.js';
 import { DomainError } from './errors.js';
 import type { CalendarEventCreateInput, CalendarEventUpdateInput } from './schemas.js';
+import { cancelAppointmentAlerts, isAppointmentEventType, scheduleAppointmentAlerts } from './appointments.js';
 
 const uuid = () => crypto.randomUUID();
 
@@ -238,6 +239,11 @@ export async function createLeadEvent(
       ip ?? null,
     ],
   );
+  if (isAppointmentEventType(input.event_type)) {
+    await scheduleAppointmentAlerts(client, tenantId, {
+      leadId: lead.id, eventId: id, title, startsAt: input.starts_at, userId,
+    });
+  }
   const event = await eventWithLead(client, tenantId, id);
   if (!event) throw new DomainError('not_found', 404, 'Event not found.');
   return event;
@@ -292,6 +298,16 @@ export async function updateLeadEvent(
       ip ?? null,
     ],
   );
+  const timingChanged = nextType !== row.event_type || nextStart !== row.starts_at;
+  if (isAppointmentEventType(nextType)) {
+    if (timingChanged) {
+      await scheduleAppointmentAlerts(client, tenantId, {
+        leadId: row.lead_id, eventId, title: nextTitle, startsAt: nextStart, userId,
+      });
+    }
+  } else {
+    await cancelAppointmentAlerts(client, tenantId, { eventId, reason: 'Event is no longer an appointment' });
+  }
   const event = await eventWithLead(client, tenantId, eventId);
   if (!event) throw new DomainError('not_found', 404, 'Event not found.');
   return event;
@@ -315,6 +331,7 @@ export async function deleteLeadEvent(
   const row = cur.rows[0] as { id: string; lead_id: string; title: string; starts_at: string } | undefined;
   if (!row) throw new DomainError('not_found', 404, 'Event not found.');
   await client.query('delete from lead_events where id = $1 and tenant_id = $2', [eventId, tenantId]);
+  await cancelAppointmentAlerts(client, tenantId, { eventId, reason: 'Appointment deleted' });
   await client.query(
     `update leads
         set next_step_label = null, next_step_at = null, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')

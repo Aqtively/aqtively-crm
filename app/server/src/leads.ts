@@ -9,6 +9,7 @@ import { listLeadScripts } from './scripts.js';
 import { getQualification } from './carrierMatch.js';
 import { callWindowForState, STATE_TIMEZONE_RANK } from './callWindow.js';
 import { STAGES } from './constants.js';
+import { cancelAppointmentAlerts } from './appointments.js';
 
 const uuid = () => crypto.randomUUID();
 
@@ -401,10 +402,11 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
   const values: unknown[] = [tenantId];
   let i = 2;
 
-  if (params.tab === 'new') where.push(`l.status = 'new'`);
-  else if (params.tab === 'hot') where.push(`l.score >= 75 and l.status not in ('lost')`);
-  else if (params.tab === 'followup') where.push(`l.status in ('contact_attempted', 'contacted', 'nurture')`);
-  else if (params.tab === 'appointment') where.push(`l.status in ('appointment_scheduled', 'appointment_completed')`);
+  if (params.tab === 'not_interested') where.push(`l.not_interested = 1`);
+  else if (params.tab === 'new') where.push(`l.status = 'new' and l.not_interested = 0`);
+  else if (params.tab === 'hot') where.push(`l.score >= 75 and l.status not in ('lost') and l.not_interested = 0`);
+  else if (params.tab === 'followup') where.push(`l.status in ('contact_attempted', 'contacted', 'nurture') and l.not_interested = 0`);
+  else if (params.tab === 'appointment') where.push(`l.status in ('appointment_scheduled', 'appointment_completed') and l.not_interested = 0`);
 
   if (params.language === 'en' || params.language === 'es') {
     values.push(params.language);
@@ -437,7 +439,7 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
   }
 
   const sql = `
-    select l.id, l.status, l.score, l.product_interest, l.language, l.next_step_label, l.next_step_at,
+    select l.id, l.status, l.score, l.product_interest, l.language, l.not_interested, l.next_step_label, l.next_step_at,
            l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.person_id,
            l.referred_by_lead_id,
            p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.contact_type, p.dnc,
@@ -463,7 +465,7 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
 
 export async function getLeadDetail(client: Db, leadId: string, tenantId: string): Promise<unknown | null> {
   const lead = await client.query(
-    `select l.id, l.status, l.score, l.score_reasons, l.product_interest, l.language, l.next_step_label,
+    `select l.id, l.status, l.score, l.score_reasons, l.product_interest, l.language, l.not_interested, l.next_step_label,
             l.next_step_at, l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.source_detail,
             l.person_id, l.referred_by_lead_id,
             p.first_name, p.last_name, p.email, p.email_normalized, p.phone_e164, p.phone_normalized,
@@ -482,6 +484,7 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
   const leadRow: Record<string, any> = {
     ...lead.rows[0],
     dnc: Boolean(lead.rows[0].dnc),
+    not_interested: Boolean(lead.rows[0].not_interested),
     ...callWindowForState(lead.rows[0].state),
   };
   const company = leadRow.company_id
@@ -610,7 +613,7 @@ export async function updateLead(
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (!UUID_RE.test(leadId)) throw new DomainError('not_found', 404, 'Lead not found.');
   const cur = await client.query(
-    'select id, person_id, status, language, next_step_label, next_step_at from leads where id = $1 and tenant_id = $2 and deleted_at is null limit 1',
+    'select id, person_id, status, language, not_interested, next_step_label, next_step_at from leads where id = $1 and tenant_id = $2 and deleted_at is null limit 1',
     [leadId, tenantId],
   );
   const row = cur.rows[0];
@@ -620,8 +623,17 @@ export async function updateLead(
   const nextLabel = input.next_step_label !== undefined ? (input.next_step_label ?? null) : (row.next_step_label ?? null);
   const nextAt = input.next_step_at !== undefined ? (input.next_step_at ?? null) : (row.next_step_at ?? null);
   const nextLanguage = input.language ?? (row.language as string);
+  const nextNotInterested = input.not_interested !== undefined ? (input.not_interested ? 1 : 0) : Number(row.not_interested ?? 0);
   const stageChanged = Boolean(input.status && input.status !== row.status);
   const languageChanged = Boolean(input.language && input.language !== row.language);
+  const notInterestedChanged = Boolean(input.not_interested !== undefined && nextNotInterested !== Number(row.not_interested ?? 0));
+
+  if (stageChanged && nextStatus !== 'appointment_scheduled') {
+    await cancelAppointmentAlerts(client, tenantId, { leadId, reason: 'Stage changed' });
+  }
+  if (nextNotInterested) {
+    await cancelAppointmentAlerts(client, tenantId, { leadId, reason: 'Lead marked not interested' });
+  }
 
   if (stageChanged) {
     await client.query(
@@ -638,23 +650,23 @@ export async function updateLead(
 
   await client.query(
     `update leads
-        set status = $2, next_step_label = $3, next_step_at = $4, language = $5,
+        set status = $2, next_step_label = $3, next_step_at = $4, language = $5, not_interested = $7,
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
       where id = $1 and tenant_id = $6`,
-    [leadId, nextStatus, nextLabel, nextAt, nextLanguage, tenantId],
+    [leadId, nextStatus, nextLabel, nextAt, nextLanguage, tenantId, nextNotInterested],
   );
   await client.query(
     `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
      values ($1, 'user', $2, $3, 'lead', $4, $5, $6)`,
     [
       tenantId, userId,
-      stageChanged ? 'lead.stage_changed' : languageChanged ? 'lead.language_updated' : 'lead.next_step_updated',
+      stageChanged ? 'lead.stage_changed' : languageChanged ? 'lead.language_updated' : notInterestedChanged ? 'lead.not_interested_updated' : 'lead.next_step_updated',
       leadId,
-      JSON.stringify({ status: nextStatus, language: nextLanguage, next_step_label: nextLabel, next_step_at: nextAt }),
+      JSON.stringify({ status: nextStatus, language: nextLanguage, not_interested: Boolean(nextNotInterested), next_step_label: nextLabel, next_step_at: nextAt }),
       ip ?? null,
     ],
   );
-  return { lead_id: leadId, status: nextStatus, language: nextLanguage, next_step_label: nextLabel, next_step_at: nextAt };
+  return { lead_id: leadId, status: nextStatus, language: nextLanguage, not_interested: Boolean(nextNotInterested), next_step_label: nextLabel, next_step_at: nextAt };
 }
 
 /**

@@ -4,6 +4,7 @@ import { DomainError } from './errors.js';
 import { normalizeEmail, normalizePhone, normalizeState, isEmail } from './normalize.js';
 import { PRODUCTS } from './constants.js';
 import { createLead } from './leads.js';
+import { cancelAppointmentAlerts, scheduleAppointmentAlerts } from './appointments.js';
 import { consentItemSchema, leadInputSchema, type LeadInput } from './schemas.js';
 
 const uuid = () => crypto.randomUUID();
@@ -292,6 +293,16 @@ async function applyBookingToLead(
     await client.query('update leads set next_step_label = $2, next_step_at = $3 where id = $1 and tenant_id = $4', [
       leadId, label, b.startTime, tenantId,
     ]);
+  }
+
+  if (b.status === 'booked' || b.status === 'rescheduled') {
+    if (nextStage === 'appointment_scheduled' || current === 'appointment_scheduled') {
+      await scheduleAppointmentAlerts(client, tenantId, {
+        leadId, bookingId, title: b.title ?? b.provider, startsAt: b.startTime.toISOString(), userId: null,
+      });
+    }
+  } else if (b.status === 'cancelled' || b.status === 'completed') {
+    await cancelAppointmentAlerts(client, tenantId, { bookingId, reason: 'Booking ' + b.status });
   }
 
   const action =

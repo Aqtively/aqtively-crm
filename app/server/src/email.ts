@@ -322,7 +322,7 @@ export async function ensureWarmupJobs(client: Db, tenantId: string, now: Date =
 
 export interface EmailJobPayload {
   id: string;
-  kind: 'warmup' | 'blast';
+  kind: 'warmup' | 'blast' | 'alert';
   from: string;
   from_name: string;
   reply_to: string | null;

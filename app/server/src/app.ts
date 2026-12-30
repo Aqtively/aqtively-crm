@@ -34,6 +34,9 @@ import {
 import { getBranding, updateBranding } from './branding.js';
 import { getLeadBookings, ingestBooking, listBookings } from './bookings.js';
 import { createLeadEvent, deleteLeadEvent, listCalendarEvents, updateLeadEvent } from './calendarEvents.js';
+import {
+  acknowledgeAppointmentAlert, listAppointmentAlertPopups, listMissedAppointments, listRecentAppointmentAlerts, processDueAppointmentAlerts,
+} from './appointments.js';
 import { agentReply, getConversation, listConversations, startChat, visitorMessages, visitorSend } from './inbox.js';
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
@@ -1314,6 +1317,35 @@ export async function buildApp(): Promise<FastifyInstance> {
     return { bookings: rows };
   });
 
+  // ---------- Appointment alerts and missed appointments ----------
+  app.get('/api/appointments/alerts', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, async (c) => {
+      await processDueAppointmentAlerts(c, config.tenantId);
+      const popups = await listAppointmentAlertPopups(c, config.tenantId);
+      const recent = await listRecentAppointmentAlerts(c, config.tenantId);
+      return { popups, recent };
+    });
+  });
+
+  app.post('/api/appointments/alerts/:id/ack', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const ok = await withTenant(config.tenantId, (c) => acknowledgeAppointmentAlert(c, config.tenantId, id));
+    if (!ok) return reply.code(404).send({ error: 'not_found' });
+    return { ok: true };
+  });
+
+  app.get('/api/appointments/missed', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const missed = await withTenant(config.tenantId, (c) => listMissedAppointments(c, config.tenantId));
+    return { missed };
+  });
+
   // ---------- Phase 19: calendar events for leads ----------
   app.get('/api/calendar/events', async (req, reply) => {
     const user = await requireUser(req, reply);
@@ -1336,9 +1368,11 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = calendarEventCreateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const event = await withTenant(config.tenantId, (c) =>
-        createLeadEvent(c, config.tenantId, parsed.data, user.id, req.ip),
-      );
+      const event = await withTenant(config.tenantId, async (c) => {
+        const created = await createLeadEvent(c, config.tenantId, parsed.data, user.id, req.ip);
+        await processDueAppointmentAlerts(c, config.tenantId);
+        return created;
+      });
       return reply.code(201).send({ event });
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -1354,9 +1388,11 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = calendarEventUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const event = await withTenant(config.tenantId, (c) =>
-        updateLeadEvent(c, config.tenantId, id, parsed.data, user.id, req.ip),
-      );
+      const event = await withTenant(config.tenantId, async (c) => {
+        const updated = await updateLeadEvent(c, config.tenantId, id, parsed.data, user.id, req.ip);
+        await processDueAppointmentAlerts(c, config.tenantId);
+        return updated;
+      });
       return { event };
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -1890,6 +1926,18 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
     req.log.error({ err }, 'unhandled error');
     return reply.code(500).send({ error: 'server_error' });
+  });
+
+  // Process due appointment reminders in the background while the server is awake.
+  let alertTimer: NodeJS.Timeout | null = null;
+  app.addHook('onReady', async () => {
+    alertTimer = setInterval(() => {
+      withTenant(config.tenantId, (c) => processDueAppointmentAlerts(c, config.tenantId)).catch(() => {});
+    }, 60_000);
+    alertTimer.unref?.();
+  });
+  app.addHook('onClose', async () => {
+    if (alertTimer) clearInterval(alertTimer);
   });
 
   return app;

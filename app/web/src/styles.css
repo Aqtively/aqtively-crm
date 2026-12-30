@@ -610,3 +610,22 @@ body:has(.dialbar) .queuebar{bottom:140px}
 .emailhist-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .emailhist-meta{font-size:11.5px;margin:3px 0 4px}
 .emailbody{margin:8px 0 0;padding:8px 10px;border-radius:8px;background:rgba(127,127,127,.08);font-family:inherit;font-size:12.5px;white-space:pre-wrap;word-break:break-word}
+
+/* Appointment alerts, missed appointments and Not interested */
+.b-ni{background:#fde8e8;color:#a61b1b}
+.missed-list{display:flex;flex-direction:column;gap:8px;padding:0 14px 12px}
+.missed-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;border:1px solid var(--line);border-left:3px solid #d97706;border-radius:8px;padding:8px 10px}
+.missed-info{min-width:0;flex:1 1 240px;font-size:12.5px}
+.missed-info b{font-size:13px}
+.missed-actions{display:flex;gap:6px;flex-wrap:wrap}
+.alert-list{display:flex;flex-direction:column;gap:6px;padding:0 14px 12px}
+.alert-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;padding:5px 0;border-bottom:1px solid var(--line)}
+.alert-row:last-child{border-bottom:0}
+.alert-msg{flex:1 1 240px;min-width:0}
+.alert-err{flex-basis:100%;color:#a61b1b;font-size:11.5px}
+.alertch-popup{background:#eef4ff;color:#173a7a}
+.alertch-email{background:#e6f7f1;color:#065f46}
+.alertch-sms{background:#fff4e0;color:#8a4a00}
+.alertpop-back{z-index:140}
+.alertpop{border-top:4px solid #2563eb}
+.alertpop-msg{margin:0;font-size:14px;line-height:1.5;font-weight:600}

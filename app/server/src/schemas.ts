@@ -432,6 +432,7 @@ export type MediaAvatarInput = z.infer<typeof mediaAvatarSchema>;
 export const leadUpdateSchema = z.object({
   status: z.enum(STAGES).optional(),
   language: z.enum(['en', 'es']).optional(),
+  not_interested: z.boolean().optional(),
   next_step_label: optionalText(200),
   next_step_at: z.string().datetime().optional().nullable(),
 });

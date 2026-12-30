@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { api, type BookingListItem, type CalendarEvent, type LeadListItem } from '../api';
+import { api, type BookingListItem, type CalendarEvent, type LeadListItem, type MissedAppointment, type RecentAppointmentAlert } from '../api';
 import { useI18n } from '../i18nContext';
 
 const EVENT_TYPES = ['appointment', 'schedule', 'follow_up', 'call_back', 'other'] as const;
@@ -56,6 +56,10 @@ export function BookingsPage() {
   });
   const [modal, setModal] = useState<ModalState | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const [missed, setMissed] = useState<MissedAppointment[]>([]);
+  const [missedBusy, setMissedBusy] = useState<string | null>(null);
+  const [missedError, setMissedError] = useState(false);
+  const [recentAlerts, setRecentAlerts] = useState<RecentAppointmentAlert[]>([]);
 
   useEffect(() => {
     let cancel = false;
@@ -84,6 +88,25 @@ export function BookingsPage() {
       .leads()
       .then((r) => setLeads(r.leads))
       .catch(() => {});
+  }, [refresh]);
+
+  useEffect(() => {
+    let cancel = false;
+    api
+      .missedAppointments()
+      .then((r) => {
+        if (!cancel) setMissed(r.missed);
+      })
+      .catch(() => {});
+    api
+      .appointmentAlerts()
+      .then((r) => {
+        if (!cancel) setRecentAlerts(r.recent);
+      })
+      .catch(() => {});
+    return () => {
+      cancel = true;
+    };
   }, [refresh]);
 
   const gridStart = useMemo(() => {
@@ -163,10 +186,44 @@ export function BookingsPage() {
   function onSaved(ev?: CalendarEvent) {
     setModal(null);
     setRefresh((r) => r + 1);
+    window.dispatchEvent(new Event('aqtively:alerts'));
     if (ev) {
       const d = new Date(ev.starts_at);
       setViewMonth(new Date(d.getFullYear(), d.getMonth(), 1));
     }
+  }
+
+  async function markMissed(m: MissedAppointment, action: 'completed' | 'not_interested') {
+    setMissedBusy(m.id);
+    setMissedError(false);
+    try {
+      if (action === 'completed') await api.updateLead(m.lead_id, { status: 'appointment_completed' });
+      else await api.updateLead(m.lead_id, { not_interested: true });
+      setRefresh((r) => r + 1);
+      window.dispatchEvent(new Event('aqtively:alerts'));
+    } catch {
+      setMissedError(true);
+    } finally {
+      setMissedBusy(null);
+    }
+  }
+
+  function rescheduleMissed(m: MissedAppointment) {
+    if (m.source === 'booking') return;
+    if (m.source === 'crm' && m.event_id) {
+      const ev = events.find((e) => e.id === m.event_id) ?? {
+        id: m.event_id, source: 'crm' as const, event_type: 'appointment', title: m.title, starts_at: m.starts_at,
+        duration_minutes: m.duration_minutes, notes: m.notes, lead_id: m.lead_id, lead_name: m.lead_name, lead_phone: m.lead_phone,
+      };
+      setModal({ kind: 'edit', event: ev });
+      return;
+    }
+    const prefill: CalendarEvent = {
+      id: m.id, source: 'next_step', event_type: 'appointment', title: m.title, starts_at: m.starts_at,
+      duration_minutes: m.duration_minutes, notes: m.notes, lead_id: m.lead_id, lead_name: m.lead_name, lead_phone: m.lead_phone,
+    };
+    const { date, time } = localDateTime(m.starts_at);
+    setModal({ kind: 'new', date, time, prefill });
   }
 
   return (
@@ -185,6 +242,63 @@ export function BookingsPage() {
           </button>
         </div>
       </div>
+
+      <div className="panel missed-panel" style={{ marginBottom: 16 }}>
+        <div className="cal-listhead">
+          <h3>{t('missed.title')} ({missed.length})</h3>
+          <p className="muted" style={{ fontSize: 12, margin: '0 0 8px' }}>{t('missed.hint')}</p>
+        </div>
+        {missed.length === 0 ? (
+          <div className="helper" style={{ padding: '0 14px 12px' }}>{t('missed.empty')}</div>
+        ) : (
+          <div className="missed-list">
+            {missed.map((m) => (
+              <div className="missed-row" key={m.id}>
+                <div className="missed-info">
+                  <b>{m.lead_name}</b>
+                  {m.lead_phone ? <span className="muted"> · {m.lead_phone}</span> : null}
+                  <div>{m.title} · {fmtDateTime(m.starts_at)}</div>
+                </div>
+                <div className="missed-actions">
+                  {m.source !== 'booking' && (
+                    <button type="button" className="btn sm" disabled={missedBusy === m.id} onClick={() => rescheduleMissed(m)}>
+                      {t('missed.reschedule')}
+                    </button>
+                  )}
+                  <button type="button" className="btn sm" disabled={missedBusy === m.id} onClick={() => void markMissed(m, 'completed')}>
+                    {t('missed.complete')}
+                  </button>
+                  <button type="button" className="btn sm" disabled={missedBusy === m.id} onClick={() => void markMissed(m, 'not_interested')}>
+                    {t('missed.notInterested')}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {missedError && <div className="err" style={{ padding: '0 14px 10px' }}>{t('missed.error')}</div>}
+      </div>
+
+      {recentAlerts.length > 0 && (
+        <div className="panel missed-panel" style={{ marginBottom: 16 }}>
+          <div className="cal-listhead">
+            <h3>{t('alerts.recentTitle')}</h3>
+            <p className="muted" style={{ fontSize: 12, margin: '0 0 8px' }}>{t('alerts.recentHint')}</p>
+          </div>
+          <div className="alert-list">
+            {recentAlerts.slice(0, 8).map((a) => (
+              <div className="alert-row" key={a.id}>
+                <span className={`badge alertch-${a.channel}`}>{t(`alerts.channel.${a.channel}`)}</span>
+                <span className="alert-msg">{a.message}</span>
+                <span className={`badge ${a.status === 'failed' ? 'b-hot' : a.status === 'sent' || a.status === 'acknowledged' ? 'b-issued' : 'b-new'}`}>
+                  {t(`alerts.status.${a.status}`)}
+                </span>
+                {a.error && <div className="alert-err">{a.error}</div>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="panel" style={{ marginBottom: 16 }}>
         <div className="calhead">
@@ -369,7 +483,12 @@ function CalendarEventModal({
   });
   const [leadSearch, setLeadSearch] = useState('');
   const [eventType, setEventType] = useState<EventType>(() => {
-    if (modal.kind === 'new') return modal.prefill ? 'follow_up' : 'appointment';
+    if (modal.kind === 'new') {
+      if (!modal.prefill) return 'appointment';
+      return (EVENT_TYPES as readonly string[]).includes(modal.prefill.event_type)
+        ? (modal.prefill.event_type as EventType)
+        : 'follow_up';
+    }
     if (modal.kind === 'edit') {
       const v = modal.event.event_type;
       return (EVENT_TYPES as readonly string[]).includes(v) ? (v as EventType) : 'follow_up';
@@ -577,6 +696,9 @@ function CalendarEventModal({
               <label htmlFor="cal-notes">{t('calendar.notesLabel')}</label>
               <textarea id="cal-notes" rows={3} maxLength={1000} value={notes} onChange={(e) => setNotes(e.target.value)} />
             </div>
+            {(eventType === 'appointment' || eventType === 'schedule') && (
+              <p className="helper" style={{ marginTop: 8 }}>{t('calendar.alertsNote')}</p>
+            )}
           </div>
           <div className="modal-foot" style={{ justifyContent: editing ? 'space-between' : 'flex-end' }}>
             {editing && (

@@ -46,6 +46,7 @@ export interface LeadListItem {
   source_key: string;
   source_channel: string;
   owner_name: string | null;
+  not_interested?: boolean | number;
   contact_type?: 'residential' | 'business';
   company_name?: string | null;
   referred_by_lead_id?: string | null;
@@ -103,6 +104,46 @@ export interface ImportLeadsResult {
   skipped: number;
   failed: number;
   results: ImportLeadRowOutcome[];
+}
+
+export interface MissedAppointment {
+  id: string;
+  source: 'crm' | 'booking' | 'next_step';
+  event_id: string | null;
+  lead_id: string;
+  lead_name: string;
+  lead_phone: string | null;
+  title: string;
+  starts_at: string;
+  duration_minutes: number;
+  notes: string | null;
+}
+
+export interface AppointmentAlertPopup {
+  id: string;
+  lead_id: string;
+  event_id: string | null;
+  kind: string;
+  title: string;
+  message: string;
+  due_at: string;
+}
+
+export interface RecentAppointmentAlert {
+  id: string;
+  lead_id: string;
+  lead_name?: string;
+  channel: 'popup' | 'email' | 'sms';
+  kind: string;
+  status: string;
+  title: string;
+  message: string;
+  due_at: string;
+  recipient?: string | null;
+  error?: string | null;
+  sent_at?: string | null;
+  ack_at?: string | null;
+  created_at?: string;
 }
 
 export interface CalendarEvent {
@@ -289,6 +330,7 @@ export interface LeadDetailResponse {
     language?: 'en' | 'es';
     next_step_label: string | null;
     next_step_at: string | null;
+    not_interested?: boolean;
     first_seen_at: string;
     last_contacted_at: string | null;
     do_not_contact: boolean;
@@ -971,8 +1013,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ body }),
     }),
-  updateLead: (leadId: string, payload: { status?: string; language?: 'en' | 'es'; next_step_label?: string | null; next_step_at?: string | null }) =>
-    request<{ lead_id: string; status: string; language?: string; next_step_label: string | null; next_step_at: string | null }>(`/api/leads/${leadId}`, {
+  updateLead: (leadId: string, payload: { status?: string; language?: 'en' | 'es'; not_interested?: boolean; next_step_label?: string | null; next_step_at?: string | null }) =>
+    request<{ lead_id: string; status: string; language?: string; not_interested?: boolean; next_step_label: string | null; next_step_at: string | null }>(`/api/leads/${leadId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
@@ -1074,6 +1116,9 @@ export const api = {
     payload: { event_type?: string; title?: string | null; starts_at?: string; duration_minutes?: number; notes?: string | null },
   ) => request<{ event: CalendarEvent }>(`/api/calendar/events/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteCalendarEvent: (id: string) => request<{ deleted: string }>(`/api/calendar/events/${id}`, { method: 'DELETE' }),
+  appointmentAlerts: () => request<{ popups: AppointmentAlertPopup[]; recent: RecentAppointmentAlert[] }>('/api/appointments/alerts'),
+  ackAppointmentAlert: (id: string) => request<{ ok: boolean }>(`/api/appointments/alerts/${id}/ack`, { method: 'POST' }),
+  missedAppointments: () => request<{ missed: MissedAppointment[] }>('/api/appointments/missed'),
   inboxConversations: () => request<{ conversations: ConversationListItem[] }>('/api/inbox/conversations'),
   inboxConversation: (id: string) => request<ConversationDetail>(`/api/inbox/conversations/${id}`),
   inboxReply: (id: string, body: string) =>

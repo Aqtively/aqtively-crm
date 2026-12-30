@@ -19,7 +19,7 @@ import { callWindowOpen, localTimeLabel, useNow, type LeadSort } from '../callWi
 import { DialButton } from '../components/DialButton';
 import { EmailLeadModal } from '../components/EmailLeadModal';
 
-const TABS = ['all', 'new', 'hot', 'followup', 'appointment'] as const;
+const TABS = ['all', 'new', 'hot', 'followup', 'appointment', 'not_interested'] as const;
 const STAGE_KEYS = [
   'new', 'contact_attempted', 'contacted', 'appointment_scheduled', 'appointment_completed',
   'needs_analysis', 'presentation', 'application_submitted', 'underwriting', 'approved',
@@ -229,7 +229,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
 
   // Dial queue: callable leads in the current tab, search, language filter and sort order.
   const callableLeads = useMemo(
-    () => leads.filter((l) => Boolean(l.phone_e164) && !(l.do_not_contact || l.dnc) && callWindowOpen(l, now)),
+    () => leads.filter((l) => Boolean(l.phone_e164) && !(l.do_not_contact || l.dnc) && !l.not_interested && callWindowOpen(l, now)),
     [leads, now],
   );
   const queueIndex = openId ? callableLeads.findIndex((l) => l.id === openId) : -1;
@@ -618,6 +618,9 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
                     <td>{productLabel(l.product_interest)}</td>
                     <td>
                       <span className={`badge ${stageBadge(l.status)}`}>{t(`stage.${l.status}`)}</span>
+                      {l.not_interested ? (
+                        <span className="badge b-ni" style={{ marginLeft: 5 }}>{t('leads.notInterestedBadge')}</span>
+                      ) : null}
                       {l.do_not_contact && (
                         <span className="badge b-hot" style={{ marginLeft: 5 }}>{t('detail.dnc')}</span>
                       )}
@@ -747,6 +750,8 @@ function LeadRecord({
   // Stage and next step
   const [stageBusy, setStageBusy] = useState(false);
   const [stageError, setStageError] = useState(false);
+  const [notBusy, setNotBusy] = useState(false);
+  const [notError, setNotError] = useState(false);
   const [editingNext, setEditingNext] = useState(false);
   const [nextLabel, setNextLabel] = useState('');
   const [nextAt, setNextAt] = useState('');
@@ -933,6 +938,22 @@ function LeadRecord({
     }
   }
 
+  async function toggleNotInterested() {
+    if (!detail?.lead) return;
+    setNotBusy(true);
+    setNotError(false);
+    try {
+      await api.updateLead(leadId, { not_interested: !detail.lead.not_interested });
+      setLocalRefresh((r) => r + 1);
+      onChanged();
+      window.dispatchEvent(new Event('aqtively:alerts'));
+    } catch {
+      setNotError(true);
+    } finally {
+      setNotBusy(false);
+    }
+  }
+
   function startNextEdit() {
     setNextLabel(detail?.lead.next_step_label ?? '');
     setNextAt(isoToLocalInput(detail?.lead.next_step_at ?? null));
@@ -1108,6 +1129,7 @@ function LeadRecord({
                 </p>
               </div>
               <div className="record-badges">
+                {lead.not_interested && <span className="badge b-ni">{t('leads.notInterestedBadge')}</span>}
                 <select
                   className="stage-select"
                   value={lead.status}
@@ -1132,8 +1154,19 @@ function LeadRecord({
               <button type="button" className="btn" onClick={openText}>{t('detail.text')}</button>
               <button type="button" className="btn" onClick={() => setEmailOpen(true)}>{t('detail.emailBtn')}</button>
               <button type="button" className="btn" onClick={() => noteRef.current?.focus()}>{t('detail.note')}</button>
+              <button
+                type="button"
+                className={`btn${lead.not_interested ? ' danger' : ''}`}
+                aria-pressed={Boolean(lead.not_interested)}
+                disabled={notBusy}
+                title={t('detail.notInterestedHint')}
+                onClick={() => void toggleNotInterested()}
+              >
+                {lead.not_interested ? t('detail.notInterestedActive') : t('detail.notInterested')}
+              </button>
               <button type="button" className="btn primary" onClick={() => setQualifyOpen(true)}>{t('qualify.title')}</button>
             </div>
+            {notError && <span className="err">{t('detail.notInterestedError')}</span>}
           </div>
 
           {expanded && <div className="expand-back" onClick={() => setExpanded(null)} />}

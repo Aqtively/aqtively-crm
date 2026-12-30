@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { api, ApiError, type SessionUser } from './api';
+import { api, ApiError, type AppointmentAlertPopup, type SessionUser } from './api';
 import { useBranding } from './branding';
 import { LanguageSwitch, useI18n } from './i18nContext';
 import { LeadsPage } from './pages/LeadsPage';
@@ -19,6 +19,72 @@ import { DialerPage } from './pages/DialerPage';
 import { EmailPage } from './pages/EmailPage';
 import { DialRetryBar } from './components/DialRetryBar';
 import { BridgeCallBar } from './components/BridgeCallBar';
+
+/** Shows due appointment alert popups on screen until the user clicks OK. */
+function AppointmentAlertHost() {
+  const { t } = useI18n();
+  const [popups, setPopups] = useState<AppointmentAlertPopup[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let cancel = false;
+    const load = () => {
+      api
+        .appointmentAlerts()
+        .then((r) => {
+          if (!cancel) setPopups(r.popups);
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = window.setInterval(load, 15000);
+    const onAlerts = () => load();
+    const onFocus = () => load();
+    window.addEventListener('aqtively:alerts', onAlerts);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancel = true;
+      window.clearInterval(timer);
+      window.removeEventListener('aqtively:alerts', onAlerts);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, []);
+
+  async function ack(id: string) {
+    setBusy(true);
+    try {
+      await api.ackAppointmentAlert(id);
+      setPopups((prev) => prev.filter((p) => p.id !== id));
+      const r = await api.appointmentAlerts();
+      setPopups(r.popups);
+    } catch {
+      // Keep the popup if the click could not be saved.
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const current = popups[0];
+  if (!current) return null;
+  return (
+    <div className="modal-back alertpop-back" role="alertdialog" aria-modal="true" aria-label={t('alerts.popupTitle')}>
+      <div className="modal alertpop" style={{ maxWidth: 430 }}>
+        <div className="modal-head">
+          <h2>⏰ {t('alerts.popupTitle')}</h2>
+        </div>
+        <div className="modal-body">
+          <p className="alertpop-msg">{current.message}</p>
+          {popups.length > 1 && <p className="muted">{t('alerts.more').replace('{n}', String(popups.length - 1))}</p>}
+        </div>
+        <div className="modal-foot" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="btn primary" disabled={busy} onClick={() => void ack(current.id)}>
+            {t('alerts.ok')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'calls' | 'live' | 'voice' | 'dialer' | 'email' | 'assistant' | 'coach' | 'media' | 'reports' | 'settings' | 'soon';
 
@@ -426,6 +492,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
         </div>
         <DialRetryBar />
         <BridgeCallBar />
+        <AppointmentAlertHost />
       </div>
     </div>
   );
