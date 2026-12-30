@@ -1,7 +1,7 @@
 # Aqtively CRM — Phase 1: Lead database
 
 Self-owned life insurance lead database with basic login, a universal lead intake API, an English/Spanish UI, white-label branding, and calendar booking intake.
-Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, bookings, pipeline view, dashboard, branding settings. No telephony, email, or AI yet.
+It now covers leads, consent and attribution, bookings, inbox and web chat, calls and reports, the AI assistant and Coach, Media Studio jobs, the knowledge base, AI voice call records and the outbound AI dialer. Phone service, email and SMS still need accounts and keys.
 
 ## What is included
 
@@ -19,7 +19,7 @@ Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, b
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 47 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering).
+- **Tests:** 67 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), and the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking).
 
 ## Phase 2: communications and AI
 
@@ -69,6 +69,18 @@ CRM side of the phone agents: a call webhook, two booking tools and a **Voice Ca
 - **Settings:** `VOICE_WEBHOOK_TOKEN`, `VOICE_PROVIDER` (default `dograh`), `CALCOM_API_KEY`, `CALCOM_EVENT_TYPE_ID`, optional `CALCOM_TIMEZONE`, `CALCOM_SLOT_MINUTES`, `CALCOM_API_BASE`, `CALCOM_API_VERSION`. The phone agent (Dograh, Pipecat or other) runs on its own server with a phone provider; the CRM does not place calls itself.
 - **Consent and disclosure:** recordings and transcripts need consent under state law; the agent must disclose that it is an AI assistant, and outbound calls need prior consent. This build stores what the agent sends; it does not screen the Do Not Call list.
 
+### Outbound AI dialer
+
+A queue of leads for the phone agent to call, on the Dialer page (menu: **Dialer**).
+
+- **Limits from env:** `VOICE_MAX_CONCURRENT` (default 6, max 12) sets how many lines can be dialing at the same time. `VOICE_CALLING_HOURS` (default `08:00-21:00`) and `VOICE_TIMEZONE` (default `CALCOM_TIMEZONE`, then `America/New_York`) set the calling window. `VOICE_MAX_ATTEMPTS` (default 3) and `VOICE_CLAIM_TIMEOUT_MINUTES` (default 10) set retries and stale-claim recovery. A no-answer or failed call goes back to the queue while tries remain, then closes as done or failed.
+- **Off by default:** the dialer starts paused. The owner turns it on (or pauses it) with one button; the state is stored in `dialer_control`. Every queue, claim and pause writes an audit event.
+- **Who can be queued:** a lead needs a phone number, a granted call consent (`person_contact_permissions`, channel `call`), no do-not-contact flag, no entry on the suppression list, and a lead stage that is not closed. The page lists only leads with granted call consent. The same rules are checked again when the agent claims the call, so a revoked consent cancels the job.
+- **Owner routes (login):** `GET /api/dialer/status`, `GET /api/dialer/jobs`, `POST /api/dialer/queue` (`{ "lead_ids": [...] }` or `{ "auto": true, "limit": 10 }`), `POST /api/dialer/jobs/:id/cancel`, `POST /api/dialer/pause` (`{ "paused": true|false }`).
+- **Agent routes (`x-voice-token`):** `POST /api/dialer/claim` (`{ "worker_id": "agent-1" }`) returns one job or `{ job: null, reason }` with `paused`, `outside_calling_hours`, `max_concurrent` or `empty`. The agent calls it again for each free line, so at most `VOICE_MAX_CONCURRENT` jobs are out at once. `POST /api/dialer/jobs/:id/complete` (`{ "result": "done" | "no_answer" | "failed", "outcome", "voice_call_id" }`) closes the job and is safe to repeat. A call event to `/api/voice/events` with `job_id` also closes the job and links the call.
+- **Table:** `dialer_jobs` and `dialer_control` (migration `009_dialer.sql`). A job has attempts, max attempts, worker, timestamps, outcome, call status, call id and error. A claimed job with no result after the timeout returns to the queue, or fails after max attempts.
+- **What the CRM does not do:** it does not dial, does not pace extra calls beyond the line cap, and does not screen the national Do Not Call list. The agent must say it is an AI assistant, and the owner must keep abandoned calls and calling rules under counsel review.
+
 ## Quick start (this workspace)
 
 Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.
@@ -88,7 +100,7 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `npm test` | Runs the 50 integration tests against a temporary local libSQL file |
+| `npm test` | Runs the 67 integration tests against a temporary local libSQL file |
 | `npm run db:reset` | Drops the local tables and data, runs migrations and seeds again |
 | `npm run db:turso` | Creates the schema in your Turso database (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) |
 | `npm run db:copy` | Copies local data (leads, branding, bookings, users) to Turso |
@@ -258,6 +270,8 @@ All active API keys work for bookings. No provider allow-list or plan check exis
 | GET | `/api/bookings` | Calendar bookings with their leads |
 | GET | `/api/voice/status` | Which voice and calendar settings are set (no keys) |
 | GET | `/api/voice/calls` | AI voice calls with transcript and linked booking |
+| GET | `/api/dialer/status` | Dialer lines in use, pause state, calling hours and counts |
+| GET | `/api/dialer/jobs` | Recent dial jobs with lead, status, attempts and outcome |
 | GET | `/api/dashboard` | Counts, stages, source mix |
 | GET | `/api/meta` | States, stages, products |
 | GET | `/api/health` | Health check |
@@ -313,4 +327,4 @@ app/
 
 ## Next phase (not built)
 
-Email (Microsoft 365 Graph), SMS/WhatsApp adapters, telephony (WebRTC + Asterisk), AI transcription/coach/assistant, stage-change editing, CSV import, tasks and reminders, teams and permissions beyond owner, multi-tenant login selector, two-way calendar sync.
+Email (Microsoft 365 Graph), SMS/WhatsApp adapters, browser softphone (WebRTC + Asterisk/FreeSWITCH), call recording and voicemail, services for applications/policies/commissions, tasks and reminders, CSV import and full export, teams and permissions beyond owner/admin, multi-tenant login selector, two-way calendar sync, national Do Not Call screening, and the phone agent server that runs the inbound and outbound calls.

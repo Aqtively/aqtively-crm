@@ -5,6 +5,7 @@ import { ingestBooking } from './bookings.js';
 import { nextStageForCall } from './calls.js';
 import { isEmail, normalizePhone } from './normalize.js';
 import type { VoiceAvailabilityInput, VoiceBookInput, VoiceEventInput, VoiceTurn } from './schemas.js';
+import { dialerJobLead, linkEventToDialerJob } from './dialer.js';
 
 /**
  * Phase 5: AI voice agents.
@@ -243,7 +244,8 @@ export async function ingestVoiceEvent(
   const direction = input.direction ?? 'inbound';
   const callerNumberRaw = direction === 'outbound' ? input.to_number ?? input.from_number : input.from_number ?? input.to_number;
   const callerPhone = normalizePhone(callerNumberRaw);
-  const lead = await resolveLead(client, tenantId, input.lead_id ?? null, callerPhone);
+  const jobInfo = input.job_id ? await dialerJobLead(client, tenantId, input.job_id) : null;
+  const lead = await resolveLead(client, tenantId, input.lead_id ?? jobInfo?.leadId ?? null, callerPhone);
 
   let bookingId: string | null = null;
   if (input.booking_id && UUID_RE.test(input.booking_id)) {
@@ -308,6 +310,12 @@ export async function ingestVoiceEvent(
   if (lead && (!existing || outcomeChanged)) {
     await addCallActivity(client, tenantId, lead, callId, {
       direction, provider, status, outcome, summary, durationSeconds: duration, recordingUrl, bookingId: finalBookingId,
+    });
+  }
+
+  if (input.job_id) {
+    await linkEventToDialerJob(client, tenantId, input.job_id, {
+      callId, callStatus: status, outcome, finishedAt: endedAt,
     });
   }
 

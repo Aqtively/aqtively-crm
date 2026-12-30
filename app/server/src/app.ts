@@ -12,7 +12,8 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema } from './schemas.js';
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
+  dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema } from './schemas.js';
 import {
   addNote, createLead, getDashboard, getLeadDetail, listLeads,
 } from './leads.js';
@@ -29,6 +30,9 @@ import {
 } from './media.js';
 import { STAGES, PRODUCTS, US_STATES, CONSENT_CHANNELS, CONSENT_PURPOSES } from './constants.js';
 import { ingestVoiceEvent, listVoiceCalls, voiceAuthorized, voiceAvailability, voiceBook, voiceStatus } from './voice.js';
+import {
+  cancelDialerJob, claimDialerJob, completeDialerJob, dialerStatus, listDialerJobs, queueDialerJobs, setDialerPaused,
+} from './dialer.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -549,6 +553,82 @@ export async function buildApp(): Promise<FastifyInstance> {
         }),
       );
       return reply.code(201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- Phase 5: outbound AI dialer (owner UI uses login; the phone agent uses the voice token) ----------
+  app.get('/api/dialer/status', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => dialerStatus(c, config.tenantId));
+  });
+
+  app.get('/api/dialer/jobs', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const jobs = await withTenant(config.tenantId, (c) => listDialerJobs(c, config.tenantId));
+    return { jobs };
+  });
+
+  app.post('/api/dialer/queue', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!voiceStatus().webhook_configured) return reply.code(503).send({ error: 'voice_not_configured' });
+    const parsed = dialerQueueSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => queueDialerJobs(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/dialer/jobs/:id/cancel', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => cancelDialerJob(c, config.tenantId, id, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/dialer/pause', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!voiceStatus().webhook_configured) return reply.code(503).send({ error: 'voice_not_configured' });
+    const parsed = dialerPauseSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const status = await withTenant(config.tenantId, (c) => setDialerPaused(c, config.tenantId, parsed.data, user.id, req.ip));
+    return { status };
+  });
+
+  app.post('/api/dialer/claim', async (req, reply) => {
+    if (!voiceGate(req, reply)) return;
+    const parsed = dialerClaimSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const result = await withTenant(config.tenantId, (c) =>
+      claimDialerJob(c, config.tenantId, parsed.data.worker_id || 'agent'),
+    );
+    return result;
+  });
+
+  app.post('/api/dialer/jobs/:id/complete', async (req, reply) => {
+    if (!voiceGate(req, reply)) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = dialerCompleteSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => completeDialerJob(c, config.tenantId, id, parsed.data));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;

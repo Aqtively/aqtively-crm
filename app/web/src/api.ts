@@ -536,6 +536,48 @@ export interface VoiceStatus {
   env: { webhook: string; calendar: string[] };
 }
 
+export interface DialerStatus {
+  configured: boolean;
+  paused: boolean;
+  max_concurrent: number;
+  max_attempts: number;
+  calling_hours: { start: string; end: string; timezone: string; open_now: boolean };
+  active: number;
+  queued: number;
+  counts: Record<string, number>;
+  active_claims: { id: string; lead_id: string; claimed_by: string | null; claimed_at: string | null; first_name: string; last_name: string; phone_e164: string }[];
+  claim_path: string;
+  complete_path: string;
+  env: { webhook: string; concurrency: string };
+}
+
+export interface DialerJob {
+  id: string;
+  lead_id: string;
+  phone_e164: string;
+  status: 'queued' | 'claimed' | 'done' | 'failed' | 'canceled';
+  attempts: number;
+  max_attempts: number;
+  claimed_by: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  outcome: CallOutcome | null;
+  call_status: string | null;
+  error: string | null;
+  notes: string | null;
+  source: string;
+  voice_call_id: string | null;
+  created_at: string;
+  first_name: string;
+  last_name: string;
+  lead_status: string;
+}
+
+export interface DialerQueueResult {
+  queued: { job_id: string; lead_id: string }[];
+  skipped: { lead_id: string; reason: string }[];
+}
+
 export const api = {
   me: () => request<{ user: SessionUser }>('/api/auth/me'),
   login: (email: string, password: string) =>
@@ -681,4 +723,11 @@ export const api = {
   mediaJobMediaUrl: (id: string) => `/api/media/jobs/${id}/media`,
   voiceStatus: () => request<VoiceStatus>('/api/voice/status'),
   voiceCalls: () => request<{ calls: VoiceCallItem[] }>('/api/voice/calls'),
+  dialerStatus: () => request<DialerStatus>('/api/dialer/status'),
+  dialerJobs: () => request<{ jobs: DialerJob[] }>('/api/dialer/jobs'),
+  dialerQueue: (payload: { lead_ids?: string[]; auto?: boolean; limit?: number; notes?: string | null }) =>
+    request<DialerQueueResult>('/api/dialer/queue', { method: 'POST', body: JSON.stringify(payload) }),
+  dialerCancel: (id: string) => request<{ job_id: string; status: string }>(`/api/dialer/jobs/${id}/cancel`, { method: 'POST' }),
+  dialerPause: (paused: boolean) =>
+    request<{ status: DialerStatus }>('/api/dialer/pause', { method: 'POST', body: JSON.stringify({ paused }) }),
 };

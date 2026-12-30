@@ -234,8 +234,35 @@ export const voiceEventSchema = z.object({
   summary: optionalText(4000),
   recording_url: optionalText(1000),
   booking_id: optionalText(64),
+  job_id: optionalText(64),
 });
 export type VoiceEventInput = z.infer<typeof voiceEventSchema>;
+
+// ---------- Phase 5: outbound AI dialer queue ----------
+export const dialerQueueSchema = z
+  .object({
+    lead_ids: z.array(z.string().trim().min(1).max(64)).max(50).optional(),
+    auto: z.boolean().optional(),
+    limit: z.number().int().min(1).max(50).optional(),
+    notes: optionalText(500),
+  })
+  .refine((v) => (v.lead_ids?.length ?? 0) > 0 || v.auto === true, { message: 'lead_ids_required' });
+export type DialerQueueInput = z.infer<typeof dialerQueueSchema>;
+
+export const dialerPauseSchema = z.object({ paused: z.boolean() });
+export type DialerPauseInput = z.infer<typeof dialerPauseSchema>;
+
+export const dialerClaimSchema = z.object({ worker_id: z.string().trim().max(80).optional() });
+export type DialerClaimInput = z.infer<typeof dialerClaimSchema>;
+
+export const dialerCompleteSchema = z.object({
+  result: z.enum(['done', 'no_answer', 'failed']),
+  outcome: z.enum(CALL_OUTCOMES).optional().nullable(),
+  error: optionalText(300),
+  voice_call_id: optionalText(64),
+  notes: optionalText(1000),
+});
+export type DialerCompleteInput = z.infer<typeof dialerCompleteSchema>;
 
 export const voiceAvailabilitySchema = z.object({
   from: z.string().datetime({ offset: true }).optional().nullable(),
