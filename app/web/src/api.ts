@@ -6,6 +6,17 @@ export interface SessionUser {
   full_name: string;
   role: string;
   locale: Lang;
+  can_delete_leads?: boolean;
+}
+
+export interface TeamMember {
+  id: string;
+  email: string;
+  full_name: string;
+  role: string;
+  is_active: boolean;
+  can_delete_leads: boolean;
+  created_at: string;
 }
 
 export interface LeadListItem {
@@ -917,6 +928,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ lead_ids: leadIds }),
     }),
+  team: () => request<{ team: TeamMember[] }>('/api/team'),
+  createTeamMember: (payload: { full_name: string; email: string; password: string; role: 'agent' | 'admin'; can_delete_leads?: boolean }) =>
+    request<{ member: TeamMember }>('/api/team', { method: 'POST', body: JSON.stringify(payload) }),
+  updateTeamMember: (id: string, payload: { can_delete_leads?: boolean; is_active?: boolean }) =>
+    request<{ member: TeamMember }>(`/api/team/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   createReferral: (leadId: string, payload: ReferralPayload) =>
     request<{ referral: LeadReferral & { referred_by_lead_id: string; referred_by_name: string } }>(`/api/leads/${leadId}/referrals`, {
       method: 'POST',

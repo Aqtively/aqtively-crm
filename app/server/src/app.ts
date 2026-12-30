@@ -17,7 +17,8 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   contactUpdateSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
-  leadIdsSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, dialPhoneSchema, dialCallSchema } from './schemas.js';
+  leadIdsSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, dialPhoneSchema, dialCallSchema,
+  teamCreateSchema, teamUpdateSchema } from './schemas.js';
 import { createScript, deleteScript, listScripts, renameScript, setLeadScripts } from './scripts.js';
 import { bridgeTwiml, getDialSettings, setDialPhone, startBridgeCall } from './bridgeDial.js';
 import {
@@ -135,10 +136,29 @@ async function requireUser(req: FastifyRequest, reply: FastifyReply): Promise<Se
   return user;
 }
 
+function isAdminRole(role: string): boolean {
+  return role === 'owner' || role === 'admin';
+}
+
+function canDeleteOneLead(user: SessionUser): boolean {
+  return isAdminRole(user.role) || Boolean(user.can_delete_leads);
+}
+
+function publicUser(user: { id: string; email: string; full_name: string; role: string; locale: string; can_delete_leads?: number | boolean }) {
+  return {
+    id: user.id,
+    email: user.email,
+    full_name: user.full_name,
+    role: user.role,
+    locale: user.locale,
+    can_delete_leads: Boolean(user.can_delete_leads),
+  };
+}
+
 async function requireAdmin(req: FastifyRequest, reply: FastifyReply): Promise<SessionUser | null> {
   const user = await requireUser(req, reply);
   if (!user) return null;
-  if (user.role !== 'owner' && user.role !== 'admin') {
+  if (!isAdminRole(user.role)) {
     reply.code(403).send({ error: 'forbidden' });
     return null;
   }
@@ -205,7 +225,7 @@ export async function buildApp(): Promise<FastifyInstance> {
 
     const result = await withTenant(config.tenantId, async (client) => {
       const { rows } = await client.query(
-        `select id, email, full_name, role, locale, password_hash
+        `select id, email, full_name, role, locale, can_delete_leads, password_hash
            from users where email_normalized = $1 and is_active = 1 and tenant_id = $2 limit 1`,
         [emailNorm, config.tenantId],
       );
@@ -218,7 +238,7 @@ export async function buildApp(): Promise<FastifyInstance> {
         userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
       });
       return {
-        user: { id: user.id, email: user.email, full_name: user.full_name, role: user.role, locale: user.locale },
+        user: publicUser(user as { id: string; email: string; full_name: string; role: string; locale: string; can_delete_leads?: number | boolean }),
         ...session,
       };
     });
@@ -242,8 +262,106 @@ export async function buildApp(): Promise<FastifyInstance> {
     const user = await currentUser(req);
     if (!user) return reply.code(401).send({ error: 'unauthorized' });
     return {
-      user: { id: user.id, email: user.email, full_name: user.full_name, role: user.role, locale: user.locale },
+      user: publicUser(user),
     };
+  });
+
+  // ---------- Phase 17: team and agents (owners and admins only) ----------
+  const teamMember = (row: Record<string, unknown>) => ({
+    id: row.id as string,
+    email: row.email as string,
+    full_name: row.full_name as string,
+    role: row.role as string,
+    is_active: Boolean(row.is_active),
+    can_delete_leads: Boolean(row.can_delete_leads),
+    created_at: row.created_at as string,
+  });
+
+  app.get('/api/team', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, async (c) => {
+      const { rows } = await c.query(
+        `select id, email, full_name, role, is_active, can_delete_leads, created_at
+           from users where tenant_id = $1
+          order by case role when 'owner' then 0 when 'admin' then 1 else 2 end, created_at asc`,
+        [config.tenantId],
+      );
+      return { team: rows.map(teamMember) };
+    });
+  });
+
+  app.post('/api/team', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = teamCreateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const emailNorm = parsed.data.email.toLowerCase();
+    try {
+      const created = await withTenant(config.tenantId, async (c) => {
+        const exists = await c.query('select id from users where tenant_id = $1 and email_normalized = $2 limit 1', [config.tenantId, emailNorm]);
+        if (exists.rows.length > 0) return null;
+        const id = crypto.randomUUID();
+        const hash = await hashPassword(parsed.data.password);
+        const canDelete = parsed.data.role === 'agent' && parsed.data.can_delete_leads ? 1 : 0;
+        await c.query(
+          `insert into users (id, tenant_id, email, email_normalized, password_hash, full_name, role, can_delete_leads)
+           values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [id, config.tenantId, parsed.data.email, emailNorm, hash, parsed.data.full_name, parsed.data.role, canDelete],
+        );
+        await c.query(
+          `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+           values ($1, 'user', $2, 'user.created', 'user', $3, $4, $5)`,
+          [config.tenantId, user.id, id, JSON.stringify({ email: parsed.data.email, role: parsed.data.role, can_delete_leads: Boolean(canDelete) }), req.ip ?? null],
+        );
+        const row = await c.query('select id, email, full_name, role, is_active, can_delete_leads, created_at from users where id = $1', [id]);
+        return teamMember(row.rows[0] as Record<string, unknown>);
+      });
+      if (!created) return reply.code(409).send({ error: 'email_in_use' });
+      return reply.code(201).send({ member: created });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.patch('/api/team/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = teamUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    if (parsed.data.can_delete_leads === undefined && parsed.data.is_active === undefined) {
+      return reply.code(422).send({ error: 'validation_error' });
+    }
+    const result = await withTenant(config.tenantId, async (c) => {
+      const cur = await c.query('select id, role, can_delete_leads, is_active from users where id = $1 and tenant_id = $2 limit 1', [id, config.tenantId]);
+      const target = cur.rows[0] as { id: string; role: string; can_delete_leads: number; is_active: number } | undefined;
+      if (!target) return { status: 404, error: 'not_found' } as const;
+      if (target.role === 'owner') return { status: 403, error: 'forbidden' } as const;
+      if (parsed.data.is_active === false && target.id === user.id) return { status: 422, error: 'cannot_disable_self' } as const;
+      const nextCanDelete = parsed.data.can_delete_leads === undefined ? target.can_delete_leads : parsed.data.can_delete_leads ? 1 : 0;
+      const nextActive = parsed.data.is_active === undefined ? target.is_active : parsed.data.is_active ? 1 : 0;
+      await c.query(
+        'update users set can_delete_leads = $1, is_active = $2, updated_at = $3 where id = $4 and tenant_id = $5',
+        [nextCanDelete, nextActive, new Date().toISOString(), id, config.tenantId],
+      );
+      await c.query(
+        `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, before, after, ip)
+         values ($1, 'user', $2, 'user.updated', 'user', $3, $4, $5, $6)`,
+        [
+          config.tenantId, user.id, id,
+          JSON.stringify({ can_delete_leads: Boolean(target.can_delete_leads), is_active: Boolean(target.is_active) }),
+          JSON.stringify({ can_delete_leads: Boolean(nextCanDelete), is_active: Boolean(nextActive) }),
+          req.ip ?? null,
+        ],
+      );
+      const row = await c.query('select id, email, full_name, role, is_active, can_delete_leads, created_at from users where id = $1', [id]);
+      return { status: 200, member: teamMember(row.rows[0] as Record<string, unknown>) } as const;
+    });
+    if (result.status !== 200) return reply.code(result.status).send({ error: result.error });
+    return { member: result.member };
   });
 
   app.patch('/api/auth/locale', async (req, reply) => {
@@ -1544,10 +1662,13 @@ export async function buildApp(): Promise<FastifyInstance> {
     return reply.code(status).type('text/xml; charset=utf-8').send(xml);
   });
 
-  // ---------- Phase 9: delete leads (owner and admin only) ----------
+  // ---------- Phase 9 / 17: delete leads ----------
+  // One lead: owners, admins, and agents with the delete permission.
+  // Bulk delete: owners and admins only.
   app.delete('/api/leads/:id', async (req, reply) => {
-    const user = await requireAdmin(req, reply);
+    const user = await requireUser(req, reply);
     if (!user) return;
+    if (!canDeleteOneLead(user)) return reply.code(403).send({ error: 'forbidden' });
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     const result = await withTenant(config.tenantId, (c) => softDeleteLeads(c, config.tenantId, [id], user.id, req.ip));

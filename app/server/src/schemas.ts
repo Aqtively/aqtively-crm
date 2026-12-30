@@ -514,3 +514,19 @@ export const dialCallSchema = z.object({
   lead_id: z.string().trim().min(1).max(64),
 });
 export type DialCallInput = z.infer<typeof dialCallSchema>;
+
+// ---------- Phase 17: team and lead delete permission ----------
+export const teamCreateSchema = z.object({
+  full_name: z.string().trim().min(1).max(120),
+  email: z.string().trim().email().max(200),
+  password: z.string().min(8).max(200),
+  role: z.enum(['agent', 'admin']).optional().default('agent'),
+  can_delete_leads: z.boolean().optional().default(false),
+});
+export type TeamCreateInput = z.infer<typeof teamCreateSchema>;
+
+export const teamUpdateSchema = z.object({
+  can_delete_leads: z.boolean().optional(),
+  is_active: z.boolean().optional(),
+});
+export type TeamUpdateInput = z.infer<typeof teamUpdateSchema>;

@@ -4,6 +4,7 @@ import { applyBranding, DEFAULT_BRANDING, useBranding } from '../branding';
 import { useI18n } from '../i18nContext';
 import { ScriptLibrary } from '../components/ScriptLibrary';
 import { CallSettings } from '../components/CallSettings';
+import { TeamSettings } from '../components/TeamSettings';
 
 const PRESETS: { key: string; color_primary: string; color_accent: string; color_bg: string }[] = [
   { key: 'default', color_primary: '#0f1e3d', color_accent: '#f0a020', color_bg: '#f4f6fb' },
@@ -16,8 +17,9 @@ const PRESETS: { key: string; color_primary: string; color_accent: string; color
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 const MAX_LOGO_BYTES = 200 * 1024;
 
-export function SettingsPage() {
+export function SettingsPage({ role }: { role: string }) {
   const { t } = useI18n();
+  const isAdmin = role === 'owner' || role === 'admin';
   const { branding, setBranding } = useBranding();
   const [draft, setDraft] = useState<Branding>(branding);
   const [busy, setBusy] = useState(false);
@@ -416,6 +418,14 @@ export function SettingsPage() {
             <p className="helper">{t('settings.aiOff')}</p>
           )}
         </div>
+
+        {isAdmin && (
+          <div className="panel panelpad">
+            <h3>{t('team.title')}</h3>
+            <div className="sub">{t('team.sub')}</div>
+            <TeamSettings />
+          </div>
+        )}
 
         <div className="panel panelpad">
           <h3>{t('settings.account')}</h3>

@@ -37,6 +37,7 @@ export interface SessionUser {
   full_name: string;
   role: string;
   locale: 'en' | 'es';
+  can_delete_leads: number | boolean;
 }
 
 export async function createSession(
@@ -61,7 +62,7 @@ export async function getUserBySession(
   tenantId: string,
 ): Promise<SessionUser | null> {
   const { rows } = await client.query(
-    `select u.id, u.tenant_id, u.email, u.full_name, u.role, u.locale
+    `select u.id, u.tenant_id, u.email, u.full_name, u.role, u.locale, u.can_delete_leads
        from sessions s
        join users u on u.id = s.user_id
       where s.token_hash = $1

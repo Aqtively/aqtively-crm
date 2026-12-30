@@ -407,7 +407,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
         </div>
 
         <div className="view">
-          {view === 'leads' && <LeadsPage query={query} role={user.role} />}
+          {view === 'leads' && <LeadsPage query={query} role={user.role} canDeleteLeads={Boolean(user.can_delete_leads)} />}
           {view === 'bookings' && <BookingsPage />}
           {view === 'pipeline' && <PipelinePage />}
           {view === 'dashboard' && <DashboardPage />}
@@ -421,7 +421,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           {view === 'coach' && <CoachPage />}
           {view === 'media' && <MediaStudioPage />}
           {view === 'reports' && <ReportsPage />}
-          {view === 'settings' && <SettingsPage />}
+          {view === 'settings' && <SettingsPage role={user.role} />}
           {view === 'soon' && <SoonPage onBack={() => setView('leads')} />}
         </div>
         <DialRetryBar />

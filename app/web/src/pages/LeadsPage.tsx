@@ -81,10 +81,11 @@ function useDateFmt() {
   };
 }
 
-export function LeadsPage({ query, role }: { query: string; role: string }) {
+export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role: string; canDeleteLeads?: boolean }) {
   const { t } = useI18n();
   const { fmtDate, fmtTime } = useDateFmt();
-  const canDelete = role === 'owner' || role === 'admin';
+  const canDelete = role === 'owner' || role === 'admin' || Boolean(canDeleteLeads);
+  const canBulkDelete = role === 'owner' || role === 'admin';
   const [leads, setLeads] = useState<LeadListItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -97,6 +98,7 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkChannel, setBulkChannel] = useState<MessageChannel | null>(null);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [rowDelete, setRowDelete] = useState<{ id: string; name: string } | null>(null);
   const [dialer, setDialer] = useState<DialProvider>(() => getDialProvider());
   const [sort, setSort] = useState<LeadSort>('score');
   const now = useNow();
@@ -278,7 +280,7 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
             <button type="button" className="btn sm" onClick={() => setBulkChannel('voice_drop')}>
               {t('messages.voiceDropSelected')}
             </button>
-            {canDelete && (
+            {canBulkDelete && (
               <button type="button" className="btn sm danger" onClick={() => setBulkDeleteOpen(true)}>
                 {t('delete.selected')}
               </button>
@@ -415,7 +417,19 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
                       {nextStepText(l)}
                       {l.next_step_at ? <div className="muted" style={{ fontSize: 11 }}>{fmtTime(l.next_step_at)}</div> : null}
                     </td>
-                    <td className="rowgo" aria-hidden="true">›</td>
+                    <td className="rowacts" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+                      {canDelete && (
+                        <button
+                          type="button"
+                          className="rowdel"
+                          title={t('delete.lead')}
+                          onClick={() => setRowDelete({ id: l.id, name: `${l.first_name} ${l.last_name}`.trim() })}
+                        >
+                          {t('delete.lead')}
+                        </button>
+                      )}
+                      <span className="rowgo" aria-hidden="true">›</span>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -451,13 +465,28 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
           }}
         />
       )}
-      {bulkDeleteOpen && canDelete && (
+      {bulkDeleteOpen && canBulkDelete && (
         <DeleteLeadsModal
           targets={selectedLeads.map((l) => ({ id: l.id, name: `${l.first_name} ${l.last_name}` }))}
           onClose={() => setBulkDeleteOpen(false)}
           onDone={() => {
             setBulkDeleteOpen(false);
             setSelected(new Set());
+            setRefresh((r) => r + 1);
+          }}
+        />
+      )}
+      {rowDelete && canDelete && (
+        <DeleteLeadsModal
+          targets={[rowDelete]}
+          onClose={() => setRowDelete(null)}
+          onDone={() => {
+            setSelected((prev) => {
+              const next = new Set(prev);
+              next.delete(rowDelete.id);
+              return next;
+            });
+            setRowDelete(null);
             setRefresh((r) => r + 1);
           }}
         />
@@ -1550,7 +1579,8 @@ function DeleteLeadsModal({ targets, onClose, onDone }: { targets: { id: string;
     setBusy(true);
     setError(null);
     try {
-      await api.deleteLeads(targets.map((x) => x.id));
+      if (one) await api.deleteLead(targets[0].id);
+      else await api.deleteLeads(targets.map((x) => x.id));
       onDone();
     } catch (err) {
       const code = (err as { code?: string }).code;
