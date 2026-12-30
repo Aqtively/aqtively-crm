@@ -5,6 +5,7 @@ import { normalizeEmail, normalizePhone, normalizeState, normalizeName, isEmail 
 import { getLeadBookings } from './bookings.js';
 import type { LeadInput, LeadUpdateInput, ReferralCreateInput } from './schemas.js';
 import { applyContactProfile } from './contacts.js';
+import { listLeadScripts } from './scripts.js';
 import { STAGES } from './constants.js';
 
 const uuid = () => crypto.randomUUID();
@@ -510,6 +511,7 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     attributions: attributions.rows,
     consents: consents.rows,
     activities: activities.rows,
+    scripts: await listLeadScripts(client, tenantId, leadId),
     bookings: await getLeadBookings(client, leadId, tenantId),
   };
 }

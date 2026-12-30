@@ -446,3 +446,16 @@ export type MessageWorkerCompleteInput = z.infer<typeof messageWorkerCompleteSch
 export const leadIdsSchema = z.object({
   lead_ids: z.array(z.string().trim().min(1).max(64)).min(1).max(500),
 });
+
+// ---------- Phase 11: call scripts on a lead ----------
+export const leadScriptCreateSchema = z.object({
+  name: optionalText(120),
+  text: z.string().trim().min(1).max(100000),
+  source_filename: optionalText(200),
+});
+export type LeadScriptCreateInput = z.infer<typeof leadScriptCreateSchema>;
+
+export const leadScriptRenameSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+});
+export type LeadScriptRenameInput = z.infer<typeof leadScriptRenameSchema>;

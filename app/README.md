@@ -19,7 +19,7 @@ It now covers leads, consent and attribution, bookings, inbox and web chat, call
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 91 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion), CSV lead import (quoted cells, residential and business rows, duplicate skip, row errors, fatal file errors, batched writes), stage and next-step editing, referrals, texts and voice drops (consent and DNC checks, queue, worker claim and complete, claim-time consent re-check), and admin-only lead delete (owner, admin and agent roles, bulk delete, hidden from lists and reports, queued jobs canceled, re-add of the same contact).
+- **Tests:** 95 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion), CSV lead import (quoted cells, residential and business rows, duplicate skip, row errors, fatal file errors, batched writes), stage and next-step editing, referrals, texts and voice drops (consent and DNC checks, queue, worker claim and complete, claim-time consent re-check), admin-only lead delete (owner, admin and agent roles, bulk delete, hidden from lists and reports, queued jobs canceled, re-add of the same contact), and call scripts on a lead (default names Script 1, Script 2..., rename, delete, agent access, audit rows, deleted leads).
 
 ## Phase 2: communications and AI
 
@@ -154,6 +154,16 @@ The CRM keeps mailboxes, the warm-up ramp, campaigns, the send queue and the sup
 - **No call log:** click to dial only starts the call in the provider. It does not log a call in the CRM. The lead record shows the same clickable phone number.
 - **More providers:** the link builder is `app/web/src/dial.ts` (`dialHref`). A new provider (for example a CRM softphone or Twilio) is one more option there.
 
+## Phase 11: call scripts on the lead record
+
+- **Scripts card:** on a lead record, the **Scripts** card sits under Notes. It lists the scripts for that lead. Click a script name to open or close the text. The count badge shows how many scripts the lead has.
+- **Add a script:** click **+ Add script**. The name is filled with the next default name: **Script 1**, **Script 2**, **Script 3**... Type or paste the text in the box and click **Save script**.
+- **Upload a file:** in the add form, click **Upload a file** and pick a `.txt`, `.md`, `.csv` or `.docx` file (300 KB max). The text loads into the text box, and the name changes to the file name if you did not type your own. Check the text, then click **Save script**. For a PDF, copy the text and paste it in the text box. The file is not stored; only its text and file name are kept.
+- **Rename:** click **Rename** on a script, type the new name and click **Save**. Any name up to 120 characters is allowed.
+- **Delete:** click **Delete** and confirm. The script is removed from the lead.
+- **Who can use it:** any signed-in user (owner, admin or agent). Scripts are per lead; they are not shared between leads. A deleted lead hides its scripts with it.
+- **Endpoints:** `POST /api/leads/:id/scripts` (`{ name?, text, source_filename? }`), `PATCH /api/leads/:id/scripts/:scriptId` (`{ name }`), `DELETE /api/leads/:id/scripts/:scriptId`. The lead detail response includes `scripts`. Table change: migration `015_lead_scripts.sql`.
+
 ## Quick start (this workspace)
 
 Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.
@@ -173,7 +183,7 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `npm test` | Runs the 91 integration tests against a temporary local libSQL file |
+| `npm test` | Runs the 95 integration tests against a temporary local libSQL file |
 | `npm run db:reset` | Drops the local tables and data, runs migrations and seeds again |
 | `npm run db:turso` | Creates the schema in your Turso database (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) |
 | `npm run db:copy` | Copies local data (leads, branding, bookings, users) to Turso |
@@ -359,6 +369,9 @@ All active API keys work for bookings. No provider allow-list or plan check exis
 | POST | `/api/email/events` | Email worker/webhook: bounce, complaint or unsubscribe (`x-email-token`) |
 | PATCH | `/api/leads/:id` | Move a lead to a new stage and edit or clear its next step |
 | POST | `/api/leads/:id/referrals` | Add one referral from this lead as a new linked lead |
+| POST | `/api/leads/:id/scripts` | Add a call script to a lead (`{ name?, text, source_filename? }`) |
+| PATCH | `/api/leads/:id/scripts/:scriptId` | Rename a call script on a lead |
+| DELETE | `/api/leads/:id/scripts/:scriptId` | Delete a call script from a lead |
 | DELETE | `/api/leads/:id` | Delete one lead (owner or admin only) |
 | POST | `/api/leads/bulk-delete` | Delete up to 500 leads (owner or admin only) |
 | GET | `/api/messages/status` | Message worker status and channel limits |

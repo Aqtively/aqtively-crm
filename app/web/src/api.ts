@@ -122,6 +122,15 @@ export interface LeadContactPayload {
   dnc?: boolean;
 }
 
+export interface LeadScript {
+  id: string;
+  name: string;
+  text: string;
+  source_filename: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface LeadDetailResponse {
   lead: {
     id: string;
@@ -157,6 +166,7 @@ export interface LeadDetailResponse {
   household?: LeadHousehold | null;
   referred_by?: (LeadReferral & { deleted?: boolean }) | null;
   referrals?: LeadReferral[];
+  scripts?: LeadScript[];
   attributions: {
     id: string;
     source_key: string;
@@ -815,6 +825,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  createLeadScript: (leadId: string, payload: { name?: string | null; text: string; source_filename?: string | null }) =>
+    request<{ script: LeadScript }>(`/api/leads/${leadId}/scripts`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  renameLeadScript: (leadId: string, scriptId: string, name: string) =>
+    request<{ script: LeadScript }>(`/api/leads/${leadId}/scripts/${scriptId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  deleteLeadScript: (leadId: string, scriptId: string) =>
+    request<{ ok: boolean }>(`/api/leads/${leadId}/scripts/${scriptId}`, { method: 'DELETE' }),
   messageStatus: () => request<MessageStatus>('/api/messages/status'),
   sendMessages: (payload: { channel: MessageChannel; body: string; lead_ids: string[] }) =>
     request<MessageCampaignResult>('/api/messages/campaigns', {

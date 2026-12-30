@@ -17,7 +17,8 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   contactUpdateSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
-  leadIdsSchema } from './schemas.js';
+  leadIdsSchema, leadScriptCreateSchema, leadScriptRenameSchema } from './schemas.js';
+import { createLeadScript, deleteLeadScript, renameLeadScript } from './scripts.js';
 import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
   addNote, createLead, createReferral, getDashboard, getLeadDetail, listLeads, softDeleteLeads, updateLead,
@@ -1320,6 +1321,58 @@ export async function buildApp(): Promise<FastifyInstance> {
         ),
       );
       return reply.code(201).send({ referral });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- Phase 11: call scripts on a lead ----------
+  app.post('/api/leads/:id/scripts', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = leadScriptCreateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const script = await withTenant(config.tenantId, (c) =>
+        createLeadScript(c, config.tenantId, id, parsed.data, user.id, req.ip),
+      );
+      return reply.code(201).send({ script });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.patch('/api/leads/:id/scripts/:scriptId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, scriptId } = req.params as { id: string; scriptId: string };
+    if (!UUID_RE.test(id) || !UUID_RE.test(scriptId)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = leadScriptRenameSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const script = await withTenant(config.tenantId, (c) =>
+        renameLeadScript(c, config.tenantId, id, scriptId, parsed.data, user.id, req.ip),
+      );
+      return { script };
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.delete('/api/leads/:id/scripts/:scriptId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, scriptId } = req.params as { id: string; scriptId: string };
+    if (!UUID_RE.test(id) || !UUID_RE.test(scriptId)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) =>
+        deleteLeadScript(c, config.tenantId, id, scriptId, user.id, req.ip),
+      );
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
