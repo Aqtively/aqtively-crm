@@ -99,6 +99,11 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkChannel, setBulkChannel] = useState<MessageChannel | null>(null);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkLang, setBulkLang] = useState<'en' | 'es'>('es');
+  const [bulkLangBusy, setBulkLangBusy] = useState(false);
+  const [bulkLangMsg, setBulkLangMsg] = useState<string | null>(null);
+  const [bulkLangErr, setBulkLangErr] = useState(false);
+  const bulkLangTimerRef = useRef<number | null>(null);
   const [rowDelete, setRowDelete] = useState<{ id: string; name: string } | null>(null);
   const [dialer, setDialer] = useState<DialProvider>(() => getDialProvider());
   const [dialConfigured, setDialConfigured] = useState<boolean | null>(null);
@@ -154,6 +159,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
 
   useEffect(() => () => {
     if (queueTimerRef.current !== null) window.clearTimeout(queueTimerRef.current);
+    if (bulkLangTimerRef.current !== null) window.clearTimeout(bulkLangTimerRef.current);
   }, []);
 
   // Check whether the server can place CRM calls. If My iPhone was saved but
@@ -223,6 +229,31 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
 
   function toggleAll() {
     setSelected((prev) => (prev.size === leads.length ? new Set() : new Set(leads.map((l) => l.id))));
+  }
+
+  async function applyBulkLanguage() {
+    if (selected.size === 0) return;
+    setBulkLangBusy(true);
+    setBulkLangMsg(null);
+    setBulkLangErr(false);
+    const langLabel = t(bulkLang === 'es' ? 'language.es' : 'language.en');
+    try {
+      const r = await api.bulkUpdateLeadLanguage([...selected], bulkLang);
+      setSelected(new Set());
+      setRefresh((v) => v + 1);
+      setBulkLangMsg(
+        r.updated.length > 0
+          ? t('leads.bulkLanguageDone').replace('{n}', String(r.updated.length)).replace('{lang}', langLabel)
+          : t('leads.bulkLanguageNoChange').replace('{lang}', langLabel),
+      );
+    } catch {
+      setBulkLangErr(true);
+      setBulkLangMsg(t('leads.bulkLanguageError'));
+    } finally {
+      setBulkLangBusy(false);
+      if (bulkLangTimerRef.current !== null) window.clearTimeout(bulkLangTimerRef.current);
+      bulkLangTimerRef.current = window.setTimeout(() => setBulkLangMsg(null), 5000);
+    }
   }
 
   const selectedLeads = leads.filter((l) => selected.has(l.id));
@@ -480,6 +511,12 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
           <div className="dialnotice" role="status">{t('dial.notConfiguredShort')}</div>
         )}
 
+        {bulkLangMsg && (
+          <div className={bulkLangErr ? 'errorbox' : 'dialnotice'} role="status" style={{ marginBottom: 10 }}>
+            {bulkLangMsg}
+          </div>
+        )}
+
         {selected.size > 0 && (
           <div className="bulkbar">
             <b>{t('messages.selected').replace('{n}', String(selected.size))}</b>
@@ -488,6 +525,21 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
             </button>
             <button type="button" className="btn sm" onClick={() => setBulkChannel('voice_drop')}>
               {t('messages.voiceDropSelected')}
+            </button>
+            <label className="bulk-lang">
+              <span>{t('leads.bulkLanguage')}</span>
+              <select
+                value={bulkLang}
+                aria-label={t('leads.bulkLanguage')}
+                disabled={bulkLangBusy}
+                onChange={(e) => setBulkLang(e.target.value as 'en' | 'es')}
+              >
+                <option value="en">{t('language.en')}</option>
+                <option value="es">{t('language.es')}</option>
+              </select>
+            </label>
+            <button type="button" className="btn sm" disabled={bulkLangBusy} onClick={() => void applyBulkLanguage()}>
+              {bulkLangBusy ? t('leads.bulkLanguageSaving') : t('leads.bulkLanguageApply')}
             </button>
             {canBulkDelete && (
               <button type="button" className="btn sm danger" onClick={() => setBulkDeleteOpen(true)}>

@@ -17,7 +17,7 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   contactUpdateSchema, leadEmailSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
-  leadIdsSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, dialPhoneSchema, dialCallSchema,
+  leadIdsSchema, leadLanguageBulkSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, dialPhoneSchema, dialCallSchema,
   teamCreateSchema, teamUpdateSchema, calendarEventCreateSchema, calendarEventUpdateSchema } from './schemas.js';
 import { createScript, deleteScript, listScripts, renameScript, setLeadScripts } from './scripts.js';
 import { bridgeTwiml, getDialSettings, setDialPhone, startBridgeCall } from './bridgeDial.js';
@@ -26,7 +26,7 @@ import {
 } from './carrierMatch.js';
 import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
-  addNote, createLead, createReferral, getDashboard, getLeadDetail, listLeads, softDeleteLeads, updateLead,
+  addNote, bulkUpdateLeadLanguage, createLead, createReferral, getDashboard, getLeadDetail, listLeads, softDeleteLeads, updateLead,
 } from './leads.js';
 import {
   claimMessageJob, completeMessageJob, createMessageCampaign, getMessageStatus, messageWorkerAuthorized,
@@ -1802,6 +1802,18 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     const result = await withTenant(config.tenantId, (c) =>
       softDeleteLeads(c, config.tenantId, parsed.data.lead_ids, user.id, req.ip),
+    );
+    return result;
+  });
+
+  // Change the call language for selected leads (English ↔ Spanish).
+  app.post('/api/leads/bulk-language', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = leadLanguageBulkSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const result = await withTenant(config.tenantId, (c) =>
+      bulkUpdateLeadLanguage(c, config.tenantId, parsed.data.lead_ids, parsed.data.language, user.id, req.ip),
     );
     return result;
   });

@@ -1025,6 +1025,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ lead_ids: leadIds }),
     }),
+  bulkUpdateLeadLanguage: (leadIds: string[], language: 'en' | 'es') =>
+    request<{ updated: string[]; unchanged: string[]; not_found: string[] }>('/api/leads/bulk-language', {
+      method: 'POST',
+      body: JSON.stringify({ lead_ids: leadIds, language }),
+    }),
   team: () => request<{ team: TeamMember[] }>('/api/team'),
   createTeamMember: (payload: { full_name: string; email: string; password: string; role: 'agent' | 'admin'; can_delete_leads?: boolean }) =>
     request<{ member: TeamMember }>('/api/team', { method: 'POST', body: JSON.stringify(payload) }),

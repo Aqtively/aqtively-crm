@@ -469,6 +469,11 @@ export const leadIdsSchema = z.object({
   lead_ids: z.array(z.string().trim().min(1).max(64)).min(1).max(500),
 });
 
+export const leadLanguageBulkSchema = z.object({
+  lead_ids: z.array(z.string().trim().min(1).max(64)).min(1).max(500),
+  language: z.enum(['en', 'es']),
+});
+
 // ---------- Phase 12: carrier match mini app on the lead record ----------
 export const carrierSchema = z.object({
   name: z.string().trim().min(1).max(120),

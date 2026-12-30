@@ -629,3 +629,5 @@ body:has(.dialbar) .queuebar{bottom:140px}
 .alertpop-back{z-index:140}
 .alertpop{border-top:4px solid #2563eb}
 .alertpop-msg{margin:0;font-size:14px;line-height:1.5;font-weight:600}
+.bulk-lang{display:flex;align-items:center;gap:6px;font-size:12px}
+.bulk-lang select{border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--ink);padding:5px 6px;font-size:12px}

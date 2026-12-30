@@ -187,4 +187,49 @@ describe('lead callback language', () => {
     const detail = await app.inject({ method: 'GET', url: `/api/leads/${plain.json().lead_id}`, headers: { cookie: ownerCookie } });
     expect(detail.json().lead.language).toBe('en');
   });
+
+  it('changes the call language for selected leads in bulk, in both directions', async () => {
+    await importCsv('First Name,Last Name,Phone\nMaria,En,+18135550441\nJohn,En,+18135550442', 'en');
+    await importCsv('First Name,Last Name,Phone\nRosa,Es,+18135550443', 'es');
+    const all = await listLeads();
+    const byName = Object.fromEntries(all.map((l) => [l.first_name, l.id]));
+    const maria = byName.Maria;
+    const john = byName.John;
+    const rosa = byName.Rosa;
+    const missing = uuid();
+
+    const toEs = await app.inject({
+      method: 'POST', url: '/api/leads/bulk-language', headers: { cookie: ownerCookie },
+      payload: { lead_ids: [maria, john, rosa], language: 'es' },
+    });
+    expect(toEs.statusCode, JSON.stringify(toEs.json())).toBe(200);
+    expect(toEs.json().updated.sort()).toEqual([maria, john].sort());
+    expect(toEs.json().unchanged).toEqual([rosa]);
+    expect(toEs.json().not_found).toEqual([]);
+    expect((await listLeads('?language=es')).map((l) => l.first_name).sort()).toEqual(['John', 'Maria', 'Rosa']);
+
+    const toEn = await app.inject({
+      method: 'POST', url: '/api/leads/bulk-language', headers: { cookie: ownerCookie },
+      payload: { lead_ids: [maria, john, missing], language: 'en' },
+    });
+    expect(toEn.statusCode, JSON.stringify(toEn.json())).toBe(200);
+    expect(toEn.json().updated.sort()).toEqual([maria, john].sort());
+    expect(toEn.json().not_found).toEqual([missing]);
+    expect((await listLeads('?language=en')).map((l) => l.first_name).sort()).toEqual(['John', 'Maria']);
+    expect((await listLeads('?language=es')).map((l) => l.first_name)).toEqual(['Rosa']);
+
+    const audit = await db.query("select count(*) as n from audit_events where action = 'lead.language_updated' and entity_id in ($1, $2)", [maria, john]);
+    expect(Number(audit.rows[0].n)).toBe(4);
+
+    const bad = await app.inject({
+      method: 'POST', url: '/api/leads/bulk-language', headers: { cookie: ownerCookie },
+      payload: { lead_ids: [maria], language: 'fr' },
+    });
+    expect(bad.statusCode).toBe(422);
+    const noAuth = await app.inject({
+      method: 'POST', url: '/api/leads/bulk-language',
+      payload: { lead_ids: [maria], language: 'es' },
+    });
+    expect(noAuth.statusCode).toBe(401);
+  });
 });
