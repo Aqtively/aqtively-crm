@@ -503,3 +503,14 @@ export const leadScriptsSetSchema = z.object({
   script_ids: z.array(z.string().uuid()).max(100),
 });
 export type LeadScriptsSetInput = z.infer<typeof leadScriptsSetSchema>;
+
+// ---------- Phase 16: click-to-call from the CRM (iPhone bridge) ----------
+export const dialPhoneSchema = z.object({
+  phone: z.string().trim().max(40).optional().nullable(),
+});
+export type DialPhoneInput = z.infer<typeof dialPhoneSchema>;
+
+export const dialCallSchema = z.object({
+  lead_id: z.string().trim().min(1).max(64),
+});
+export type DialCallInput = z.infer<typeof dialCallSchema>;

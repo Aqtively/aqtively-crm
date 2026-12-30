@@ -126,6 +126,12 @@ export interface LeadContactPayload {
   dnc?: boolean;
 }
 
+export interface DialSettings {
+  configured: boolean;
+  phone: string | null;
+  caller_id: string | null;
+}
+
 export interface LeadScript {
   id: string;
   name: string;
@@ -933,6 +939,17 @@ export const api = {
     request<{ scripts: LeadScript[] }>(`/api/leads/${leadId}/scripts`, {
       method: 'PUT',
       body: JSON.stringify({ script_ids: scriptIds }),
+    }),
+  dialSettings: () => request<DialSettings>('/api/dial/settings'),
+  updateDialSettings: (phone: string | null) =>
+    request<DialSettings>('/api/dial/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ phone }),
+    }),
+  startBridgeCall: (leadId: string) =>
+    request<{ ok: boolean; lead_name: string; status: string; call_sid: string }>('/api/dial/call', {
+      method: 'POST',
+      body: JSON.stringify({ lead_id: leadId }),
     }),
   carriers: () => request<{ carriers: Carrier[] }>('/api/carriers'),
   addCarrier: (payload: CarrierPayload) =>

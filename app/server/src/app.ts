@@ -17,8 +17,9 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   contactUpdateSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
-  leadIdsSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema } from './schemas.js';
+  leadIdsSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, dialPhoneSchema, dialCallSchema } from './schemas.js';
 import { createScript, deleteScript, listScripts, renameScript, setLeadScripts } from './scripts.js';
+import { bridgeTwiml, getDialSettings, setDialPhone, startBridgeCall } from './bridgeDial.js';
 import {
   createCarrier, deleteCarrier, listCarriers, matchForTenant, saveQualification, updateCarrier,
 } from './carrierMatch.js';
@@ -1494,6 +1495,53 @@ export async function buildApp(): Promise<FastifyInstance> {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
     }
+  });
+
+  // ---------- Phase 16: click-to-call from the CRM (iPhone bridge through Twilio) ----------
+  app.get('/api/dial/settings', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return await withTenant(config.tenantId, (c) => getDialSettings(c, config.tenantId, user.id));
+  });
+
+  app.put('/api/dial/settings', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = dialPhoneSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) =>
+        setDialPhone(c, config.tenantId, user.id, parsed.data.phone, req.ip),
+      );
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/dial/call', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = dialCallSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      const call = await withTenant(config.tenantId, (c) =>
+        startBridgeCall(c, config.tenantId, user.id, parsed.data.lead_id, req.ip),
+      );
+      return call;
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  // Public TwiML endpoint that Twilio fetches when the user answers their iPhone.
+  // No login: protected by the short-lived signed token in the URL.
+  app.get('/api/voice/bridge/twiml', async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const answeredBy = q.AnsweredBy ?? q.answeredBy ?? null;
+    const { status, xml } = bridgeTwiml(q.token, answeredBy);
+    return reply.code(status).type('text/xml; charset=utf-8').send(xml);
   });
 
   // ---------- Phase 9: delete leads (owner and admin only) ----------

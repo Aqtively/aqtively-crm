@@ -9,8 +9,8 @@ import {
   type SavedQualification,
 } from '../api';
 import { useI18n } from '../i18nContext';
-import { dialHref, getDialProvider, prettyPhone, rememberPendingDial } from '../dial';
-import { callWindowOpen, callWindowText, useNow, type CallWindowFields } from '../callWindow';
+import { useNow, type CallWindowFields } from '../callWindow';
+import { DialButton } from './DialButton';
 
 // Carrier Match mini app: shown over the lead record during a call.
 // Left side: the usual application questions. Right side: live carrier matches.
@@ -233,30 +233,14 @@ export function CarrierMatchApp({
               {lead.phone && (
                 <>
                   {' · '}
-                  {lead.dnc ? (
-                    <span className="phonelink off" title={t('leads.dialBlocked')}>{prettyPhone(lead.phone)}</span>
-                  ) : !callWindowOpen(lead, now) ? (
-                    <span className="phonelink off" title={t('leads.dialHours', { window: callWindowText(lead) })}>
-                      {prettyPhone(lead.phone)}
-                    </span>
-                  ) : (
-                    <a
-                      className="phonelink"
-                      href={dialHref(lead.phone, getDialProvider())}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title={t('leads.dial')}
-                      onClick={(e) => {
-                        if (!callWindowOpen(lead, new Date())) {
-                          e.preventDefault();
-                          return;
-                        }
-                        if (getDialProvider() === 'google_voice') rememberPendingDial(lead.phone!);
-                      }}
-                    >
-                      {prettyPhone(lead.phone)}
-                    </a>
-                  )}
+                  <DialButton
+                    leadId={lead.id}
+                    name={lead.name}
+                    phone={lead.phone}
+                    dnc={lead.dnc}
+                    windowLead={lead}
+                    now={now}
+                  />
                 </>
               )}
             </p>

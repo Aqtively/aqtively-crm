@@ -14,8 +14,9 @@ import { NewLeadModal } from '../components/NewLeadModal';
 import { ImportLeadsModal } from '../components/ImportLeadsModal';
 import { MessageComposerModal } from '../components/MessageComposerModal';
 import { CarrierMatchApp } from '../components/CarrierMatchApp';
-import { DIAL_PROVIDERS, dialHref, getDialProvider, prettyPhone, rememberPendingDial, setDialProvider, type DialProvider } from '../dial';
-import { callWindowOpen, callWindowText, localTimeLabel, useNow, type LeadSort } from '../callWindow';
+import { DIAL_PROVIDERS, getDialProvider, setDialProvider, type DialProvider } from '../dial';
+import { localTimeLabel, useNow, type LeadSort } from '../callWindow';
+import { DialButton } from '../components/DialButton';
 
 const TABS = ['all', 'new', 'hot', 'followup', 'appointment'] as const;
 const STAGE_KEYS = [
@@ -249,7 +250,7 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
               }}
             >
               {DIAL_PROVIDERS.map((p) => (
-                <option key={p.id} value={p.id}>{p.label}</option>
+                <option key={p.id} value={p.id}>{t(`dial.provider.${p.id}`)}</option>
               ))}
             </select>
           </label>
@@ -379,32 +380,15 @@ export function LeadsPage({ query, role }: { query: string; role: string }) {
                     </td>
                     <td onClick={(e) => e.stopPropagation()}>
                       {l.phone_e164 ? (
-                        l.do_not_contact || l.dnc ? (
-                          <span className="phonelink off" title={t('leads.dialBlocked')}>{prettyPhone(l.phone_e164)}</span>
-                        ) : !callWindowOpen(l, now) ? (
-                          <span className="phonelink off" title={t('leads.dialHours', { window: callWindowText(l) })}>
-                            {prettyPhone(l.phone_e164)}
-                          </span>
-                        ) : (
-                          <a
-                            className="phonelink"
-                            href={dialHref(l.phone_e164, dialer)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={t('leads.dial')}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (!callWindowOpen(l, new Date())) {
-                                e.preventDefault();
-                                return;
-                              }
-                              if (dialer === 'google_voice') rememberPendingDial(l.phone_e164!);
-                            }}
-                            onKeyDown={(e) => e.stopPropagation()}
-                          >
-                            {prettyPhone(l.phone_e164)}
-                          </a>
-                        )
+                        <DialButton
+                          leadId={l.id}
+                          name={`${l.first_name} ${l.last_name}`.trim()}
+                          phone={l.phone_e164}
+                          dnc={Boolean(l.do_not_contact || l.dnc)}
+                          windowLead={l}
+                          now={now}
+                          provider={dialer}
+                        />
                       ) : (
                         <span className="muted">—</span>
                       )}
@@ -890,30 +874,14 @@ function LeadRecord({
                     <dt>{t('detail.phone')}</dt>
                     <dd>
                       {lead.phone_e164 ? (
-                        lead.do_not_contact || lead.dnc ? (
-                          <span className="phonelink off" title={t('leads.dialBlocked')}>{prettyPhone(lead.phone_e164)}</span>
-                        ) : !callWindowOpen(lead, now) ? (
-                          <span className="phonelink off" title={t('leads.dialHours', { window: callWindowText(lead) })}>
-                            {prettyPhone(lead.phone_e164)}
-                          </span>
-                        ) : (
-                          <a
-                            className="phonelink"
-                            href={dialHref(lead.phone_e164, getDialProvider())}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={t('leads.dial')}
-                            onClick={(e) => {
-                              if (!callWindowOpen(lead, new Date())) {
-                                e.preventDefault();
-                                return;
-                              }
-                              if (getDialProvider() === 'google_voice') rememberPendingDial(lead.phone_e164!);
-                            }}
-                          >
-                            {prettyPhone(lead.phone_e164)}
-                          </a>
-                        )
+                        <DialButton
+                          leadId={lead.id}
+                          name={`${lead.first_name} ${lead.last_name}`.trim()}
+                          phone={lead.phone_e164}
+                          dnc={Boolean(lead.do_not_contact || lead.dnc)}
+                          windowLead={lead}
+                          now={now}
+                        />
                       ) : (
                         <span className="muted">{t('leads.noPhone')}</span>
                       )}

@@ -18,6 +18,7 @@ import { VoiceCallsPage } from './pages/VoiceCallsPage';
 import { DialerPage } from './pages/DialerPage';
 import { EmailPage } from './pages/EmailPage';
 import { DialRetryBar } from './components/DialRetryBar';
+import { BridgeCallBar } from './components/BridgeCallBar';
 
 type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'calls' | 'live' | 'voice' | 'dialer' | 'email' | 'assistant' | 'coach' | 'media' | 'reports' | 'settings' | 'soon';
 
@@ -424,6 +425,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           {view === 'soon' && <SoonPage onBack={() => setView('leads')} />}
         </div>
         <DialRetryBar />
+        <BridgeCallBar />
       </div>
     </div>
   );

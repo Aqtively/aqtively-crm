@@ -1,9 +1,11 @@
-// Click-to-dial links. The agent picks where calls open (Google Voice now;
-// more providers can be added here later, such as a CRM softphone or Twilio).
-export type DialProvider = 'google_voice' | 'tel';
+// Click-to-dial links and providers. The agent picks where calls open:
+// Google Voice (link opens Voice), My iPhone (CRM starts a Twilio bridge call
+// to the agent's iPhone, then connects the lead), or Phone app (tel: link).
+export type DialProvider = 'google_voice' | 'my_iphone' | 'tel';
 
 export const DIAL_PROVIDERS: { id: DialProvider; label: string }[] = [
   { id: 'google_voice', label: 'Google Voice' },
+  { id: 'my_iphone', label: 'My iPhone (CRM call)' },
   { id: 'tel', label: 'Phone app' },
 ];
 
@@ -14,7 +16,8 @@ const PENDING_TTL_MS = 20 * 60 * 1000;
 
 export function getDialProvider(): DialProvider {
   try {
-    return localStorage.getItem(KEY) === 'tel' ? 'tel' : 'google_voice';
+    const raw = localStorage.getItem(KEY);
+    return raw === 'tel' || raw === 'my_iphone' ? raw : 'google_voice';
   } catch {
     return 'google_voice';
   }
@@ -43,6 +46,7 @@ export function googleVoiceDialUrl(phoneE164: string): string {
 }
 
 // Link that starts a call to the E.164 number with the given provider.
+// My iPhone calls go through the CRM API, not a link (see DialButton).
 export function dialHref(phoneE164: string, provider: DialProvider): string {
   if (provider === 'tel') return `tel:${phoneE164}`;
   return googleVoiceDialUrl(phoneE164);
