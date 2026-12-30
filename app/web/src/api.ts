@@ -31,6 +31,39 @@ export interface LeadListItem {
   owner_name: string | null;
 }
 
+export interface LeadCompany {
+  id: string;
+  name: string;
+  phone_e164: string | null;
+  address_line1: string | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+  industry: string | null;
+}
+
+export interface LeadHousehold {
+  id: string;
+  name: string | null;
+  phone_e164: string | null;
+  address_line1: string | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+}
+
+export interface LeadContactPayload {
+  contact_type?: 'residential' | 'business';
+  company_name?: string | null;
+  job_title?: string | null;
+  address_line1?: string | null;
+  city?: string | null;
+  state?: string | null;
+  zip?: string | null;
+  phone_type?: 'mobile' | 'home' | 'work';
+  dnc?: boolean;
+}
+
 export interface LeadDetailResponse {
   lead: {
     id: string;
@@ -54,7 +87,15 @@ export interface LeadDetailResponse {
     source_label: string;
     source_key: string;
     owner_name: string | null;
+    contact_type?: 'residential' | 'business';
+    job_title?: string | null;
+    phone_type?: 'mobile' | 'home' | 'work';
+    dnc?: boolean;
+    household_id?: string | null;
+    company_id?: string | null;
   };
+  company?: LeadCompany | null;
+  household?: LeadHousehold | null;
   attributions: {
     id: string;
     source_key: string;
@@ -578,6 +619,82 @@ export interface DialerQueueResult {
   skipped: { lead_id: string; reason: string }[];
 }
 
+export interface EmailSettings {
+  from_name: string | null;
+  physical_address: string | null;
+  reply_to: string | null;
+  footer_text: string | null;
+  unsubscribe_base_url: string | null;
+  warmup_enabled: boolean;
+  updated_at: string;
+}
+
+export interface EmailMailbox {
+  id: string;
+  label: string;
+  email_address: string;
+  role: 'sender' | 'seed';
+  provider: string;
+  daily_limit: number;
+  ramp_start: number;
+  ramp_step: number;
+  ramp_max: number;
+  ramp_enabled: boolean;
+  warmup_started_at: string;
+  paused: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EmailProgress {
+  mailbox_id: string;
+  email_address: string;
+  label: string;
+  role: 'sender' | 'seed';
+  paused: boolean;
+  day: number;
+  target_today: number;
+  sent_today: number;
+  queued_today: number;
+}
+
+export interface EmailCampaign {
+  id: string;
+  subject: string;
+  status: 'sending' | 'sent' | 'canceled';
+  total: number;
+  sent: number;
+  failed: number;
+  created_at: string;
+  from_email: string | null;
+  created_by_name: string | null;
+}
+
+export interface EmailJobRow {
+  id: string;
+  kind: 'warmup' | 'blast';
+  status: string;
+  recipient_email: string;
+  subject: string;
+  created_at: string;
+  sent_at: string | null;
+  error: string | null;
+  from_email: string | null;
+}
+
+export interface EmailOverview {
+  configured: boolean;
+  settings: EmailSettings;
+  mailboxes: EmailMailbox[];
+  progress: EmailProgress[];
+  counts: { warmup?: Record<string, number>; blast?: Record<string, number> };
+  recent: EmailJobRow[];
+  email_suppressed: number;
+  campaigns: EmailCampaign[];
+  worker: { claim_path: string; complete_path: string };
+  env: { worker: string };
+}
+
 export const api = {
   me: () => request<{ user: SessionUser }>('/api/auth/me'),
   login: (email: string, password: string) =>
@@ -730,4 +847,17 @@ export const api = {
   dialerCancel: (id: string) => request<{ job_id: string; status: string }>(`/api/dialer/jobs/${id}/cancel`, { method: 'POST' }),
   dialerPause: (paused: boolean) =>
     request<{ status: DialerStatus }>('/api/dialer/pause', { method: 'POST', body: JSON.stringify({ paused }) }),
+  updateLeadContact: (id: string, payload: LeadContactPayload) =>
+    request<{ ok: boolean }>(`/api/leads/${id}/contact`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  emailOverview: () => request<EmailOverview>('/api/email/overview'),
+  emailUpdateSettings: (payload: Partial<Pick<EmailSettings, 'from_name' | 'physical_address' | 'reply_to' | 'footer_text' | 'unsubscribe_base_url' | 'warmup_enabled'>>) =>
+    request<EmailSettings>('/api/email/settings', { method: 'PATCH', body: JSON.stringify(payload) }),
+  emailAddMailbox: (payload: { label?: string; email_address: string; role: 'sender' | 'seed'; ramp_start?: number; ramp_step?: number; ramp_max?: number; daily_limit?: number }) =>
+    request<{ mailbox: EmailMailbox }>('/api/email/mailboxes', { method: 'POST', body: JSON.stringify(payload) }),
+  emailUpdateMailbox: (id: string, payload: { paused?: boolean; ramp_start?: number; ramp_step?: number; ramp_max?: number; label?: string }) =>
+    request<{ mailbox: EmailMailbox }>(`/api/email/mailboxes/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  emailDeleteMailbox: (id: string) => request<{ ok: boolean }>(`/api/email/mailboxes/${id}`, { method: 'DELETE' }),
+  emailCreateCampaign: (payload: { mailbox_id: string; subject: string; body: string; limit?: number }) =>
+    request<{ campaign_id: string; recipients: number; status: string }>('/api/email/campaigns', { method: 'POST', body: JSON.stringify(payload) }),
+  emailCancelCampaign: (id: string) => request<{ campaign_id: string; status: string }>(`/api/email/campaigns/${id}/cancel`, { method: 'POST' }),
 };

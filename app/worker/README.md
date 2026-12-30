@@ -1,3 +1,22 @@
+## Email worker (warm-up and blasts)
+
+`email_worker.mjs` sends warm-up email and blasts for the CRM. It uses `nodemailer`
+and `fetch` (Node 20 or later). SMTP passwords stay on this machine, not in the CRM.
+
+```bash
+cd app
+npm install
+export CRM_URL="https://crm.aqtively.com"
+export CRM_EMAIL_WORKER_TOKEN="same value as EMAIL_WORKER_TOKEN on the CRM"
+export EMAIL_ACCOUNTS='{"walter@yourdomain.com":{"smtp_host":"smtp.yourprovider.com","smtp_port":587,"smtp_secure":false,"smtp_user":"walter@yourdomain.com","smtp_pass":"app-password"}}'
+node worker/email_worker.mjs
+```
+
+- Every mailbox you add in the CRM **Email** page must have an entry in `EMAIL_ACCOUNTS` (key = mailbox address).
+- The worker claims one job at a time, sends it, then reports `ok` or the error. When the queue is empty it waits `EMAIL_POLL_MS` (default 15000) and asks again.
+- Warm-up is off in the CRM until you turn it on. Warm-up only sends from a sender mailbox to your seed mailboxes. Reply by hand from the seed inboxes.
+- Use an app password, not your normal login password, where your provider offers one.
+
 # Aqtively Media Studio voice worker
 
 This small program runs on the machine with the voice model. It takes voice clone

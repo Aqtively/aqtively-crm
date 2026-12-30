@@ -122,7 +122,7 @@ interface LeadState {
 async function leadState(client: Db, tenantId: string, leadId: string): Promise<LeadState> {
   if (!UUID_RE.test(leadId)) return { ok: false, reason: 'not_found' };
   const res = await client.query(
-    `select l.id as lead_id, l.person_id, l.status as lead_status, l.do_not_contact,
+    `select l.id as lead_id, l.person_id, l.status as lead_status, l.do_not_contact, p.dnc,
             p.first_name, p.last_name, p.email, p.phone_e164,
             exists (select 1 from person_contact_permissions pcp
                      where pcp.tenant_id = l.tenant_id and pcp.person_id = p.id
@@ -145,6 +145,7 @@ async function leadState(client: Db, tenantId: string, leadId: string): Promise<
     phone_e164: (row.phone_e164 as string | null) ?? null,
   };
   if (row.do_not_contact) return { ok: false, reason: 'do_not_contact', row: info };
+  if (row.dnc) return { ok: false, reason: 'dnc', row: info };
   if (!info.phone_e164) return { ok: false, reason: 'no_phone', row: info };
   if (row.suppressed) return { ok: false, reason: 'suppressed', row: info };
   if (!row.has_consent) return { ok: false, reason: 'no_consent', row: info };
@@ -239,6 +240,7 @@ export async function queueDialerJobs(
          from leads l join persons p on p.id = l.person_id
         where l.tenant_id = $1
           and l.do_not_contact = 0
+          and p.dnc = 0
           and p.phone_e164 is not null and p.phone_e164 <> ''
           and l.status not in (${CLOSED_STAGES_SQL})
           and exists (select 1 from person_contact_permissions pcp

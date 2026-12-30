@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { api, type DashboardResponse, type LeadDetailResponse, type LeadListItem } from '../api';
+import { api, type DashboardResponse, type LeadContactPayload, type LeadDetailResponse, type LeadListItem } from '../api';
 import { useI18n } from '../i18nContext';
 import { NewLeadModal } from '../components/NewLeadModal';
 
@@ -327,7 +327,38 @@ export function LeadsPage({ query }: { query: string }) {
                       <dd>{lead.owner_name}</dd>
                     </>
                   )}
+                  <dt>{t('contact.type')}</dt>
+                  <dd>{t(`contact.${lead.contact_type === 'business' ? 'business' : 'residential'}`)}</dd>
+                  {detail?.company && (
+                    <>
+                      <dt>{t('contact.company')}</dt>
+                      <dd>{detail.company.name}{lead.job_title ? ` · ${lead.job_title}` : ''}</dd>
+                    </>
+                  )}
+                  {(detail?.household?.address_line1 || detail?.company?.address_line1) && (
+                    <>
+                      <dt>{t('contact.address')}</dt>
+                      <dd>
+                        {[detail?.household?.address_line1 ?? detail?.company?.address_line1, detail?.household?.city ?? detail?.company?.city, detail?.household?.state ?? detail?.company?.state, detail?.household?.zip ?? detail?.company?.zip]
+                          .filter(Boolean)
+                          .join(', ')}
+                      </dd>
+                    </>
+                  )}
+                  <dt>{t('contact.phoneType')}</dt>
+                  <dd>{t(`contact.${lead.phone_type === 'home' ? 'home' : lead.phone_type === 'work' ? 'work' : 'mobile'}`)}</dd>
+                  {lead.dnc && (
+                    <>
+                      <dt>{t('contact.dnc')}</dt>
+                      <dd><span className="badge b-cancelled">{t('contact.dncOn')}</span></dd>
+                    </>
+                  )}
                 </dl>
+                <ContactEditor
+                  key={lead.id}
+                  detail={detail}
+                  onSaved={() => setRefresh((r) => r + 1)}
+                />
               </div>
 
               <div className="sec">
@@ -430,5 +461,128 @@ export function LeadsPage({ query }: { query: string }) {
         }}
       />
     </>
+  );
+}
+
+// Residential vs business contact editor: household address for residential,
+// company + job title for business, phone type and the do-not-call (DNC) flag.
+function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null; onSaved: () => void }) {
+  const { t } = useI18n();
+  const lead = detail?.lead;
+  const company = detail?.company ?? null;
+  const household = detail?.household ?? null;
+  const initialType = lead?.contact_type === 'business' ? 'business' : 'residential';
+  const initialAddr = initialType === 'business' ? company : household;
+
+  const [open, setOpen] = useState(false);
+  const [contactType, setContactType] = useState<'residential' | 'business'>(initialType);
+  const [companyName, setCompanyName] = useState(company?.name ?? '');
+  const [jobTitle, setJobTitle] = useState(lead?.job_title ?? '');
+  const [addressLine, setAddressLine] = useState(initialAddr?.address_line1 ?? '');
+  const [city, setCity] = useState(initialAddr?.city ?? lead?.city ?? '');
+  const [stateCode, setStateCode] = useState(initialAddr?.state ?? lead?.state ?? '');
+  const [zip, setZip] = useState(initialAddr?.zip ?? lead?.zip ?? '');
+  const [phoneType, setPhoneType] = useState<'mobile' | 'home' | 'work'>(lead?.phone_type ?? 'mobile');
+  const [dnc, setDnc] = useState(Boolean(lead?.dnc));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!lead) return null;
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (!lead) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const payload: LeadContactPayload = {
+        contact_type: contactType,
+        company_name: contactType === 'business' ? companyName.trim() : null,
+        job_title: jobTitle.trim() || null,
+        address_line1: addressLine.trim() || null,
+        city: city.trim() || null,
+        state: stateCode.trim().toUpperCase() || null,
+        zip: zip.trim() || null,
+        phone_type: phoneType,
+        dnc,
+      };
+      await api.updateLeadContact(lead.id, payload);
+      setOpen(false);
+      onSaved();
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      setError(code === 'company_required' ? t('contact.companyRequired') : t('contact.error'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!open) {
+    return (
+      <div className="contact-edit">
+        <button type="button" className="btn sm" onClick={() => setOpen(true)}>{t('contact.edit')}</button>
+      </div>
+    );
+  }
+
+  return (
+    <form className="contact-edit" onSubmit={save}>
+      <div className="field">
+        <span>{t('contact.type')}</span>
+        <select value={contactType} onChange={(e) => setContactType(e.target.value as 'residential' | 'business')}>
+          <option value="residential">{t('contact.residential')}</option>
+          <option value="business">{t('contact.business')}</option>
+        </select>
+      </div>
+      {contactType === 'business' && (
+        <>
+          <div className="field">
+            <span>{t('contact.company')}</span>
+            <input value={companyName} onChange={(e) => setCompanyName(e.target.value)} placeholder={t('contact.companyPh')} />
+          </div>
+          <div className="field">
+            <span>{t('contact.jobTitle')}</span>
+            <input value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} placeholder={t('contact.jobTitlePh')} />
+          </div>
+        </>
+      )}
+      <div className="field">
+        <span>{contactType === 'business' ? t('contact.companyAddress') : t('contact.homeAddress')}</span>
+        <input value={addressLine} onChange={(e) => setAddressLine(e.target.value)} placeholder={t('contact.addressPh')} />
+      </div>
+      <div className="grid2">
+        <div className="field">
+          <span>{t('contact.city')}</span>
+          <input value={city} onChange={(e) => setCity(e.target.value)} />
+        </div>
+        <div className="field">
+          <span>{t('contact.state')}</span>
+          <input value={stateCode} onChange={(e) => setStateCode(e.target.value)} placeholder="FL" maxLength={2} />
+        </div>
+      </div>
+      <div className="field">
+        <span>{t('contact.zip')}</span>
+        <input value={zip} onChange={(e) => setZip(e.target.value)} />
+      </div>
+      <div className="field">
+        <span>{t('contact.phoneType')}</span>
+        <select value={phoneType} onChange={(e) => setPhoneType(e.target.value as 'mobile' | 'home' | 'work')}>
+          <option value="mobile">{t('contact.mobile')}</option>
+          <option value="home">{t('contact.home')}</option>
+          <option value="work">{t('contact.work')}</option>
+        </select>
+      </div>
+      <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12.5, marginBottom: 12 }}>
+        <input type="checkbox" checked={dnc} onChange={(e) => setDnc(e.target.checked)} />
+        {t('contact.dnc')}
+      </label>
+      {error && <div className="err" style={{ marginBottom: 8 }}>{error}</div>}
+      <div style={{ display: 'flex', gap: 8 }}>
+        <button type="submit" className="btn primary sm" disabled={busy || (contactType === 'business' && !companyName.trim())}>
+          {busy ? t('contact.saving') : t('contact.save')}
+        </button>
+        <button type="button" className="btn sm" disabled={busy} onClick={() => setOpen(false)}>{t('contact.cancel')}</button>
+      </div>
+    </form>
   );
 }

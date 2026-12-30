@@ -13,7 +13,9 @@ import {
   type SessionUser,
 } from './auth.js';
 import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
-  dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema } from './schemas.js';
+  dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema,
+  contactUpdateSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
+  emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema } from './schemas.js';
 import {
   addNote, createLead, getDashboard, getLeadDetail, listLeads,
 } from './leads.js';
@@ -33,6 +35,12 @@ import { ingestVoiceEvent, listVoiceCalls, voiceAuthorized, voiceAvailability, v
 import {
   cancelDialerJob, claimDialerJob, completeDialerJob, dialerStatus, listDialerJobs, queueDialerJobs, setDialerPaused,
 } from './dialer.js';
+import { updateLeadContact } from './contacts.js';
+import {
+  addEmailMailbox, cancelEmailCampaign, claimEmailJob, completeEmailJob, createEmailCampaign, deleteEmailMailbox,
+  emailWorkerAuthorized, getEmailOverview, getEmailSettings, listEmailCampaigns, listEmailMailboxes, recordEmailEvent,
+  unsubscribeByToken, updateEmailMailbox, updateEmailSettings,
+} from './email.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -146,6 +154,8 @@ export async function buildApp(): Promise<FastifyInstance> {
   });
 
   await app.register(cookie);
+  // Unsubscribe forms and one-click List-Unsubscribe POSTs use urlencoded bodies.
+  app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => done(null, body));
 
   app.addHook('onSend', async (_req, reply) => {
     reply.header('X-Content-Type-Options', 'nosniff');
@@ -633,6 +643,215 @@ export async function buildApp(): Promise<FastifyInstance> {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
     }
+  });
+
+  // ---------- Contact model (residential / business): edit from the lead detail ----------
+  app.patch('/api/leads/:id/contact', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = contactUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => updateLeadContact(c, config.tenantId, id, parsed.data, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- Phase 7: self-hosted email warm-up and email blasts ----------
+  app.get('/api/email/overview', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => getEmailOverview(c, config.tenantId));
+  });
+
+  app.get('/api/email/settings', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => getEmailSettings(c, config.tenantId));
+  });
+
+  app.patch('/api/email/settings', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = emailSettingsSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => updateEmailSettings(c, config.tenantId, parsed.data, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.get('/api/email/mailboxes', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const mailboxes = await withTenant(config.tenantId, (c) => listEmailMailboxes(c, config.tenantId));
+    return { mailboxes };
+  });
+
+  app.post('/api/email/mailboxes', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = emailMailboxSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const mailbox = await withTenant(config.tenantId, (c) => addEmailMailbox(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send({ mailbox });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.patch('/api/email/mailboxes/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = emailMailboxUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const mailbox = await withTenant(config.tenantId, (c) => updateEmailMailbox(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      return { mailbox };
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.delete('/api/email/mailboxes/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteEmailMailbox(c, config.tenantId, id, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.get('/api/email/campaigns', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const campaigns = await withTenant(config.tenantId, (c) => listEmailCampaigns(c, config.tenantId));
+    return { campaigns };
+  });
+
+  app.post('/api/email/campaigns', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = emailCampaignSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => createEmailCampaign(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/email/campaigns/:id/cancel', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => cancelEmailCampaign(c, config.tenantId, id, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Worker routes (x-email-token), no user login.
+  const emailGate = (req: FastifyRequest, reply: FastifyReply): boolean => {
+    const header = req.headers['x-email-token'];
+    const token = typeof header === 'string' && header.trim() ? header.trim() : null;
+    if (!process.env.EMAIL_WORKER_TOKEN?.trim()) {
+      reply.code(503).send({ error: 'email_not_configured' });
+      return false;
+    }
+    if (!emailWorkerAuthorized(token)) {
+      reply.code(401).send({ error: 'email_worker_unauthorized' });
+      return false;
+    }
+    return true;
+  };
+
+  app.post('/api/email/worker/claim', async (req, reply) => {
+    if (!emailGate(req, reply)) return;
+    const parsed = emailWorkerClaimSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const result = await withTenant(config.tenantId, (c) => claimEmailJob(c, config.tenantId, parsed.data.worker_id || 'worker'));
+    return result;
+  });
+
+  app.post('/api/email/worker/jobs/:id/complete', async (req, reply) => {
+    if (!emailGate(req, reply)) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = emailWorkerCompleteSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => completeEmailJob(c, config.tenantId, id, parsed.data));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/email/events', async (req, reply) => {
+    if (!emailGate(req, reply)) return;
+    const parsed = emailEventSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => recordEmailEvent(c, config.tenantId, parsed.data));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Public unsubscribe page (GET shows a button; POST unsubscribes; one-click POST also works).
+  const unsubscribePage = (title: string, bodyText: string, token: string | null) =>
+    `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>` +
+    `<style>body{font-family:system-ui,sans-serif;background:#f4f6fb;color:#111;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}` +
+    `.card{background:#fff;border-radius:12px;padding:28px 32px;max-width:420px;box-shadow:0 8px 30px rgba(0,0,0,.08);text-align:center}` +
+    `button{background:#0f1e3d;color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:15px;cursor:pointer}</style></head>` +
+    `<body><div class="card"><h2>${title}</h2><p>${bodyText}</p>` +
+    (token ? `<form method="post" action="/api/email/unsubscribe/${encodeURIComponent(token)}"><button type="submit" name="List-Unsubscribe" value="One-Click">Unsubscribe</button></form>` : '') +
+    `</div></body></html>`;
+
+  // GET never unsubscribes (mail scanners prefetch links). It shows a confirmation button.
+  app.get('/api/email/unsubscribe/:token', async (req, reply) => {
+    const { token } = req.params as { token: string };
+    const exists = /^[0-9a-f]{48}$/i.test(token);
+    return reply
+      .header('Cache-Control', 'no-store')
+      .type('text/html')
+      .send(exists ? unsubscribePage('Unsubscribe', 'Click the button to stop receiving marketing email from us.', token) : unsubscribePage('Link not valid', 'This unsubscribe link is not valid or has expired.', null));
+  });
+
+  app.post('/api/email/unsubscribe/:token', async (req, reply) => {
+    const { token } = req.params as { token: string };
+    const email = await withTenant(config.tenantId, (c) => unsubscribeByToken(c, config.tenantId, token));
+    const wantsHtml = String(req.headers.accept ?? '').includes('text/html');
+    if (wantsHtml) {
+      return reply
+        .header('Cache-Control', 'no-store')
+        .type('text/html')
+        .send(email ? unsubscribePage('You are unsubscribed', 'You will not receive more marketing email from us.', null) : unsubscribePage('Link not valid', 'This unsubscribe link is not valid or has expired.', null));
+    }
+    if (!email) return reply.code(404).send({ error: 'not_found' });
+    return { ok: true, unsubscribed: true };
   });
 
   // ---------- Phase 2: reports and daily report ----------

@@ -43,6 +43,7 @@ export async function callList(client: Db, tenantId: string) {
        join lead_sources ls on ls.id = l.lead_source_id
       where l.tenant_id = $1
         and l.do_not_contact = 0
+        and p.dnc = 0
         and l.status not in ('lost', 'paid', 'application_submitted', 'underwriting', 'approved', 'issued')
         and p.phone_e164 is not null and p.phone_e164 <> ''
       order by call_count asc, l.score desc, l.first_seen_at asc

@@ -1,7 +1,7 @@
 # Aqtively CRM — Phase 1: Lead database
 
 Self-owned life insurance lead database with basic login, a universal lead intake API, an English/Spanish UI, white-label branding, and calendar booking intake.
-It now covers leads, consent and attribution, bookings, inbox and web chat, calls and reports, the AI assistant and Coach, Media Studio jobs, the knowledge base, AI voice call records and the outbound AI dialer. Phone service, email and SMS still need accounts and keys.
+It now covers leads, consent and attribution, bookings, inbox and web chat, calls and reports, the AI assistant and Coach, Media Studio jobs, the knowledge base, AI voice call records, the outbound AI dialer, a residential/business contact model, and self-hosted email warm-up and email blasts. Phone service, SMTP accounts and SMS still need accounts and keys.
 
 ## What is included
 
@@ -19,7 +19,7 @@ It now covers leads, consent and attribution, bookings, inbox and web chat, call
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 67 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), and the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking).
+- **Tests:** 79 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion).
 
 ## Phase 2: communications and AI
 
@@ -80,6 +80,28 @@ A queue of leads for the phone agent to call, on the Dialer page (menu: **Dialer
 - **Agent routes (`x-voice-token`):** `POST /api/dialer/claim` (`{ "worker_id": "agent-1" }`) returns one job or `{ job: null, reason }` with `paused`, `outside_calling_hours`, `max_concurrent` or `empty`. The agent calls it again for each free line, so at most `VOICE_MAX_CONCURRENT` jobs are out at once. `POST /api/dialer/jobs/:id/complete` (`{ "result": "done" | "no_answer" | "failed", "outcome", "voice_call_id" }`) closes the job and is safe to repeat. A call event to `/api/voice/events` with `job_id` also closes the job and links the call.
 - **Table:** `dialer_jobs` and `dialer_control` (migration `009_dialer.sql`). A job has attempts, max attempts, worker, timestamps, outcome, call status, call id and error. A claimed job with no result after the timeout returns to the queue, or fails after max attempts.
 - **What the CRM does not do:** it does not dial, does not pace extra calls beyond the line cap, and does not screen the national Do Not Call list. The agent must say it is an AI assistant, and the owner must keep abandoned calls and calling rules under counsel review.
+
+## Phase 7: contact model, email warm-up and email blasts
+
+### Residential vs business contacts
+- A person is always the human contact. `contact_type` on `persons` is `residential` (default) or `business`.
+- **Residential:** the home address is stored on the linked `households` record (`persons.household_id`).
+- **Business:** the company name and address are stored on the `companies` record (`persons.company_id`); the person holds `job_title` (role). A second contact with the same company name links to the same company record.
+- `phone_type` is `mobile`, `home` or `work`. `dnc` is your own Do-Not-Call flag: a lead with `dnc = 1` is left out of the call list and refused by the dialer queue and claim (reason `dnc`). The consent check for calls is unchanged.
+- The owner edits all of this in the lead detail panel (**Edit contact**), or `PATCH /api/leads/:id/contact`. A business contact needs a company name (`422 company_required`).
+- Tables: migration `010_contacts.sql`.
+
+### Email warm-up and blasts (self-hosted, no subscription)
+The CRM keeps mailboxes, the warm-up ramp, campaigns, the send queue and the suppression list. A small Node worker (`app/worker/email_worker.mjs`, `nodemailer`) on your own machine does the SMTP send. SMTP passwords stay in the worker environment (`EMAIL_ACCOUNTS`), never in the CRM database.
+- **Setup:** set `EMAIL_WORKER_TOKEN` on the CRM (and optionally `EMAIL_UNSUBSCRIBE_BASE_URL`, default `https://crm.aqtively.com`). On the worker machine set `CRM_URL`, `CRM_EMAIL_WORKER_TOKEN` (same value) and `EMAIL_ACCOUNTS` JSON. Then in **Email**, add a sender mailbox (a mailbox you own) and at least one seed mailbox (another inbox you own).
+- **Warm-up:** off by default. When you turn it on, the worker sends plain-text email from each sender to your seed inboxes on a ramp: day 1 = `ramp_start` (10), + `ramp_step` (1) per day, up to `ramp_max` (40). Paused mailboxes send nothing. There are no automatic replies: reply by hand from the seed inboxes to build trust.
+- **Blasts:** `POST /api/email/campaigns` queues email to leads that have an email address. It skips leads marked Do Not Contact and addresses on the suppression list, and removes duplicates and addresses already in the queue. There is no consent gate for email; opt-out is required instead. Every blast needs a physical postal address in the sender settings (`422 settings_required`). Each email gets your footer, your address, an unsubscribe link, and `List-Unsubscribe` / `List-Unsubscribe-Post: List-Unsubscribe=One-Click` headers. Personalize with `{{first_name}}`, `{{last_name}}`, `{{email}}`. Up to 2000 recipients per blast.
+- **Unsubscribe:** the public page `GET /api/email/unsubscribe/:token` shows a button and never unsubscribes by itself (mail scanners prefetch links). `POST /api/email/unsubscribe/:token` unsubscribes and adds the address to `suppression_list` with reason `unsubscribe`.
+- **Bounces and complaints:** `POST /api/email/events` (`x-email-token`) with `{ "email", "type": "bounce" | "complaint" | "unsubscribe", "detail" }` adds the address to the suppression list and cancels its queued mail.
+- **Owner routes (login):** `GET /api/email/overview`, `GET/PATCH /api/email/settings`, `GET/POST /api/email/mailboxes`, `PATCH/DELETE /api/email/mailboxes/:id`, `GET/POST /api/email/campaigns`, `POST /api/email/campaigns/:id/cancel`.
+- **Worker routes (`x-email-token`):** `POST /api/email/worker/claim` (`{ "worker_id": "..." }`), `POST /api/email/worker/jobs/:id/complete` (`{ "ok": true|false, "error"? }`), `POST /api/email/events`. Without `EMAIL_WORKER_TOKEN` they return `503 email_not_configured`.
+- **Tables:** `email_settings`, `email_mailboxes`, `email_campaigns`, `email_jobs` (migration `011_email.sql`).
+- **Deliverability:** before real sending, set SPF, DKIM and DMARC on your domain. Send small volumes at first, and keep spam complaints under 0.10% (never above 0.30%).
 
 ## Quick start (this workspace)
 
@@ -272,6 +294,17 @@ All active API keys work for bookings. No provider allow-list or plan check exis
 | GET | `/api/voice/calls` | AI voice calls with transcript and linked booking |
 | GET | `/api/dialer/status` | Dialer lines in use, pause state, calling hours and counts |
 | GET | `/api/dialer/jobs` | Recent dial jobs with lead, status, attempts and outcome |
+| PATCH | `/api/leads/:id/contact` | Edit contact type, company/job title, address, phone type and DNC flag |
+| GET | `/api/email/overview` | Email settings, mailboxes, warm-up progress, campaigns and recent jobs |
+| PATCH | `/api/email/settings` | From name, physical address, reply-to, footer, unsubscribe base URL and warm-up toggle |
+| GET/POST | `/api/email/mailboxes` | List or add sender and seed mailboxes |
+| PATCH/DELETE | `/api/email/mailboxes/:id` | Pause/resume, edit ramp, or remove a mailbox |
+| GET/POST | `/api/email/campaigns` | List blasts or queue a new blast |
+| POST | `/api/email/campaigns/:id/cancel` | Cancel queued mail of a blast |
+| GET/POST | `/api/email/unsubscribe/:token` | Public unsubscribe page (GET) and unsubscribe action (POST) |
+| POST | `/api/email/worker/claim` | Email worker: claim the next warm-up or blast job (`x-email-token`) |
+| POST | `/api/email/worker/jobs/:id/complete` | Email worker: report a sent or failed job (`x-email-token`) |
+| POST | `/api/email/events` | Email worker/webhook: bounce, complaint or unsubscribe (`x-email-token`) |
 | GET | `/api/dashboard` | Counts, stages, source mix |
 | GET | `/api/meta` | States, stages, products |
 | GET | `/api/health` | Health check |

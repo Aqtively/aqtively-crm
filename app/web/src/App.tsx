@@ -16,8 +16,9 @@ import { MediaStudioPage } from './pages/MediaStudioPage';
 import { LiveCallPage } from './pages/LiveCallPage';
 import { VoiceCallsPage } from './pages/VoiceCallsPage';
 import { DialerPage } from './pages/DialerPage';
+import { EmailPage } from './pages/EmailPage';
 
-type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'calls' | 'live' | 'voice' | 'dialer' | 'assistant' | 'coach' | 'media' | 'reports' | 'settings' | 'soon';
+type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'calls' | 'live' | 'voice' | 'dialer' | 'email' | 'assistant' | 'coach' | 'media' | 'reports' | 'settings' | 'soon';
 
 type NavItem = { id: string; view: View; key: string; ic: string; later?: boolean };
 
@@ -32,6 +33,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'live', view: 'live', key: 'nav.live', ic: '◉' },
   { id: 'voice', view: 'voice', key: 'nav.voice', ic: '☏' },
   { id: 'dialer', view: 'dialer', key: 'nav.dialer', ic: '⇶' },
+  { id: 'email', view: 'email', key: 'nav.email', ic: '✉' },
   { id: 'assistant', view: 'assistant', key: 'nav.assistant', ic: '✦' },
   { id: 'coach', view: 'coach', key: 'nav.coach', ic: '◎' },
   { id: 'media', view: 'media', key: 'nav.media', ic: '▶' },
@@ -412,6 +414,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           {view === 'live' && <LiveCallPage />}
           {view === 'voice' && <VoiceCallsPage onOpenBookings={() => setView('bookings')} />}
           {view === 'dialer' && <DialerPage />}
+          {view === 'email' && <EmailPage />}
           {view === 'assistant' && <AssistantPage />}
           {view === 'coach' && <CoachPage />}
           {view === 'media' && <MediaStudioPage />}

@@ -26,6 +26,22 @@ export const consentItemSchema = z.object({
   evidence: z.record(z.string(), z.unknown()).optional(),
 });
 
+export const CONTACT_TYPES = ['residential', 'business'] as const;
+export type ContactType = (typeof CONTACT_TYPES)[number];
+export const PHONE_TYPES = ['mobile', 'home', 'work'] as const;
+export type PhoneType = (typeof PHONE_TYPES)[number];
+
+// Residential vs business profile. Residential addresses go to the household;
+// business name and address go to the company record linked to the person.
+const contactProfileFields = {
+  contact_type: z.enum(CONTACT_TYPES).optional().nullable(),
+  company_name: optionalText(160),
+  job_title: optionalText(120),
+  address_line1: optionalText(160),
+  phone_type: z.enum(PHONE_TYPES).optional().nullable(),
+  dnc: z.boolean().optional(),
+};
+
 export const leadInputSchema = z.object({
   first_name: z.string().trim().min(1).max(120),
   last_name: z.string().trim().min(1).max(120),
@@ -36,6 +52,7 @@ export const leadInputSchema = z.object({
     message: 'invalid_state',
   }).optional().nullable(),
   zip: optionalText(12),
+  ...contactProfileFields,
   product_interest: z.enum(PRODUCTS).optional().nullable(),
   next_step_label: optionalText(200),
   next_step_at: z.string().datetime().optional().nullable(),
@@ -284,6 +301,69 @@ export const voiceBookSchema = z.object({
   event_title: optionalText(200),
 });
 export type VoiceBookInput = z.infer<typeof voiceBookSchema>;
+
+export const contactUpdateSchema = z.object({
+  contact_type: z.enum(CONTACT_TYPES).optional(),
+  company_name: optionalText(160),
+  job_title: optionalText(120),
+  address_line1: optionalText(160),
+  city: optionalText(120),
+  state: optionalText(2),
+  zip: optionalText(12),
+  phone_type: z.enum(PHONE_TYPES).optional().nullable(),
+  dnc: z.boolean().optional(),
+});
+export type ContactUpdateInput = z.infer<typeof contactUpdateSchema>;
+export type ContactProfileInput = Pick<LeadInput, 'contact_type' | 'company_name' | 'job_title' | 'address_line1' | 'city' | 'state' | 'zip' | 'phone_type' | 'dnc'>;
+
+// ---------- Phase 7: self-hosted email warm-up and blasts ----------
+export const emailSettingsSchema = z.object({
+  from_name: optionalText(120),
+  physical_address: optionalText(300),
+  reply_to: optionalText(320),
+  footer_text: optionalText(1000),
+  unsubscribe_base_url: optionalText(300),
+  warmup_enabled: z.boolean().optional(),
+});
+export type EmailSettingsInput = z.infer<typeof emailSettingsSchema>;
+
+export const emailMailboxSchema = z.object({
+  label: optionalText(80),
+  email_address: z.string().trim().min(3).max(320),
+  role: z.enum(['sender', 'seed']),
+  provider: optionalText(40),
+  daily_limit: z.number().int().min(1).max(500).optional(),
+  ramp_start: z.number().int().min(1).max(500).optional(),
+  ramp_step: z.number().int().min(0).max(50).optional(),
+  ramp_max: z.number().int().min(1).max(500).optional(),
+  ramp_enabled: z.boolean().optional(),
+  paused: z.boolean().optional(),
+});
+export type EmailMailboxInput = z.infer<typeof emailMailboxSchema>;
+
+export const emailMailboxUpdateSchema = emailMailboxSchema.partial();
+export type EmailMailboxUpdateInput = z.infer<typeof emailMailboxUpdateSchema>;
+
+export const emailCampaignSchema = z.object({
+  subject: z.string().trim().min(1).max(200),
+  body: z.string().trim().min(10).max(20000),
+  mailbox_id: z.string().trim().min(1).max(64),
+  limit: z.number().int().min(1).max(2000).optional(),
+});
+export type EmailCampaignInput = z.infer<typeof emailCampaignSchema>;
+
+export const emailWorkerClaimSchema = z.object({ worker_id: z.string().trim().max(80).optional() });
+export const emailWorkerCompleteSchema = z.object({
+  ok: z.boolean(),
+  error: optionalText(300),
+});
+export type EmailWorkerCompleteInput = z.infer<typeof emailWorkerCompleteSchema>;
+export const emailEventSchema = z.object({
+  email: z.string().trim().min(3).max(320),
+  type: z.enum(['bounce', 'complaint', 'unsubscribe']),
+  detail: optionalText(500),
+});
+export type EmailEventInput = z.infer<typeof emailEventSchema>;
 
 // ---------- Media Studio ----------
 export const mediaProviderChoice = z.string().trim().max(40).optional().nullable();

@@ -4,6 +4,7 @@ import { DomainError } from './errors.js';
 import { normalizeEmail, normalizePhone, normalizeState, normalizeName, isEmail } from './normalize.js';
 import { getLeadBookings } from './bookings.js';
 import type { LeadInput } from './schemas.js';
+import { applyContactProfile } from './contacts.js';
 import { STAGES } from './constants.js';
 
 const uuid = () => crypto.randomUUID();
@@ -236,6 +237,9 @@ export async function createLead(
     }
   }
 
+  // Residential/business profile: household address, company link, phone type, DNC flag.
+  await applyContactProfile(client, tenantId, personId, input, false);
+
   // Suppression check.
   let doNotContact = false;
   if (emailNorm || phoneE164) {
@@ -422,6 +426,7 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     `select l.id, l.status, l.score, l.score_reasons, l.product_interest, l.next_step_label,
             l.next_step_at, l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.source_detail,
             l.person_id, p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.zip,
+            p.contact_type, p.job_title, p.phone_type, p.dnc, p.household_id, p.company_id,
             ls.label as source_label, ls.source_key as source_key, ls.channel as source_channel,
             u.full_name as owner_name
        from leads l
@@ -432,6 +437,23 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     [leadId, tenantId],
   );
   if (!lead.rows[0]) return null;
+  const leadRow: Record<string, any> = { ...lead.rows[0], dnc: Boolean(lead.rows[0].dnc) };
+  const company = leadRow.company_id
+    ? (
+        await client.query(
+          'select id, name, phone_e164, address_line1, city, state, zip, industry from companies where id = $1 and tenant_id = $2 limit 1',
+          [leadRow.company_id, tenantId],
+        )
+      ).rows[0] ?? null
+    : null;
+  const household = leadRow.household_id
+    ? (
+        await client.query(
+          'select id, name, phone_e164, address_line1, city, state, zip from households where id = $1 and tenant_id = $2 limit 1',
+          [leadRow.household_id, tenantId],
+        )
+      ).rows[0] ?? null
+    : null;
 
   const attributions = await client.query(
     `select id, source_key, campaign_key, utm_source, utm_medium, utm_campaign, utm_term,
@@ -451,7 +473,9 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     [leadId, tenantId],
   );
   return {
-    lead: lead.rows[0],
+    lead: leadRow,
+    company,
+    household,
     attributions: attributions.rows,
     consents: consents.rows,
     activities: activities.rows,
