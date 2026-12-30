@@ -447,6 +447,45 @@ export const leadIdsSchema = z.object({
   lead_ids: z.array(z.string().trim().min(1).max(64)).min(1).max(500),
 });
 
+// ---------- Phase 12: carrier match mini app on the lead record ----------
+export const carrierSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  plan: optionalText(160),
+  underwriting: z.enum(['simplified', 'guaranteed']).optional().default('simplified'),
+  products: z.array(z.enum(PRODUCTS)).min(1).max(12),
+  min_age: z.number().int().min(0).max(120),
+  max_age: z.number().int().min(0).max(120),
+  min_coverage: z.number().int().min(0).max(10000000),
+  max_coverage: z.number().int().min(0).max(10000000),
+  senior_age: z.number().int().min(0).max(120).optional().nullable(),
+  senior_max_coverage: z.number().int().min(0).max(10000000).optional().nullable(),
+  tobacco: z.enum(['accepted', 'declined']).optional().default('accepted'),
+  excluded_states: z
+    .array(z.string().trim().regex(/^[A-Za-z]{2}$/).transform((s) => s.toUpperCase()))
+    .max(60)
+    .optional()
+    .default([]),
+  max_bmi: z.number().min(0).max(100).optional().nullable(),
+  rules: z.record(z.string(), z.enum(['review', 'decline'])).optional().default({}),
+  notes: optionalText(500),
+});
+export type CarrierInput = z.infer<typeof carrierSchema>;
+
+export const qualifyAnswersSchema = z.object({
+  age: z.number().int().min(18).max(100),
+  gender: z.enum(['male', 'female']).optional().nullable(),
+  state: optionalText(2),
+  product: optionalText(40),
+  tobacco: z.enum(['no', 'yes', 'quit']).optional().nullable(),
+  coverage: z.number().int().min(0).max(10000000).optional().nullable(),
+  height_ft: z.number().int().min(3).max(8).optional().nullable(),
+  height_in: z.number().int().min(0).max(11).optional().nullable(),
+  weight: z.number().int().min(50).max(1000).optional().nullable(),
+  conditions: z.array(z.string().trim().min(1).max(40)).max(40).optional().default([]),
+  notes: optionalText(1000),
+});
+export type QualifyAnswersInput = z.infer<typeof qualifyAnswersSchema>;
+
 // ---------- Phase 11: call scripts on a lead ----------
 export const leadScriptCreateSchema = z.object({
   name: optionalText(120),

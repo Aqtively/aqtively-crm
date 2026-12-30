@@ -6,6 +6,7 @@ import { getLeadBookings } from './bookings.js';
 import type { LeadInput, LeadUpdateInput, ReferralCreateInput } from './schemas.js';
 import { applyContactProfile } from './contacts.js';
 import { listLeadScripts } from './scripts.js';
+import { getQualification } from './carrierMatch.js';
 import { STAGES } from './constants.js';
 
 const uuid = () => crypto.randomUUID();
@@ -512,6 +513,7 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     consents: consents.rows,
     activities: activities.rows,
     scripts: await listLeadScripts(client, tenantId, leadId),
+    qualification: await getQualification(client, tenantId, leadId),
     bookings: await getLeadBookings(client, leadId, tenantId),
   };
 }

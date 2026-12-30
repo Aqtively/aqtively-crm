@@ -14,6 +14,7 @@ import { useI18n } from '../i18nContext';
 import { NewLeadModal } from '../components/NewLeadModal';
 import { ImportLeadsModal } from '../components/ImportLeadsModal';
 import { MessageComposerModal } from '../components/MessageComposerModal';
+import { CarrierMatchApp } from '../components/CarrierMatchApp';
 import { DIAL_PROVIDERS, dialHref, getDialProvider, prettyPhone, setDialProvider, type DialProvider } from '../dial';
 
 const TABS = ['all', 'new', 'hot', 'followup', 'appointment'] as const;
@@ -504,6 +505,9 @@ function LeadRecord({
   // Expanded card (contact record or notes) shown large over the page
   const [expanded, setExpanded] = useState<'contact' | 'notes' | null>(null);
 
+  // Carrier Match mini app overlay
+  const [qualifyOpen, setQualifyOpen] = useState(false);
+
   useEffect(() => {
     api
       .me()
@@ -543,6 +547,7 @@ function LeadRecord({
     setRefOpen(false);
     setDeleteOpen(false);
     setExpanded(null);
+    setQualifyOpen(false);
     setStageError(false);
   }, [leadId]);
 
@@ -772,6 +777,7 @@ function LeadRecord({
               <button type="button" className="btn" onClick={openText}>{t('detail.text')}</button>
               <button type="button" className="btn" disabled title={t('detail.phase2Title')}>{t('detail.emailBtn')}</button>
               <button type="button" className="btn" onClick={() => noteRef.current?.focus()}>{t('detail.note')}</button>
+              <button type="button" className="btn primary" onClick={() => setQualifyOpen(true)}>{t('qualify.title')}</button>
             </div>
           </div>
 
@@ -878,6 +884,35 @@ function LeadRecord({
                       onChanged();
                     }}
                   />
+                </div>
+              </div>
+
+              <div className="panel">
+                <div className="sec">
+                  <div className="sec-head">
+                    <h3>{t('qualify.cardTitle')}</h3>
+                    <button type="button" className="linkbtn" onClick={() => setQualifyOpen(true)}>{t('qualify.openBtn')}</button>
+                  </div>
+                  {detail.qualification ? (
+                    <div className="qualify-summary">
+                      <b>
+                        {detail.qualification.result.matches.length > 0
+                          ? detail.qualification.result.matches.slice(0, 3).map((m) => m.name).join(' · ')
+                          : t('qualify.noShort')}
+                      </b>
+                      {detail.qualification.result.matches[0] && (
+                        <span className="muted">
+                          {detail.qualification.result.matches[0].plan ?? ''}
+                        </span>
+                      )}
+                      <small className="muted">{t('qualify.cardSavedAt', { date: fmtDateTime(detail.qualification.saved_at) })}</small>
+                    </div>
+                  ) : (
+                    <div className="muted" style={{ fontSize: 12.5 }}>{t('qualify.cardEmpty')}</div>
+                  )}
+                  <button type="button" className="btn amber sm" style={{ marginTop: 10 }} onClick={() => setQualifyOpen(true)}>
+                    {t('qualify.openBtn')}
+                  </button>
                 </div>
               </div>
 
@@ -1080,6 +1115,26 @@ function LeadRecord({
               </section>
             </aside>
           </div>
+
+          {qualifyOpen && (
+            <CarrierMatchApp
+              lead={{
+                id: lead.id,
+                name: `${lead.first_name} ${lead.last_name}`.trim(),
+                phone: lead.phone_e164 ?? null,
+                dnc: Boolean(lead.do_not_contact || lead.dnc),
+                state: lead.state ?? null,
+                product: lead.product_interest ?? null,
+              }}
+              saved={detail.qualification ?? null}
+              canManageCarriers={canDelete}
+              onClose={() => setQualifyOpen(false)}
+              onSaved={() => {
+                setLocalRefresh((r) => r + 1);
+                onChanged();
+              }}
+            />
+          )}
 
           <MessageComposerModal
             open={textOpen}

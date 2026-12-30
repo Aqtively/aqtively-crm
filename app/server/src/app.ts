@@ -17,8 +17,11 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   contactUpdateSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
-  leadIdsSchema, leadScriptCreateSchema, leadScriptRenameSchema } from './schemas.js';
+  leadIdsSchema, leadScriptCreateSchema, leadScriptRenameSchema, carrierSchema, qualifyAnswersSchema } from './schemas.js';
 import { createLeadScript, deleteLeadScript, renameLeadScript } from './scripts.js';
+import {
+  createCarrier, deleteCarrier, listCarriers, matchForTenant, saveQualification, updateCarrier,
+} from './carrierMatch.js';
 import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
   addNote, createLead, createReferral, getDashboard, getLeadDetail, listLeads, softDeleteLeads, updateLead,
@@ -1321,6 +1324,96 @@ export async function buildApp(): Promise<FastifyInstance> {
         ),
       );
       return reply.code(201).send({ referral });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- Phase 12: carrier match mini app ----------
+  app.get('/api/carriers', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const carriers = await withTenant(config.tenantId, (c) => listCarriers(c, config.tenantId));
+    return { carriers };
+  });
+
+  app.post('/api/carriers', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = carrierSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const carrier = await withTenant(config.tenantId, (c) =>
+        createCarrier(c, config.tenantId, parsed.data, user.id, req.ip),
+      );
+      return reply.code(201).send({ carrier });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.patch('/api/carriers/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = carrierSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const carrier = await withTenant(config.tenantId, (c) =>
+        updateCarrier(c, config.tenantId, id, parsed.data, user.id, req.ip),
+      );
+      return { carrier };
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.delete('/api/carriers/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteCarrier(c, config.tenantId, id, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Run the match without saving. The mini app calls this as the answers change.
+  app.post('/api/carriers/match', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = qualifyAnswersSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => matchForTenant(c, config.tenantId, parsed.data));
+      return { result };
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Save the answers on a lead and return the new match. One saved set per lead.
+  app.put('/api/leads/:id/qualification', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = qualifyAnswersSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const saved = await withTenant(config.tenantId, async (c) => {
+        const result = await matchForTenant(c, config.tenantId, parsed.data);
+        return saveQualification(c, config.tenantId, id, parsed.data, result, user.id, req.ip);
+      });
+      return { qualification: saved };
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;

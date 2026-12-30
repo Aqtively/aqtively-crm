@@ -1,0 +1,885 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  api,
+  type Carrier,
+  type CarrierPayload,
+  type MatchReason,
+  type MatchResult,
+  type QualifyAnswers,
+  type SavedQualification,
+} from '../api';
+import { useI18n } from '../i18nContext';
+import { dialHref, getDialProvider, prettyPhone } from '../dial';
+
+// Carrier Match mini app: shown over the lead record during a call.
+// Left side: the usual application questions. Right side: live carrier matches.
+// The second tab holds the carrier guide (starter rules, editable by owner/admin).
+
+const PRODUCTS = [
+  'final_expense', 'term_life', 'iul', 'whole_life', 'living_benefits',
+  'mortgage_protection', 'business_protection', 'key_person', 'buy_sell', 'annuity', 'other',
+] as const;
+
+const HEALTH_CONDITIONS = [
+  'high_bp', 'high_cholesterol', 'diabetes', 'heart_disease', 'stroke', 'cancer', 'copd', 'asthma',
+  'kidney_disease', 'liver_disease', 'depression', 'arthritis', 'sleep_apnea', 'thyroid', 'blood_clot',
+  'aneurysm', 'alzheimers', 'hiv', 'transplant', 'oxygen', 'hospice', 'amputation', 'huntington_als',
+  'sickle_cell', 'hospitalized', 'disability',
+] as const;
+const OTHER_CONDITIONS = ['dui', 'felony', 'declined'] as const;
+const ALL_CONDITIONS = [...HEALTH_CONDITIONS, ...OTHER_CONDITIONS];
+
+type T = (key: string, vars?: Record<string, string | number>) => string;
+
+function reasonLabel(r: MatchReason, t: T): string {
+  if (r.code === 'condition') return r.condition ? t(`qualify.cond.${r.condition}`) : '';
+  if (r.code === 'age') return t('qualify.reason.age', { min: r.min ?? 0, max: r.max ?? 0 });
+  if (r.code === 'state') return t('qualify.reason.state', { state: r.state ?? '' });
+  if (r.code === 'tobacco') return t('qualify.reason.tobacco');
+  if (r.code === 'coverage_min') return t('qualify.reason.coverage_min', { min: (r.min ?? 0).toLocaleString() });
+  if (r.code === 'coverage_max') return t('qualify.reason.coverage_max', { max: (r.max ?? 0).toLocaleString() });
+  if (r.code === 'build') return t('qualify.reason.build', { value: r.value ?? 0, max: r.max ?? 0 });
+  return r.code;
+}
+
+function money(n: number): string {
+  return `$${Math.round(n).toLocaleString()}`;
+}
+
+export interface CarrierMatchLead {
+  id: string;
+  name: string;
+  phone: string | null;
+  dnc: boolean;
+  state: string | null;
+  product: string | null;
+}
+
+export function CarrierMatchApp({
+  lead,
+  saved,
+  canManageCarriers,
+  onClose,
+  onSaved,
+}: {
+  lead: CarrierMatchLead;
+  saved: SavedQualification | null;
+  canManageCarriers: boolean;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const { t } = useI18n();
+  const [tab, setTab] = useState<'match' | 'carriers'>('match');
+  const [rulesVersion, setRulesVersion] = useState(0);
+
+  // Answers
+  const [age, setAge] = useState(saved?.answers.age ? String(saved.answers.age) : '');
+  const [gender, setGender] = useState<'' | 'male' | 'female'>(
+    saved?.answers.gender === 'male' || saved?.answers.gender === 'female' ? saved.answers.gender : '',
+  );
+  const [stateCode, setStateCode] = useState(saved?.answers.state ?? lead.state ?? '');
+  const [product, setProduct] = useState(saved?.answers.product ?? lead.product ?? 'final_expense');
+  const [tobacco, setTobacco] = useState<'' | 'no' | 'yes' | 'quit'>(
+    saved?.answers.tobacco === 'no' || saved?.answers.tobacco === 'yes' || saved?.answers.tobacco === 'quit'
+      ? saved.answers.tobacco
+      : '',
+  );
+  const [coverage, setCoverage] = useState(saved?.answers.coverage ? String(saved.answers.coverage) : '');
+  const [heightFt, setHeightFt] = useState(saved?.answers.height_ft != null ? String(saved.answers.height_ft) : '');
+  const [heightIn, setHeightIn] = useState(saved?.answers.height_in != null ? String(saved.answers.height_in) : '');
+  const [weight, setWeight] = useState(saved?.answers.weight != null ? String(saved.answers.weight) : '');
+  const [conditions, setConditions] = useState<Set<string>>(new Set(saved?.answers.conditions ?? []));
+  const [notes, setNotes] = useState(saved?.answers.notes ?? '');
+
+  // Live match state
+  const [result, setResult] = useState<MatchResult | null>(saved?.result ?? null);
+  const [matching, setMatching] = useState(false);
+  const [matchError, setMatchError] = useState(false);
+  const seq = useRef(0);
+
+  // Save state
+  const [saveBusy, setSaveBusy] = useState(false);
+  const [saveMsg, setSaveMsg] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  // Escape closes the mini app.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  function buildPayload(): QualifyAnswers | null {
+    const ageNum = Number(age);
+    if (!age.trim() || !Number.isInteger(ageNum) || ageNum < 18 || ageNum > 100) return null;
+    const covNum = Number(coverage);
+    const ftNum = Number(heightFt);
+    const inNum = heightIn.trim() === '' ? 0 : Number(heightIn);
+    const wtNum = Number(weight);
+    const hasBuild = heightFt.trim() !== '' && Number.isInteger(ftNum) && ftNum >= 3 && ftNum <= 8
+      && Number.isInteger(inNum) && inNum >= 0 && inNum <= 11
+      && weight.trim() !== '' && Number.isFinite(wtNum) && wtNum >= 50 && wtNum <= 1000;
+    return {
+      age: ageNum,
+      gender: gender || null,
+      state: stateCode.trim().toUpperCase() || null,
+      product: product || null,
+      tobacco: tobacco || null,
+      coverage: coverage.trim() !== '' && Number.isFinite(covNum) && covNum > 0 ? Math.round(covNum) : null,
+      height_ft: hasBuild ? ftNum : null,
+      height_in: hasBuild ? inNum : null,
+      weight: hasBuild ? Math.round(wtNum) : null,
+      conditions: Array.from(conditions),
+      notes: notes.trim() || null,
+    };
+  }
+
+  // Match as the answers change (short pause so typing does not flood the server).
+  useEffect(() => {
+    if (tab !== 'match') return;
+    const payload = buildPayload();
+    if (!payload) {
+      seq.current += 1;
+      setResult(null);
+      setMatching(false);
+      setMatchError(false);
+      return;
+    }
+    const id = ++seq.current;
+    setMatching(true);
+    const timer = window.setTimeout(() => {
+      api
+        .matchCarriers(payload)
+        .then((r) => {
+          if (id !== seq.current) return;
+          setResult(r.result);
+          setMatchError(false);
+        })
+        .catch(() => {
+          if (id === seq.current) setMatchError(true);
+        })
+        .finally(() => {
+          if (id === seq.current) setMatching(false);
+        });
+    }, 350);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [age, gender, stateCode, product, tobacco, coverage, heightFt, heightIn, weight, conditions, notes, tab, rulesVersion]);
+
+  function toggleCondition(c: string) {
+    setSaveMsg(null);
+    setConditions((prev) => {
+      const next = new Set(prev);
+      if (next.has(c)) next.delete(c);
+      else next.add(c);
+      return next;
+    });
+  }
+
+  function resetAnswers() {
+    setAge('');
+    setGender('');
+    setStateCode(lead.state ?? '');
+    setProduct(lead.product ?? 'final_expense');
+    setTobacco('');
+    setCoverage('');
+    setHeightFt('');
+    setHeightIn('');
+    setWeight('');
+    setConditions(new Set());
+    setNotes('');
+    setResult(null);
+    setSaveMsg(null);
+    setSaveError(null);
+  }
+
+  async function save() {
+    if (saveBusy) return;
+    setSaveMsg(null);
+    setSaveError(null);
+    const payload = buildPayload();
+    if (!payload) {
+      setSaveError(t('qualify.ageError'));
+      return;
+    }
+    setSaveBusy(true);
+    try {
+      const r = await api.saveQualification(lead.id, payload);
+      setResult(r.qualification.result);
+      setSaveMsg(t('qualify.saved'));
+      onSaved();
+    } catch {
+      setSaveError(t('qualify.saveError'));
+    } finally {
+      setSaveBusy(false);
+    }
+  }
+
+  const ageValid = buildPayload() !== null;
+
+  return (
+    <>
+      <div className="expand-back" onClick={onClose} />
+      <div className="qualify-app" role="dialog" aria-modal="true" aria-label={t('qualify.title')}>
+        <div className="qualify-head">
+          <div className="qualify-head-main">
+            <h2>{t('qualify.title')}</h2>
+            <p>
+              <b>{lead.name}</b>
+              {lead.phone && (
+                <>
+                  {' · '}
+                  {lead.dnc ? (
+                    <span className="phonelink off">{prettyPhone(lead.phone)}</span>
+                  ) : (
+                    <a
+                      className="phonelink"
+                      href={dialHref(lead.phone, getDialProvider())}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={t('leads.dial')}
+                    >
+                      {prettyPhone(lead.phone)}
+                    </a>
+                  )}
+                </>
+              )}
+            </p>
+          </div>
+          <div className="tabs qualify-tabs">
+            <button type="button" className={`tab${tab === 'match' ? ' on' : ''}`} onClick={() => setTab('match')}>
+              {t('qualify.tab.match')}
+            </button>
+            <button type="button" className={`tab${tab === 'carriers' ? ' on' : ''}`} onClick={() => setTab('carriers')}>
+              {t('qualify.tab.carriers')}
+            </button>
+          </div>
+          <button type="button" className="modal-close qualify-close" onClick={onClose} aria-label={t('qualify.close')}>
+            ✕
+          </button>
+        </div>
+
+        {tab === 'carriers' ? (
+          <div className="qualify-body">
+            <CarrierGuide canManage={canManageCarriers} onRulesChanged={() => setRulesVersion((v) => v + 1)} />
+          </div>
+        ) : (
+          <div className="qualify-body qualify-grid">
+            <div className="qualify-form">
+              <p className="helper">{t('qualify.subtitle')}</p>
+
+              <div className="section-title">{t('qualify.section.basics')}</div>
+              <div className="qgrid">
+                <div className="field">
+                  <label htmlFor="q-age">{t('qualify.age')} *</label>
+                  <input
+                    id="q-age"
+                    type="number"
+                    min={18}
+                    max={100}
+                    inputMode="numeric"
+                    placeholder={t('qualify.agePh')}
+                    value={age}
+                    onChange={(e) => {
+                      setAge(e.target.value);
+                      setSaveMsg(null);
+                    }}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="q-gender">{t('qualify.gender')}</label>
+                  <select
+                    id="q-gender"
+                    value={gender}
+                    onChange={(e) => {
+                      setGender(e.target.value as '' | 'male' | 'female');
+                      setSaveMsg(null);
+                    }}
+                  >
+                    <option value="">{t('qualify.gender.any')}</option>
+                    <option value="male">{t('qualify.gender.male')}</option>
+                    <option value="female">{t('qualify.gender.female')}</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="q-state">{t('qualify.state')}</label>
+                  <input
+                    id="q-state"
+                    value={stateCode}
+                    onChange={(e) => {
+                      setStateCode(e.target.value.toUpperCase());
+                      setSaveMsg(null);
+                    }}
+                    maxLength={2}
+                    placeholder="FL"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="q-tobacco">{t('qualify.tobacco')}</label>
+                  <select
+                    id="q-tobacco"
+                    value={tobacco}
+                    onChange={(e) => {
+                      setTobacco(e.target.value as '' | 'no' | 'yes' | 'quit');
+                      setSaveMsg(null);
+                    }}
+                  >
+                    <option value="">{t('qualify.tobacco.unknown')}</option>
+                    <option value="no">{t('qualify.tobacco.no')}</option>
+                    <option value="yes">{t('qualify.tobacco.yes')}</option>
+                    <option value="quit">{t('qualify.tobacco.quit')}</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="q-product">{t('qualify.product')}</label>
+                  <select
+                    id="q-product"
+                    value={product}
+                    onChange={(e) => {
+                      setProduct(e.target.value);
+                      setSaveMsg(null);
+                    }}
+                  >
+                    {PRODUCTS.map((p) => (
+                      <option key={p} value={p}>{t(`product.${p}`)}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="q-coverage">{t('qualify.coverage')}</label>
+                  <input
+                    id="q-coverage"
+                    type="number"
+                    min={0}
+                    inputMode="numeric"
+                    placeholder={t('qualify.coveragePh')}
+                    value={coverage}
+                    onChange={(e) => {
+                      setCoverage(e.target.value);
+                      setSaveMsg(null);
+                    }}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="q-ft">{t('qualify.height')}</label>
+                  <div className="qheight">
+                    <input
+                      id="q-ft"
+                      type="number"
+                      min={3}
+                      max={8}
+                      inputMode="numeric"
+                      placeholder={t('qualify.ft')}
+                      value={heightFt}
+                      onChange={(e) => {
+                        setHeightFt(e.target.value);
+                        setSaveMsg(null);
+                      }}
+                    />
+                    <span>ft</span>
+                    <input
+                      id="q-in"
+                      type="number"
+                      min={0}
+                      max={11}
+                      inputMode="numeric"
+                      placeholder={t('qualify.in')}
+                      aria-label={t('qualify.heightIn')}
+                      value={heightIn}
+                      onChange={(e) => {
+                        setHeightIn(e.target.value);
+                        setSaveMsg(null);
+                      }}
+                    />
+                    <span>in</span>
+                  </div>
+                </div>
+                <div className="field">
+                  <label htmlFor="q-weight">{t('qualify.weight')}</label>
+                  <input
+                    id="q-weight"
+                    type="number"
+                    min={50}
+                    max={1000}
+                    inputMode="numeric"
+                    placeholder={t('qualify.weightPh')}
+                    value={weight}
+                    onChange={(e) => {
+                      setWeight(e.target.value);
+                      setSaveMsg(null);
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="section-title">{t('qualify.section.health')}</div>
+              <p className="helper qhint">{t('qualify.conditionsHint')}</p>
+              <div className="chips">
+                {HEALTH_CONDITIONS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    className={`chip${conditions.has(c) ? ' on' : ''}`}
+                    aria-pressed={conditions.has(c)}
+                    onClick={() => toggleCondition(c)}
+                  >
+                    {t(`qualify.cond.${c}`)}
+                  </button>
+                ))}
+              </div>
+
+              <div className="section-title">{t('qualify.section.lifestyle')}</div>
+              <div className="chips">
+                {OTHER_CONDITIONS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    className={`chip${conditions.has(c) ? ' on' : ''}`}
+                    aria-pressed={conditions.has(c)}
+                    onClick={() => toggleCondition(c)}
+                  >
+                    {t(`qualify.cond.${c}`)}
+                  </button>
+                ))}
+              </div>
+
+              <div className="field qnotes">
+                <label htmlFor="q-notes">{t('qualify.agentNotes')}</label>
+                <textarea
+                  id="q-notes"
+                  rows={2}
+                  maxLength={1000}
+                  placeholder={t('qualify.agentNotesPh')}
+                  value={notes}
+                  onChange={(e) => {
+                    setNotes(e.target.value);
+                    setSaveMsg(null);
+                  }}
+                />
+              </div>
+              <button type="button" className="btn sm" onClick={resetAnswers}>{t('qualify.reset')}</button>
+            </div>
+
+            <div className="qualify-results">
+              <div className="qualify-results-head">
+                <div>
+                  <h3>{t('qualify.results')}</h3>
+                  <span className="muted qstatus">
+                    {matching ? t('qualify.liveMatching') : result ? t('qualify.matchCount', { n: result.matches.length }) : ''}
+                  </span>
+                </div>
+                <button type="button" className="btn primary sm" onClick={save} disabled={saveBusy || !ageValid}>
+                  {saveBusy ? t('qualify.saving') : t('qualify.save')}
+                </button>
+              </div>
+              {saveMsg && <p className="savedmsg">{saveMsg}</p>}
+              {saveError && <div className="form-error" role="alert">{saveError}</div>}
+              {matchError && <div className="form-error" role="alert">{t('qualify.liveError')}</div>}
+
+              {!ageValid ? (
+                <div className="state-box">
+                  <b>{t('qualify.resultsHint')}</b>
+                </div>
+              ) : !result ? (
+                <div className="state-box">{matching ? t('qualify.liveMatching') : '…'}</div>
+              ) : (
+                <>
+                  {result.matches.length === 0 && (
+                    <div className="state-box">
+                      <b>{result.skipped > 0 && result.total === result.skipped ? t('qualify.noCarriers') : t('qualify.noMatches')}</b>
+                    </div>
+                  )}
+                  {result.matches.length > 0 && (
+                    <div className="qmatches">
+                      {result.matches.map((m) => (
+                        <div key={m.carrier_id} className="qmatch">
+                          <div className="qmatch-top">
+                            <div>
+                              <b>{m.name}</b>
+                              {m.plan && <span className="qplan">{m.plan}</span>}
+                            </div>
+                            <span className={`badge ${m.fit === 'strong' ? 'good' : 'mid'}`}>
+                              {m.underwriting === 'guaranteed' ? t('qualify.fit.guaranteed') : t(`qualify.fit.${m.fit}`)}
+                            </span>
+                          </div>
+                          {m.watch_outs.length > 0 && (
+                            <ul className="qwatch">
+                              {m.watch_outs.map((w, i) => (
+                                <li key={i}>{reasonLabel(w, t)}</li>
+                              ))}
+                            </ul>
+                          )}
+                          {m.notes && <p className="qnote">{m.notes}</p>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {result.skipped > 0 && (
+                    <p className="helper">{t('qualify.skipped', { n: result.skipped })}</p>
+                  )}
+                  {result.declined.length > 0 && (
+                    <details className="qdeclined">
+                      <summary>{t('qualify.declined', { n: result.declined.length })}</summary>
+                      <div className="qdeclist">
+                        {result.declined.map((d) => (
+                          <div key={d.carrier_id} className="qdec">
+                            <b>{d.name}</b>
+                            <span>{d.reasons.map((r) => reasonLabel(r, t)).join(' · ')}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+                </>
+              )}
+              <p className="helper qdisclaimer">{t('qualify.disclaimer')}</p>
+            </div>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+// ---------- Carrier guide (view for all users, edit for owner/admin) ----------
+
+function CarrierGuide({ canManage, onRulesChanged }: { canManage: boolean; onRulesChanged: () => void }) {
+  const { t } = useI18n();
+  const [carriers, setCarriers] = useState<Carrier[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [editing, setEditing] = useState<Carrier | 'new' | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function load() {
+    try {
+      const r = await api.carriers();
+      setCarriers(r.carriers);
+      setLoadError(false);
+    } catch {
+      setLoadError(true);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  async function remove(c: Carrier) {
+    if (!window.confirm(t('carriers.deleteConfirm'))) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteCarrier(c.id);
+      await load();
+      onRulesChanged();
+    } catch {
+      setError(t('carriers.error'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (editing) {
+    return (
+      <CarrierForm
+        key={editing === 'new' ? 'new' : editing.id}
+        initial={editing === 'new' ? null : editing}
+        onCancel={() => setEditing(null)}
+        onSaved={async () => {
+          setEditing(null);
+          await load();
+          onRulesChanged();
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="carrierguide">
+      <p className="helper">{t('carriers.hint')}</p>
+      {error && <div className="form-error" role="alert">{error}</div>}
+      {!canManage && <p className="helper">{t('carriers.readOnly')}</p>}
+      {loadError && <div className="form-error">{t('carriers.loadError')}</div>}
+      {loading ? (
+        <div className="state-box">…</div>
+      ) : (
+        <>
+          <div className="carrierlist">
+            {carriers.map((c) => (
+              <div key={c.id} className="carrieritem">
+                <div className="carrieritem-main">
+                  <b>{c.name}</b>
+                  {c.plan && <span className="qplan">{c.plan}</span>}
+                  <small className="muted">
+                    {t('carriers.ages')}: {c.min_age}–{c.max_age} · {money(c.min_coverage)}–{c.max_coverage > 0 ? money(c.max_coverage) : t('carriers.noLimit')}
+                    {c.senior_age != null && c.senior_max_coverage != null
+                      ? ` · ${t('carriers.seniorShort', { age: c.senior_age, max: money(c.senior_max_coverage) })}`
+                      : ''}
+                    {' · '}
+                    {t(`carriers.tobacco.${c.tobacco}`)}
+                    {c.excluded_states.length > 0 ? ` · ${t('carriers.excludedShort')}: ${c.excluded_states.join(', ')}` : ''}
+                  </small>
+                  <small className="muted">
+                    {c.products.map((p) => t(`product.${p}`)).join(', ')}
+                  </small>
+                </div>
+                <div className="carrieritem-side">
+                  <span className={`badge ${c.underwriting === 'guaranteed' ? 'b-contact' : 'b-nurture'}`}>
+                    {t(`carriers.underwriting.${c.underwriting}`)}
+                  </span>
+                  {canManage && (
+                    <div className="carrieritem-actions">
+                      <button type="button" className="linkbtn" onClick={() => setEditing(c)}>{t('carriers.edit')}</button>
+                      <button type="button" className="linkbtn dangerlink" onClick={() => void remove(c)} disabled={busy}>
+                        {t('carriers.delete')}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+          {canManage && (
+            <button type="button" className="btn primary sm" onClick={() => setEditing('new')}>
+              + {t('carriers.add')}
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function carrierToForm(c: Carrier | null) {
+  return {
+    name: c?.name ?? '',
+    plan: c?.plan ?? '',
+    underwriting: c?.underwriting ?? ('simplified' as 'simplified' | 'guaranteed'),
+    products: new Set<string>(c?.products ?? ['final_expense']),
+    minAge: String(c?.min_age ?? 45),
+    maxAge: String(c?.max_age ?? 85),
+    minCov: String(c?.min_coverage ?? 5000),
+    maxCov: String(c?.max_coverage ?? 25000),
+    seniorAge: c?.senior_age != null ? String(c.senior_age) : '',
+    seniorMax: c?.senior_max_coverage != null ? String(c.senior_max_coverage) : '',
+    tobacco: c?.tobacco ?? ('accepted' as 'accepted' | 'declined'),
+    excluded: (c?.excluded_states ?? []).join(', '),
+    maxBmi: c?.max_bmi != null ? String(c.max_bmi) : '',
+    notes: c?.notes ?? '',
+    rules: { ...(c?.rules ?? {}) } as Record<string, 'review' | 'decline'>,
+  };
+}
+
+function CarrierForm({
+  initial,
+  onCancel,
+  onSaved,
+}: {
+  initial: Carrier | null;
+  onCancel: () => void;
+  onSaved: (c: Carrier) => void;
+}) {
+  const { t } = useI18n();
+  const init = carrierToForm(initial);
+  const [name, setName] = useState(init.name);
+  const [plan, setPlan] = useState(init.plan);
+  const [underwriting, setUnderwriting] = useState<'simplified' | 'guaranteed'>(init.underwriting);
+  const [products, setProducts] = useState<Set<string>>(init.products);
+  const [minAge, setMinAge] = useState(init.minAge);
+  const [maxAge, setMaxAge] = useState(init.maxAge);
+  const [minCov, setMinCov] = useState(init.minCov);
+  const [maxCov, setMaxCov] = useState(init.maxCov);
+  const [seniorAge, setSeniorAge] = useState(init.seniorAge);
+  const [seniorMax, setSeniorMax] = useState(init.seniorMax);
+  const [tobacco, setTobacco] = useState<'accepted' | 'declined'>(init.tobacco);
+  const [excluded, setExcluded] = useState(init.excluded);
+  const [maxBmi, setMaxBmi] = useState(init.maxBmi);
+  const [notes, setNotes] = useState(init.notes);
+  const [rules, setRules] = useState<Record<string, 'review' | 'decline'>>(init.rules);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  function numOrNull(v: string): number | null {
+    if (v.trim() === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function toggleProduct(p: string) {
+    setProducts((prev) => {
+      const next = new Set(prev);
+      if (next.has(p)) next.delete(p);
+      else next.add(p);
+      return next;
+    });
+  }
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setError(null);
+    const minA = Number(minAge);
+    const maxA = Number(maxAge);
+    if (!name.trim() || products.size === 0 || !Number.isInteger(minA) || !Number.isInteger(maxA)) {
+      setError(t('carriers.error'));
+      return;
+    }
+    const payload: CarrierPayload = {
+      name: name.trim(),
+      plan: plan.trim() || null,
+      underwriting,
+      products: Array.from(products),
+      min_age: minA,
+      max_age: maxA,
+      min_coverage: Math.max(0, Math.round(Number(minCov) || 0)),
+      max_coverage: Math.max(0, Math.round(Number(maxCov) || 0)),
+      senior_age: numOrNull(seniorAge),
+      senior_max_coverage: numOrNull(seniorMax),
+      tobacco,
+      excluded_states: excluded
+        .split(/[,\s]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => /^[A-Z]{2}$/.test(s)),
+      max_bmi: numOrNull(maxBmi),
+      rules: underwriting === 'guaranteed' ? {} : rules,
+      notes: notes.trim() || null,
+    };
+    setBusy(true);
+    try {
+      const r = initial ? await api.updateCarrier(initial.id, payload) : await api.addCarrier(payload);
+      onSaved(r.carrier);
+    } catch {
+      setError(t('carriers.error'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="carrierform" onSubmit={save}>
+      <div className="qualify-results-head">
+        <h3>{initial ? t('carriers.editTitle', { name: initial.name }) : t('carriers.addTitle')}</h3>
+      </div>
+      {error && <div className="form-error" role="alert">{error}</div>}
+      <div className="qgrid">
+        <div className="field">
+          <label htmlFor="c-name">{t('carriers.name')} *</label>
+          <input id="c-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={120} required />
+        </div>
+        <div className="field">
+          <label htmlFor="c-plan">{t('carriers.plan')}</label>
+          <input id="c-plan" value={plan} onChange={(e) => setPlan(e.target.value)} maxLength={160} placeholder={t('carriers.planPh')} />
+        </div>
+        <div className="field">
+          <label htmlFor="c-uw">{t('carriers.underwriting')}</label>
+          <select id="c-uw" value={underwriting} onChange={(e) => setUnderwriting(e.target.value as 'simplified' | 'guaranteed')}>
+            <option value="simplified">{t('carriers.underwriting.simplified')}</option>
+            <option value="guaranteed">{t('carriers.underwriting.guaranteed')}</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="c-min-age">{t('carriers.minAge')}</label>
+          <input id="c-min-age" type="number" min={0} max={120} value={minAge} onChange={(e) => setMinAge(e.target.value)} required />
+        </div>
+        <div className="field">
+          <label htmlFor="c-max-age">{t('carriers.maxAge')}</label>
+          <input id="c-max-age" type="number" min={0} max={120} value={maxAge} onChange={(e) => setMaxAge(e.target.value)} required />
+        </div>
+        <div className="field">
+          <label htmlFor="c-min-cov">{t('carriers.coverageMin')}</label>
+          <input id="c-min-cov" type="number" min={0} value={minCov} onChange={(e) => setMinCov(e.target.value)} />
+        </div>
+        <div className="field">
+          <label htmlFor="c-max-cov">{t('carriers.saveCoverageMax')}</label>
+          <input id="c-max-cov" type="number" min={0} value={maxCov} onChange={(e) => setMaxCov(e.target.value)} />
+        </div>
+        <div className="field">
+          <label htmlFor="c-senior-age">{t('carriers.seniorAge')}</label>
+          <input id="c-senior-age" type="number" min={0} max={120} value={seniorAge} onChange={(e) => setSeniorAge(e.target.value)} placeholder="—" />
+        </div>
+        <div className="field">
+          <label htmlFor="c-senior-max">{t('carriers.seniorMax')}</label>
+          <input id="c-senior-max" type="number" min={0} value={seniorMax} onChange={(e) => setSeniorMax(e.target.value)} placeholder="—" />
+        </div>
+        <div className="field">
+          <label htmlFor="c-tobacco">{t('carriers.tobacco')}</label>
+          <select id="c-tobacco" value={tobacco} onChange={(e) => setTobacco(e.target.value as 'accepted' | 'declined')}>
+            <option value="accepted">{t('carriers.tobacco.accepted')}</option>
+            <option value="declined">{t('carriers.tobacco.declined')}</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="c-bmi">{t('carriers.bmi')}</label>
+          <input id="c-bmi" type="number" min={0} max={100} step="0.1" value={maxBmi} onChange={(e) => setMaxBmi(e.target.value)} placeholder={t('carriers.bmiPh')} />
+        </div>
+        <div className="field">
+          <label htmlFor="c-excluded">{t('carriers.excluded')}</label>
+          <input id="c-excluded" value={excluded} onChange={(e) => setExcluded(e.target.value)} placeholder={t('carriers.excludedPh')} />
+        </div>
+      </div>
+      <div className="field">
+        <span>{t('carriers.products')} *</span>
+        <div className="chips">
+          {PRODUCTS.map((p) => (
+            <button
+              key={p}
+              type="button"
+              className={`chip${products.has(p) ? ' on' : ''}`}
+              aria-pressed={products.has(p)}
+              onClick={() => toggleProduct(p)}
+            >
+              {t(`product.${p}`)}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="field">
+        <label htmlFor="c-notes">{t('carriers.notes')}</label>
+        <textarea id="c-notes" rows={2} maxLength={500} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder={t('carriers.notesPh')} />
+      </div>
+      {underwriting === 'simplified' ? (
+        <details className="carrier-rules">
+          <summary>{t('carriers.rules')}</summary>
+          <p className="helper">{t('carriers.rulesHint')}</p>
+          <div className="rulegrid">
+            {ALL_CONDITIONS.map((c) => (
+              <label key={c} className="rulerow">
+                <span>{t(`qualify.cond.${c}`)}</span>
+                <select
+                  value={rules[c] ?? ''}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setRules((prev) => {
+                      const next = { ...prev };
+                      if (v === 'review' || v === 'decline') next[c] = v;
+                      else delete next[c];
+                      return next;
+                    });
+                  }}
+                >
+                  <option value="">{t('carriers.rule.ok')}</option>
+                  <option value="review">{t('carriers.rule.review')}</option>
+                  <option value="decline">{t('carriers.rule.decline')}</option>
+                </select>
+              </label>
+            ))}
+          </div>
+        </details>
+      ) : (
+        <p className="helper">{t('carriers.guaranteedNoRules')}</p>
+      )}
+      <div className="scriptactions">
+        <button type="submit" className="btn primary sm" disabled={busy}>
+          {busy ? t('carriers.saving') : t('carriers.save')}
+        </button>
+        <button type="button" className="btn sm" onClick={onCancel} disabled={busy}>{t('carriers.cancel')}</button>
+      </div>
+    </form>
+  );
+}

@@ -131,6 +131,83 @@ export interface LeadScript {
   updated_at: string;
 }
 
+export interface QualifyAnswers {
+  age: number;
+  gender?: 'male' | 'female' | null;
+  state?: string | null;
+  product?: string | null;
+  tobacco?: 'no' | 'yes' | 'quit' | null;
+  coverage?: number | null;
+  height_ft?: number | null;
+  height_in?: number | null;
+  weight?: number | null;
+  conditions?: string[];
+  notes?: string | null;
+}
+
+export interface MatchReason {
+  code: string;
+  condition?: string;
+  state?: string;
+  min?: number;
+  max?: number;
+  value?: number;
+}
+
+export interface CarrierMatch {
+  carrier_id: string;
+  name: string;
+  plan: string | null;
+  underwriting: 'simplified' | 'guaranteed';
+  fit: 'strong' | 'possible';
+  watch_outs: MatchReason[];
+  notes: string | null;
+}
+
+export interface CarrierDecline {
+  carrier_id: string;
+  name: string;
+  plan: string | null;
+  underwriting: 'simplified' | 'guaranteed';
+  reasons: MatchReason[];
+}
+
+export interface MatchResult {
+  matches: CarrierMatch[];
+  declined: CarrierDecline[];
+  skipped: number;
+  total: number;
+}
+
+export interface SavedQualification {
+  answers: QualifyAnswers;
+  result: MatchResult;
+  saved_at: string;
+}
+
+export interface Carrier {
+  id: string;
+  name: string;
+  plan: string | null;
+  underwriting: 'simplified' | 'guaranteed';
+  products: string[];
+  min_age: number;
+  max_age: number;
+  min_coverage: number;
+  max_coverage: number;
+  senior_age: number | null;
+  senior_max_coverage: number | null;
+  tobacco: 'accepted' | 'declined';
+  excluded_states: string[];
+  max_bmi: number | null;
+  rules: Record<string, 'review' | 'decline'>;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type CarrierPayload = Omit<Carrier, 'id' | 'created_at' | 'updated_at'>;
+
 export interface LeadDetailResponse {
   lead: {
     id: string;
@@ -167,6 +244,7 @@ export interface LeadDetailResponse {
   referred_by?: (LeadReferral & { deleted?: boolean }) | null;
   referrals?: LeadReferral[];
   scripts?: LeadScript[];
+  qualification?: SavedQualification | null;
   attributions: {
     id: string;
     source_key: string;
@@ -837,6 +915,28 @@ export const api = {
     }),
   deleteLeadScript: (leadId: string, scriptId: string) =>
     request<{ ok: boolean }>(`/api/leads/${leadId}/scripts/${scriptId}`, { method: 'DELETE' }),
+  carriers: () => request<{ carriers: Carrier[] }>('/api/carriers'),
+  addCarrier: (payload: CarrierPayload) =>
+    request<{ carrier: Carrier }>('/api/carriers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateCarrier: (id: string, payload: CarrierPayload) =>
+    request<{ carrier: Carrier }>(`/api/carriers/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteCarrier: (id: string) => request<{ ok: boolean }>(`/api/carriers/${id}`, { method: 'DELETE' }),
+  matchCarriers: (answers: QualifyAnswers) =>
+    request<{ result: MatchResult }>('/api/carriers/match', {
+      method: 'POST',
+      body: JSON.stringify(answers),
+    }),
+  saveQualification: (leadId: string, answers: QualifyAnswers) =>
+    request<{ qualification: SavedQualification }>(`/api/leads/${leadId}/qualification`, {
+      method: 'PUT',
+      body: JSON.stringify(answers),
+    }),
   messageStatus: () => request<MessageStatus>('/api/messages/status'),
   sendMessages: (payload: { channel: MessageChannel; body: string; lead_ids: string[] }) =>
     request<MessageCampaignResult>('/api/messages/campaigns', {
