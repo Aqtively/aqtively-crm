@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { api, type DashboardResponse, type LeadContactPayload, type LeadDetailResponse, type LeadListItem } from '../api';
 import { useI18n } from '../i18nContext';
 import { NewLeadModal } from '../components/NewLeadModal';
+import { ImportLeadsModal } from '../components/ImportLeadsModal';
 
 const TABS = ['all', 'new', 'hot', 'followup', 'appointment'] as const;
 
@@ -31,34 +32,40 @@ function scoreColor(score: number): string {
   return '#2f9e6e';
 }
 
+function useDateFmt() {
+  const { lang } = useI18n();
+  const locale = lang === 'es' ? 'es-US' : 'en-US';
+  return {
+    fmtDate: (iso: string | null) =>
+      iso ? new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(new Date(iso)) : '',
+    fmtDateTime: (iso: string | null) =>
+      iso
+        ? new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(
+            new Date(iso),
+          )
+        : '',
+    fmtTime: (iso: string | null) =>
+      iso ? new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' }).format(new Date(iso)) : '',
+  };
+}
+
 export function LeadsPage({ query }: { query: string }) {
-  const { t, lang } = useI18n();
+  const { t } = useI18n();
+  const { fmtDate, fmtTime } = useDateFmt();
   const [leads, setLeads] = useState<LeadListItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [tab, setTab] = useState<string>('all');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<LeadDetailResponse | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(null);
   const [dash, setDash] = useState<DashboardResponse | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [modalOpen, setModalOpen] = useState(false);
-  const [note, setNote] = useState('');
-  const [noteBusy, setNoteBusy] = useState(false);
-  const [noteError, setNoteError] = useState(false);
-  const noteRef = useRef<HTMLTextAreaElement | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
 
-  const locale = lang === 'es' ? 'es-US' : 'en-US';
-  const fmtDate = (iso: string | null) =>
-    iso ? new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(new Date(iso)) : '';
-  const fmtDateTime = (iso: string | null) =>
-    iso
-      ? new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(
-          new Date(iso),
-        )
-      : '';
-  const fmtTime = (iso: string | null) =>
-    iso ? new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' }).format(new Date(iso)) : '';
+  // A new search always returns to the lead list.
+  useEffect(() => {
+    if (query.trim()) setOpenId(null);
+  }, [query]);
 
   // List + cards
   useEffect(() => {
@@ -70,7 +77,6 @@ export function LeadsPage({ query }: { query: string }) {
         if (cancel) return;
         setLeads(r.leads);
         setError(false);
-        setSelectedId((prev) => (prev && r.leads.some((l) => l.id === prev) ? prev : (r.leads[0]?.id ?? null)));
       })
       .catch(() => {
         if (!cancel) setError(true);
@@ -96,33 +102,6 @@ export function LeadsPage({ query }: { query: string }) {
     };
   }, [refresh]);
 
-  // Detail
-  useEffect(() => {
-    if (!selectedId) {
-      setDetail(null);
-      return;
-    }
-    let cancel = false;
-    setDetailLoading(true);
-    api
-      .leadDetail(selectedId)
-      .then((d) => {
-        if (!cancel) {
-          setDetail(d);
-          setNoteError(false);
-        }
-      })
-      .catch(() => {
-        if (!cancel) setDetail(null);
-      })
-      .finally(() => {
-        if (!cancel) setDetailLoading(false);
-      });
-    return () => {
-      cancel = true;
-    };
-  }, [selectedId, refresh]);
-
   const productLabel = (key: string | null) => (key ? t(`product.${key}`) : '—');
   const sourceLabel = (key: string, fallback: string) => {
     const translated = t(`source.${key}`);
@@ -144,24 +123,15 @@ export function LeadsPage({ query }: { query: string }) {
     [dash, t],
   );
 
-  async function saveNote(e: FormEvent) {
-    e.preventDefault();
-    if (!selectedId || !note.trim()) return;
-    setNoteBusy(true);
-    setNoteError(false);
-    try {
-      await api.addNote(selectedId, note.trim());
-      setNote('');
-      setRefresh((r) => r + 1);
-    } catch {
-      setNoteError(true);
-    } finally {
-      setNoteBusy(false);
-    }
+  if (openId) {
+    return (
+      <LeadRecord
+        leadId={openId}
+        onBack={() => setOpenId(null)}
+        onChanged={() => setRefresh((r) => r + 1)}
+      />
+    );
   }
-
-  const lead = detail?.lead;
-  const firstAttr = detail?.attributions?.[0];
 
   return (
     <>
@@ -171,7 +141,7 @@ export function LeadsPage({ query }: { query: string }) {
           <p>{t('leads.subtitle')}</p>
         </div>
         <div className="head-actions">
-          <button type="button" className="btn" disabled title={t('leads.laterTitle')}>
+          <button type="button" className="btn" onClick={() => setImportOpen(true)}>
             {t('leads.importCsv')}
           </button>
           <button type="button" className="btn primary" onClick={() => setModalOpen(true)}>
@@ -190,264 +160,110 @@ export function LeadsPage({ query }: { query: string }) {
         ))}
       </div>
 
-      <div className="leads">
-        <div className="panel">
-          <div className="tabs">
-            {TABS.map((tb) => (
-              <button
-                key={tb}
-                type="button"
-                className={`tab${tab === tb ? ' on' : ''}`}
-                onClick={() => setTab(tb)}
-              >
-                {t(`leads.tabs.${tb}`)}
-              </button>
-            ))}
-            <span style={{ marginLeft: 'auto', color: 'var(--muted)', fontSize: 11.5 }}>{t('leads.sorted')}</span>
-          </div>
-
-          {error ? (
-            <div className="errorbox">{t('leads.loadError')}</div>
-          ) : loading ? (
-            <div className="state-box">{t('leads.loading')}</div>
-          ) : leads.length === 0 ? (
-            <div className="state-box">
-              <b>{tab === 'all' && !query.trim() ? t('leads.emptyTitle') : t('leads.emptyFiltered')}</b>
-              {tab === 'all' && !query.trim() && <span>{t('leads.emptyBody')}</span>}
-            </div>
-          ) : (
-            <div className="tablewrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>{t('leads.table.prospect')}</th>
-                    <th>{t('leads.table.source')}</th>
-                    <th>{t('leads.table.interest')}</th>
-                    <th>{t('leads.table.stage')}</th>
-                    <th>{t('leads.table.score')}</th>
-                    <th>{t('leads.table.nextStep')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {leads.map((l) => (
-                    <tr
-                      key={l.id}
-                      className={`row${selectedId === l.id ? ' sel' : ''}`}
-                      onClick={() => setSelectedId(l.id)}
-                    >
-                      <td>
-                        <div className="who">
-                          <div className={`ava ${avatarClass(l.person_id)}`}>{initialsOf(l.first_name, l.last_name)}</div>
-                          <div>
-                            <b>{l.first_name} {l.last_name}</b>
-                            <span>
-                              {[l.city, l.state].filter(Boolean).join(', ') || l.email || l.phone_e164 || '—'}
-                            </span>
-                          </div>
-                        </div>
-                      </td>
-                      <td>
-                        {sourceLabel(l.source_key, l.source_label)}
-                        <br />
-                        <small className="muted">{fmtDate(l.first_seen_at)}</small>
-                      </td>
-                      <td>{productLabel(l.product_interest)}</td>
-                      <td>
-                        <span className={`badge ${stageBadge(l.status)}`}>{t(`stage.${l.status}`)}</span>
-                        {l.do_not_contact && (
-                          <span className="badge b-hot" style={{ marginLeft: 5 }}>{t('detail.dnc')}</span>
-                        )}
-                      </td>
-                      <td>
-                        <span className="score">
-                          <span className="sdot" style={{ background: scoreColor(l.score) }} />
-                          {l.score}
-                        </span>
-                      </td>
-                      <td>
-                        {nextStepText(l)}
-                        {l.next_step_at ? <div className="muted" style={{ fontSize: 11 }}>{fmtTime(l.next_step_at)}</div> : null}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+      <div className="panel">
+        <div className="tabs">
+          {TABS.map((tb) => (
+            <button
+              key={tb}
+              type="button"
+              className={`tab${tab === tb ? ' on' : ''}`}
+              onClick={() => setTab(tb)}
+            >
+              {t(`leads.tabs.${tb}`)}
+            </button>
+          ))}
+          <span style={{ marginLeft: 'auto', color: 'var(--muted)', fontSize: 11.5 }}>{t('leads.sorted')}</span>
         </div>
 
-        <aside className="panel detail">
-          {!lead ? (
-            <div className="state-box">
-              <b>{detailLoading ? t('detail.loading') : t('detail.selectLead')}</b>
-            </div>
-          ) : (
-            <>
-              <div className="dhead">
-                <div className={`ava ${avatarClass(lead.person_id)}`}>
-                  {initialsOf(lead.first_name, lead.last_name)}
-                </div>
-                <div style={{ minWidth: 0 }}>
-                  <h2>{lead.first_name} {lead.last_name}</h2>
-                  <p>
-                    {[lead.city, lead.state].filter(Boolean).join(', ')}
-                    {lead.product_interest ? ` · ${productLabel(lead.product_interest)}` : ''}
-                  </p>
-                </div>
-                <span className="score" style={{ marginLeft: 'auto' }}>
-                  <span className="sdot" style={{ background: scoreColor(lead.score) }} />
-                  {lead.score}
-                </span>
-              </div>
-
-              <div className="actions">
-                <button type="button" className="btn amber" disabled title={t('detail.phase2Title')}>{t('detail.call')}</button>
-                <button type="button" className="btn" disabled title={t('detail.phase2Title')}>{t('detail.text')}</button>
-                <button type="button" className="btn" disabled title={t('detail.phase2Title')}>{t('detail.emailBtn')}</button>
-                <button type="button" className="btn" onClick={() => noteRef.current?.focus()}>{t('detail.note')}</button>
-              </div>
-
-              <div className="sec">
-                <h3>{t('detail.contact')}</h3>
-                <dl className="kv">
-                  <dt>{t('detail.phone')}</dt>
-                  <dd>{lead.phone_e164 ?? <span className="muted">{t('leads.noPhone')}</span>}</dd>
-                  <dt>{t('detail.email')}</dt>
-                  <dd>{lead.email ?? <span className="muted">{t('leads.noEmail')}</span>}</dd>
-                  <dt>{t('detail.stage')}</dt>
-                  <dd><span className={`badge ${stageBadge(lead.status)}`}>{t(`stage.${lead.status}`)}</span></dd>
-                  <dt>{t('detail.nextStep')}</dt>
-                  <dd>
-                    {lead.next_step_label ?? t('leads.noNextStep')}
-                    {lead.next_step_at ? <div className="muted" style={{ fontWeight: 400 }}>{fmtDateTime(lead.next_step_at)}</div> : null}
-                  </dd>
-                  {lead.owner_name && (
-                    <>
-                      <dt>{t('detail.owner')}</dt>
-                      <dd>{lead.owner_name}</dd>
-                    </>
-                  )}
-                  <dt>{t('contact.type')}</dt>
-                  <dd>{t(`contact.${lead.contact_type === 'business' ? 'business' : 'residential'}`)}</dd>
-                  {detail?.company && (
-                    <>
-                      <dt>{t('contact.company')}</dt>
-                      <dd>{detail.company.name}{lead.job_title ? ` · ${lead.job_title}` : ''}</dd>
-                    </>
-                  )}
-                  {(detail?.household?.address_line1 || detail?.company?.address_line1) && (
-                    <>
-                      <dt>{t('contact.address')}</dt>
-                      <dd>
-                        {[detail?.household?.address_line1 ?? detail?.company?.address_line1, detail?.household?.city ?? detail?.company?.city, detail?.household?.state ?? detail?.company?.state, detail?.household?.zip ?? detail?.company?.zip]
-                          .filter(Boolean)
-                          .join(', ')}
-                      </dd>
-                    </>
-                  )}
-                  <dt>{t('contact.phoneType')}</dt>
-                  <dd>{t(`contact.${lead.phone_type === 'home' ? 'home' : lead.phone_type === 'work' ? 'work' : 'mobile'}`)}</dd>
-                  {lead.dnc && (
-                    <>
-                      <dt>{t('contact.dnc')}</dt>
-                      <dd><span className="badge b-cancelled">{t('contact.dncOn')}</span></dd>
-                    </>
-                  )}
-                </dl>
-                <ContactEditor
-                  key={lead.id}
-                  detail={detail}
-                  onSaved={() => setRefresh((r) => r + 1)}
-                />
-              </div>
-
-              <div className="sec">
-                <h3>{t('detail.sourceLocked')}</h3>
-                <div className="src">
-                  <b>{sourceLabel(lead.source_key, lead.source_label)}</b>
-                  {firstAttr && <span className="seed">{fmtDateTime(firstAttr.occurred_at)}</span>}
-                </div>
-                {firstAttr?.utm_source && (
-                  <div className="src"><span>{t('detail.utm_source')}</span><b>{firstAttr.utm_source}</b></div>
-                )}
-                {firstAttr?.utm_medium && (
-                  <div className="src"><span>{t('detail.utm_medium')}</span><b>{firstAttr.utm_medium}</b></div>
-                )}
-                {firstAttr?.utm_campaign && (
-                  <div className="src"><span>{t('detail.utm_campaign')}</span><b>{firstAttr.utm_campaign}</b></div>
-                )}
-                {firstAttr?.referrer && (
-                  <div className="src"><span>{t('detail.referrer')}</span><b>{firstAttr.referrer}</b></div>
-                )}
-                {firstAttr?.landing_page_url && (
-                  <div className="src"><span>{t('detail.landingPage')}</span><b>{firstAttr.landing_page_url}</b></div>
-                )}
-              </div>
-
-              <div className="sec">
-                <h3>{t('detail.consent')}</h3>
-                {!detail?.consents?.length ? (
-                  <div className="muted" style={{ fontSize: 12.5 }}>{t('detail.consentNone')}</div>
-                ) : (
-                  detail.consents.map((c) => (
-                    <div key={c.id} className={`consent-item${c.status === 'revoked' ? ' revoked' : ''}`}>
-                      <b>
-                        {c.status === 'granted' ? `✓ ${t('detail.consentGranted')}` : t('detail.consentRevoked')} ·{' '}
-                        {t(`detail.channel.${c.channel}`)} · {t(`detail.purpose.${c.purpose}`)}
-                      </b>
-                      <small>“{c.consent_text}”</small>
-                      <small>{fmtDateTime(c.granted_at)}</small>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {detail?.bookings && detail.bookings.length > 0 && (
-                <div className="sec">
-                  <h3>{t('detail.bookings')}</h3>
-                  {detail.bookings.map((b) => (
-                    <div className="src" key={b.id}>
-                      <b>{b.event_title ?? b.provider}</b>
-                      <span className="seed">{fmtDateTime(b.start_time)}</span>
-                      <span className={`status-badge ${b.status === 'cancelled' ? 'sb-cancelled' : b.status === 'completed' ? 'sb-completed' : b.status === 'rescheduled' ? 'sb-rescheduled' : 'sb-booked'}`}>
-                        {t(`bookings.status.${b.status}`)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="sec">
-                <h3>{t('detail.timeline')}</h3>
-                <div className="tl">
-                  {detail?.activities?.map((a) => (
-                    <div key={a.id} className={`tlitem ${a.type}`}>
-                      <b>{t(`activity.${a.type}`)}</b>
-                      {a.body && <p className="body">{a.body}</p>}
-                      <span>{fmtDateTime(a.occurred_at)}{a.actor_name ? ` · ${a.actor_name}` : ''}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <form className="noteform" onSubmit={saveNote}>
-                <textarea
-                  ref={noteRef}
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                  placeholder={t('detail.notePlaceholder')}
-                  aria-label={t('detail.notePlaceholder')}
-                />
-                <div className="row">
-                  <button type="submit" className="btn primary sm" disabled={noteBusy || !note.trim()}>
-                    {noteBusy ? t('detail.savingNote') : t('detail.saveNote')}
+        {error ? (
+          <div className="errorbox">{t('leads.loadError')}</div>
+        ) : loading ? (
+          <div className="state-box">{t('leads.loading')}</div>
+        ) : leads.length === 0 ? (
+          <div className="state-box">
+            <b>{tab === 'all' && !query.trim() ? t('leads.emptyTitle') : t('leads.emptyFiltered')}</b>
+            {tab === 'all' && !query.trim() && (
+              <>
+                <span>{t('leads.emptyBody')}</span>
+                <div style={{ marginTop: 12 }}>
+                  <button type="button" className="btn sm" onClick={() => setImportOpen(true)}>
+                    {t('leads.importCsv')}
                   </button>
-                  {noteError && <span className="err">{t('detail.noteError')}</span>}
                 </div>
-              </form>
-            </>
-          )}
-        </aside>
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="tablewrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>{t('leads.table.prospect')}</th>
+                  <th>{t('leads.table.source')}</th>
+                  <th>{t('leads.table.interest')}</th>
+                  <th>{t('leads.table.stage')}</th>
+                  <th>{t('leads.table.score')}</th>
+                  <th>{t('leads.table.nextStep')}</th>
+                  <th aria-label={t('record.open')} />
+                </tr>
+              </thead>
+              <tbody>
+                {leads.map((l) => (
+                  <tr
+                    key={l.id}
+                    className="row"
+                    tabIndex={0}
+                    title={t('record.open')}
+                    onClick={() => setOpenId(l.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setOpenId(l.id);
+                      }
+                    }}
+                  >
+                    <td>
+                      <div className="who">
+                        <div className={`ava ${avatarClass(l.person_id)}`}>{initialsOf(l.first_name, l.last_name)}</div>
+                        <div>
+                          <b>{l.first_name} {l.last_name}</b>
+                          <span>
+                            {l.contact_type === 'business' && l.company_name
+                              ? l.company_name
+                              : [l.city, l.state].filter(Boolean).join(', ') || l.email || l.phone_e164 || '—'}
+                          </span>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      {sourceLabel(l.source_key, l.source_label)}
+                      <br />
+                      <small className="muted">{fmtDate(l.first_seen_at)}</small>
+                    </td>
+                    <td>{productLabel(l.product_interest)}</td>
+                    <td>
+                      <span className={`badge ${stageBadge(l.status)}`}>{t(`stage.${l.status}`)}</span>
+                      {l.do_not_contact && (
+                        <span className="badge b-hot" style={{ marginLeft: 5 }}>{t('detail.dnc')}</span>
+                      )}
+                    </td>
+                    <td>
+                      <span className="score">
+                        <span className="sdot" style={{ background: scoreColor(l.score) }} />
+                        {l.score}
+                      </span>
+                    </td>
+                    <td>
+                      {nextStepText(l)}
+                      {l.next_step_at ? <div className="muted" style={{ fontSize: 11 }}>{fmtTime(l.next_step_at)}</div> : null}
+                    </td>
+                    <td className="rowgo" aria-hidden="true">›</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       <NewLeadModal
@@ -456,16 +272,322 @@ export function LeadsPage({ query }: { query: string }) {
         onCreated={(leadId) => {
           setModalOpen(false);
           setTab('all');
-          setSelectedId(leadId);
+          setOpenId(leadId);
           setRefresh((r) => r + 1);
         }}
+      />
+      <ImportLeadsModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImported={() => setRefresh((r) => r + 1)}
       />
     </>
   );
 }
 
+// Full lead record, like HubSpot or Salesforce: click a lead in the list to open it.
+// Notes sit in their own panel on the right. Activity (calls, stage changes, chat) is on the left.
+function LeadRecord({ leadId, onBack, onChanged }: { leadId: string; onBack: () => void; onChanged: () => void }) {
+  const { t } = useI18n();
+  const { fmtDateTime } = useDateFmt();
+  const [detail, setDetail] = useState<LeadDetailResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
+  const [localRefresh, setLocalRefresh] = useState(0);
+  const [note, setNote] = useState('');
+  const [noteBusy, setNoteBusy] = useState(false);
+  const [noteError, setNoteError] = useState(false);
+  const noteRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    let cancel = false;
+    setLoading(true);
+    api
+      .leadDetail(leadId)
+      .then((d) => {
+        if (!cancel) {
+          setDetail(d);
+          setError(false);
+          setNoteError(false);
+        }
+      })
+      .catch(() => {
+        if (!cancel) {
+          setDetail(null);
+          setError(true);
+        }
+      })
+      .finally(() => {
+        if (!cancel) setLoading(false);
+      });
+    return () => {
+      cancel = true;
+    };
+  }, [leadId, localRefresh]);
+
+  const productLabel = (key: string | null) => (key ? t(`product.${key}`) : '—');
+  const sourceLabel = (key: string, fallback: string) => {
+    const translated = t(`source.${key}`);
+    return translated === `source.${key}` ? fallback : translated;
+  };
+
+  async function saveNote(e: FormEvent) {
+    e.preventDefault();
+    if (!note.trim()) return;
+    setNoteBusy(true);
+    setNoteError(false);
+    try {
+      await api.addNote(leadId, note.trim());
+      setNote('');
+      setLocalRefresh((r) => r + 1);
+      onChanged();
+    } catch {
+      setNoteError(true);
+    } finally {
+      setNoteBusy(false);
+    }
+  }
+
+  const lead = detail?.lead;
+  const firstAttr = detail?.attributions?.[0];
+  const notes = detail?.activities?.filter((a) => a.type === 'note') ?? [];
+  const timeline = detail?.activities?.filter((a) => a.type !== 'note') ?? [];
+  const isBusiness = lead?.contact_type === 'business';
+  const addr = isBusiness ? detail?.company : detail?.household;
+  const addressText = addr
+    ? [addr.address_line1, [addr.city, addr.state].filter(Boolean).join(', '), addr.zip].filter(Boolean).join(' ')
+    : '';
+
+  return (
+    <>
+      <div className="pagehead">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <button type="button" className="btn sm" onClick={onBack}>← {t('record.back')}</button>
+          <h1>{t('record.title')}</h1>
+        </div>
+      </div>
+
+      {error ? (
+        <div className="errorbox">{t('leads.loadError')}</div>
+      ) : !lead ? (
+        <div className="panel state-box">
+          <b>{loading ? t('detail.loading') : t('leads.loadError')}</b>
+        </div>
+      ) : (
+        <>
+          <div className="panel record-top">
+            <div className="dhead">
+              <div className={`ava ${avatarClass(lead.person_id)}`}>
+                {initialsOf(lead.first_name, lead.last_name)}
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <h2>{lead.first_name} {lead.last_name}</h2>
+                <p>
+                  {isBusiness && detail?.company?.name ? detail.company.name : [lead.city, lead.state].filter(Boolean).join(', ')}
+                  {lead.product_interest ? ` · ${productLabel(lead.product_interest)}` : ''}
+                </p>
+              </div>
+              <div className="record-badges">
+                <span className={`badge ${stageBadge(lead.status)}`}>{t(`stage.${lead.status}`)}</span>
+                <span className="score">
+                  <span className="sdot" style={{ background: scoreColor(lead.score) }} />
+                  {lead.score}
+                </span>
+              </div>
+            </div>
+            <div className="actions">
+              <button type="button" className="btn amber" disabled title={t('detail.phase2Title')}>{t('detail.call')}</button>
+              <button type="button" className="btn" disabled title={t('detail.phase2Title')}>{t('detail.text')}</button>
+              <button type="button" className="btn" disabled title={t('detail.phase2Title')}>{t('detail.emailBtn')}</button>
+              <button type="button" className="btn" onClick={() => noteRef.current?.focus()}>{t('detail.note')}</button>
+            </div>
+          </div>
+
+          <div className="record">
+            <div className="record-main stack">
+              <div className="panel">
+                <div className="sec">
+                  <h3>{t('detail.contact')}</h3>
+                  <dl className="kv">
+                    <dt>{t('detail.phone')}</dt>
+                    <dd>
+                      {lead.phone_e164 ?? <span className="muted">{t('leads.noPhone')}</span>}
+                      {lead.phone_e164 && (
+                        <span className="muted" style={{ fontWeight: 400 }}>
+                          {' '}· {t(`contact.${lead.phone_type === 'home' ? 'home' : lead.phone_type === 'work' ? 'work' : 'mobile'}`)}
+                        </span>
+                      )}
+                    </dd>
+                    <dt>{t('detail.email')}</dt>
+                    <dd>{lead.email ?? <span className="muted">{t('leads.noEmail')}</span>}</dd>
+                    <dt>{t('detail.stage')}</dt>
+                    <dd><span className={`badge ${stageBadge(lead.status)}`}>{t(`stage.${lead.status}`)}</span></dd>
+                    <dt>{t('detail.nextStep')}</dt>
+                    <dd>
+                      {lead.next_step_label ?? t('leads.noNextStep')}
+                      {lead.next_step_at ? <div className="muted" style={{ fontWeight: 400 }}>{fmtDateTime(lead.next_step_at)}</div> : null}
+                    </dd>
+                    {lead.owner_name && (
+                      <>
+                        <dt>{t('detail.owner')}</dt>
+                        <dd>{lead.owner_name}</dd>
+                      </>
+                    )}
+                    <dt>{t('contact.type')}</dt>
+                    <dd>{t(`contact.${isBusiness ? 'business' : 'residential'}`)}</dd>
+                    {detail?.company && (
+                      <>
+                        <dt>{t('contact.company')}</dt>
+                        <dd>{detail.company.name}{lead.job_title ? ` · ${lead.job_title}` : ''}</dd>
+                      </>
+                    )}
+                    <dt>{t('contact.address')}</dt>
+                    <dd>{addressText || <span className="muted">—</span>}</dd>
+                    {lead.dnc && (
+                      <>
+                        <dt>{t('contact.dnc')}</dt>
+                        <dd><span className="badge b-cancelled">{t('contact.dncOn')}</span></dd>
+                      </>
+                    )}
+                  </dl>
+                  <ContactEditor
+                    key={`${lead.id}:${localRefresh}`}
+                    detail={detail}
+                    onSaved={() => {
+                      setLocalRefresh((r) => r + 1);
+                      onChanged();
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="panel">
+                <div className="sec">
+                  <h3>{t('record.activity')}</h3>
+                  {timeline.length === 0 ? (
+                    <div className="muted" style={{ fontSize: 12.5 }}>{t('record.noActivity')}</div>
+                  ) : (
+                    <div className="tl">
+                      {timeline.map((a) => (
+                        <div key={a.id} className={`tlitem ${a.type}`}>
+                          <b>{t(`activity.${a.type}`)}</b>
+                          {a.body && <p className="body">{a.body}</p>}
+                          <span>{fmtDateTime(a.occurred_at)}{a.actor_name ? ` · ${a.actor_name}` : ''}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="panel">
+                <div className="sec">
+                  <h3>{t('detail.sourceLocked')}</h3>
+                  <div className="src">
+                    <b>{sourceLabel(lead.source_key, lead.source_label)}</b>
+                    {firstAttr && <span className="seed">{fmtDateTime(firstAttr.occurred_at)}</span>}
+                  </div>
+                  {firstAttr?.utm_source && (
+                    <div className="src"><span>{t('detail.utm_source')}</span><b>{firstAttr.utm_source}</b></div>
+                  )}
+                  {firstAttr?.utm_medium && (
+                    <div className="src"><span>{t('detail.utm_medium')}</span><b>{firstAttr.utm_medium}</b></div>
+                  )}
+                  {firstAttr?.utm_campaign && (
+                    <div className="src"><span>{t('detail.utm_campaign')}</span><b>{firstAttr.utm_campaign}</b></div>
+                  )}
+                  {firstAttr?.referrer && (
+                    <div className="src"><span>{t('detail.referrer')}</span><b>{firstAttr.referrer}</b></div>
+                  )}
+                  {firstAttr?.landing_page_url && (
+                    <div className="src"><span>{t('detail.landingPage')}</span><b>{firstAttr.landing_page_url}</b></div>
+                  )}
+                </div>
+              </div>
+
+              <div className="panel">
+                <div className="sec">
+                  <h3>{t('detail.consent')}</h3>
+                  {!detail?.consents?.length ? (
+                    <div className="muted" style={{ fontSize: 12.5 }}>{t('detail.consentNone')}</div>
+                  ) : (
+                    detail.consents.map((c) => (
+                      <div key={c.id} className={`consent-item${c.status === 'revoked' ? ' revoked' : ''}`}>
+                        <b>
+                          {c.status === 'granted' ? `✓ ${t('detail.consentGranted')}` : t('detail.consentRevoked')} ·{' '}
+                          {t(`detail.channel.${c.channel}`)} · {t(`detail.purpose.${c.purpose}`)}
+                        </b>
+                        <small>“{c.consent_text}”</small>
+                        <small>{fmtDateTime(c.granted_at)}</small>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {detail?.bookings && detail.bookings.length > 0 && (
+                <div className="panel">
+                  <div className="sec">
+                    <h3>{t('detail.bookings')}</h3>
+                    {detail.bookings.map((b) => (
+                      <div className="src" key={b.id}>
+                        <b>{b.event_title ?? b.provider}</b>
+                        <span className="seed">{fmtDateTime(b.start_time)}</span>
+                        <span className={`status-badge ${b.status === 'cancelled' ? 'sb-cancelled' : b.status === 'completed' ? 'sb-completed' : b.status === 'rescheduled' ? 'sb-rescheduled' : 'sb-booked'}`}>
+                          {t(`bookings.status.${b.status}`)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <aside className="record-side">
+              <section className="panel notescard" aria-label={t('record.notes')}>
+                <div className="notehead">
+                  <h3>{t('record.notes')}</h3>
+                  <span className="notecount">{notes.length}</span>
+                </div>
+                <form className="noteform" onSubmit={saveNote}>
+                  <textarea
+                    ref={noteRef}
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    placeholder={t('detail.notePlaceholder')}
+                    aria-label={t('detail.notePlaceholder')}
+                    rows={4}
+                  />
+                  <div className="row">
+                    <button type="submit" className="btn primary sm" disabled={noteBusy || !note.trim()}>
+                      {noteBusy ? t('detail.savingNote') : t('detail.saveNote')}
+                    </button>
+                    {noteError && <span className="err">{t('detail.noteError')}</span>}
+                  </div>
+                </form>
+                {notes.length === 0 ? (
+                  <div className="notesempty muted">{t('record.noNotes')}</div>
+                ) : (
+                  <div className="notelist">
+                    {notes.map((n) => (
+                      <article key={n.id} className="noteitem">
+                        <p>{n.body}</p>
+                        <small>{fmtDateTime(n.occurred_at)}{n.actor_name ? ` · ${n.actor_name}` : ''}</small>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </aside>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
 // Residential vs business contact editor: household address for residential,
-// company + job title for business, phone type and the do-not-call (DNC) flag.
+// company and full company address for business, phone type and the DNC flag.
 function ContactEditor({ detail, onSaved }: { detail: LeadDetailResponse | null; onSaved: () => void }) {
   const { t } = useI18n();
   const lead = detail?.lead;

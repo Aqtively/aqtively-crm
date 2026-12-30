@@ -29,6 +29,24 @@ export interface LeadListItem {
   source_key: string;
   source_channel: string;
   owner_name: string | null;
+  contact_type?: 'residential' | 'business';
+  company_name?: string | null;
+}
+
+export interface ImportLeadRowOutcome {
+  row: number;
+  name: string;
+  status: 'imported' | 'skipped' | 'failed';
+  code?: string;
+  lead_id?: string;
+}
+
+export interface ImportLeadsResult {
+  total: number;
+  imported: number;
+  skipped: number;
+  failed: number;
+  results: ImportLeadRowOutcome[];
 }
 
 export interface LeadCompany {
@@ -726,6 +744,11 @@ export const api = {
     request<{ lead_id: string; person_id: string; score: number }>('/api/leads', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  importLeads: (csv: string, source_key?: string | null) =>
+    request<ImportLeadsResult>('/api/leads/import', {
+      method: 'POST',
+      body: JSON.stringify({ csv, source_key: source_key || null }),
     }),
   addNote: (leadId: string, body: string) =>
     request<{ activity: { id: string } }>(`/api/leads/${leadId}/activities`, {

@@ -335,3 +335,34 @@ html.dim .badge.low{background:#462423;color:#f2b3b3}
 .formgrid input,.formgrid select{width:100%;border:1px solid var(--line);border-radius:9px;padding:9px 11px;background:var(--panel);color:var(--ink);outline:0}
 @media (max-width:900px){.formgrid{grid-template-columns:1fr}}
 .contact-edit{border-top:1px dashed var(--line);margin-top:12px;padding-top:12px}
+
+/* Lead record view (click a lead) and CSV import */
+.record{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;align-items:start}
+.record-side{position:sticky;top:16px}
+.record-top .dhead{border-bottom:0;padding-bottom:10px}
+.record-top .actions{border-top:1px solid var(--line);border-bottom:0}
+.record-badges{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;gap:5px}
+.rowgo{color:var(--muted);font-size:18px;width:28px;text-align:right}
+tr.row:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+tr.row:hover .rowgo{color:var(--ink)}
+.notehead{display:flex;align-items:center;justify-content:space-between;padding:12px 16px 10px;border-bottom:1px solid var(--line)}
+.notehead h3{margin:0;font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
+.notecount{background:var(--soft);border-radius:999px;font-size:11px;padding:1px 8px;color:var(--muted);font-weight:650}
+.notescard .noteform{margin:12px 16px}
+.notelist{padding:0 16px 14px;display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto}
+.noteitem{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:9px 11px}
+.noteitem p{margin:0;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}
+.noteitem small{display:block;color:var(--muted);font-size:11px;margin-top:5px}
+.notesempty{padding:0 16px 16px;font-size:12.5px}
+.field .import-file{display:inline-flex;align-items:center;cursor:pointer}
+.import-file input{display:none}
+.import-summary{display:flex;flex-direction:column;gap:4px;background:var(--greenbg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:13px}
+.import-summary span{color:var(--text2);font-size:12.5px}
+.import-problems{display:flex;flex-direction:column;gap:6px;max-height:300px;overflow-y:auto}
+.import-problem{display:flex;flex-wrap:wrap;align-items:center;gap:8px;border:1px solid var(--line);border-radius:9px;padding:7px 9px;font-size:12px;background:var(--bg)}
+.import-problem .ip-row{color:var(--muted);font-size:11px}
+.import-problem .ip-status{border-radius:999px;padding:1px 8px;font-size:10.5px;font-weight:700}
+.import-problem .ip-status.skipped{background:var(--bluebg);color:var(--blue)}
+.import-problem .ip-status.failed{background:var(--redbg);color:var(--red)}
+.import-problem .ip-reason{flex-basis:100%;color:var(--text2)}
+@media(max-width:900px){.record{grid-template-columns:1fr}.record-side{position:static}}

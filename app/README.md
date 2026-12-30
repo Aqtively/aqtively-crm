@@ -19,7 +19,7 @@ It now covers leads, consent and attribution, bookings, inbox and web chat, call
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 79 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion).
+- **Tests:** 84 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude), Media Studio (job queue, provider router, voice clone, speech and avatar video),   the knowledge base, study coach, live call copilot, the AI Coach (28 scenarios, rubric scoring, progress, drills, case assistant), and AI voice agents (event webhook, lead linking, idempotency, Cal.com slots and bookings with CRM busy-time filtering), the outbound dialer (consent and suppression checks, concurrency cap, calling hours, pause, claim timeout, job results and voice-event linking), the contact model (households, companies, contact type, phone type, DNC blocking calls and the dialer), and email (worker token gate, mailbox CRUD, warm-up ramp generation and targets, blast queue that skips suppressed addresses, footer and one-click unsubscribe headers, unsubscribe page and POST, bounce events, cancel and job completion), and CSV lead import (quoted cells, residential and business rows, duplicate skip, row errors, fatal file errors).
 
 ## Phase 2: communications and AI
 
@@ -88,8 +88,13 @@ A queue of leads for the phone agent to call, on the Dialer page (menu: **Dialer
 - **Residential:** the home address is stored on the linked `households` record (`persons.household_id`).
 - **Business:** the company name and address are stored on the `companies` record (`persons.company_id`); the person holds `job_title` (role). A second contact with the same company name links to the same company record.
 - `phone_type` is `mobile`, `home` or `work`. `dnc` is your own Do-Not-Call flag: a lead with `dnc = 1` is left out of the call list and refused by the dialer queue and claim (reason `dnc`). The consent check for calls is unchanged.
-- The owner edits all of this in the lead detail panel (**Edit contact**), or `PATCH /api/leads/:id/contact`. A business contact needs a company name (`422 company_required`).
+- The owner sets this when adding a lead (**New lead**: contact type, company, job title, full address, phone type, DNC), edits it on the lead record (**Edit contact**), or uses `PATCH /api/leads/:id/contact`. A business contact needs a company name (`422 company_required`).
 - Tables: migration `010_contacts.sql`.
+
+### Lead record view and CSV import
+- **Lead record:** the Leads page shows the full list. Click a lead to open its record page: contact info, contact editor, activity, source, consent, bookings on the left; **Notes** in their own panel on the right (write a note, see all earlier notes). **← All leads** returns to the list.
+- **CSV import:** **Import CSV** on the Leads page opens a dialog. Choose a CSV file or paste rows, choose a default source, and import. The header row is required (English or Spanish column names; aliases such as `name` for first + last name work). Columns: first name, last name, email, phone, address, city, state (code or full name), ZIP, contact type, company, job title, phone type, DNC, product, source, notes. One row = one lead. Up to 1000 rows per import. Rows that match an existing lead (same email or phone) are skipped. Bad rows are listed with their row number and reason; good rows still import. Imported leads have no call consent. Notes become a note on the lead.
+- **Endpoint:** `POST /api/leads/import` (`{ csv, source_key? }`) returns `{ total, imported, skipped, failed, results }`. Fatal file errors: `422 empty_file`, `missing_columns`, `too_many_rows`.
 
 ### Email warm-up and blasts (self-hosted, no subscription)
 The CRM keeps mailboxes, the warm-up ramp, campaigns, the send queue and the suppression list. A small Node worker (`app/worker/email_worker.mjs`, `nodemailer`) on your own machine does the SMTP send. SMTP passwords stay in the worker environment (`EMAIL_ACCOUNTS`), never in the CRM database.
@@ -287,6 +292,7 @@ All active API keys work for bookings. No provider allow-list or plan check exis
 | GET | `/api/settings/integrations` | Webhook paths and demo API key (owner or admin) |
 | GET | `/api/leads?tab=&q=` | List leads; tabs: `new`, `hot`, `followup`, `appointment` |
 | POST | `/api/leads` | Add a lead by hand |
+| POST | `/api/leads/import` | Import leads from CSV text (`{ csv, source_key? }`) |
 | GET | `/api/leads/:id` | Lead, person, attributions, consents, timeline, bookings |
 | POST | `/api/leads/:id/activities` | Add a note (`{ body }`) |
 | GET | `/api/bookings` | Calendar bookings with their leads |
@@ -360,4 +366,4 @@ app/
 
 ## Next phase (not built)
 
-Email (Microsoft 365 Graph), SMS/WhatsApp adapters, browser softphone (WebRTC + Asterisk/FreeSWITCH), call recording and voicemail, services for applications/policies/commissions, tasks and reminders, CSV import and full export, teams and permissions beyond owner/admin, multi-tenant login selector, two-way calendar sync, national Do Not Call screening, and the phone agent server that runs the inbound and outbound calls.
+Email (Microsoft 365 Graph), SMS/WhatsApp adapters, browser softphone (WebRTC + Asterisk/FreeSWITCH), call recording and voicemail, services for applications/policies/commissions, tasks and reminders, full export, teams and permissions beyond owner/admin, multi-tenant login selector, two-way calendar sync, national Do Not Call screening, and the phone agent server that runs the inbound and outbound calls.

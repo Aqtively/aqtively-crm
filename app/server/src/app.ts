@@ -15,7 +15,8 @@ import {
 import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
   dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema,
   contactUpdateSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
-  emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema } from './schemas.js';
+  emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema } from './schemas.js';
+import { prepareLeadImport, runLeadImportRow, type ImportRowOutcome } from './leadImport.js';
 import {
   addNote, createLead, getDashboard, getLeadDetail, listLeads,
 } from './leads.js';
@@ -1234,6 +1235,53 @@ export async function buildApp(): Promise<FastifyInstance> {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
     }
+  });
+
+  // CSV import: one row = one lead. Duplicates are skipped; bad rows are reported.
+  app.post('/api/leads/import', { bodyLimit: 2 * 1024 * 1024 }, async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = importLeadsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    }
+    const sourceRows = await withTenant(config.tenantId, (c) =>
+      c.query('select source_key from lead_sources where tenant_id = $1', [config.tenantId]),
+    );
+    const validSources = new Set(sourceRows.rows.map((r) => String(r.source_key)));
+    const requested = parsed.data.source_key;
+    const defaultSourceKey = requested && validSources.has(requested)
+      ? requested
+      : validSources.has('manual')
+        ? 'manual'
+        : ([...validSources][0] ?? 'manual');
+    const prepared = prepareLeadImport(parsed.data.csv, validSources, defaultSourceKey);
+    if (prepared.fatal) return reply.code(422).send({ error: prepared.fatal });
+
+    const results: ImportRowOutcome[] = [];
+    for (const row of prepared.rows) {
+      if (row.error || !row.input) {
+        results.push({ row: row.row, name: row.name, status: 'failed', code: row.error ?? 'invalid_row' });
+        continue;
+      }
+      try {
+        results.push(
+          await withTenant(config.tenantId, (c) =>
+            runLeadImportRow(c, config.tenantId, row, { userId: user.id, ip: req.ip }),
+          ),
+        );
+      } catch (e) {
+        if (e instanceof DomainError) {
+          results.push({ row: row.row, name: row.name, status: 'failed', code: e.code });
+        } else {
+          throw e;
+        }
+      }
+    }
+    const imported = results.filter((r) => r.status === 'imported').length;
+    const skipped = results.filter((r) => r.status === 'skipped').length;
+    const failed = results.filter((r) => r.status === 'failed').length;
+    return reply.code(201).send({ total: results.length, imported, skipped, failed, results });
   });
 
   app.get('/api/leads/:id', async (req, reply) => {

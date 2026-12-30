@@ -67,6 +67,11 @@ export const manualLeadSchema = leadInputSchema.extend({
   source_key: z.string().trim().max(80).optional(),
 });
 
+export const importLeadsSchema = z.object({
+  csv: z.string().min(1).max(1_500_000),
+  source_key: optionalText(80),
+});
+
 export const loginSchema = z.object({
   email: z.string().trim().min(3).max(320),
   password: z.string().min(1).max(200),

@@ -406,11 +406,13 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
   const sql = `
     select l.id, l.status, l.score, l.product_interest, l.next_step_label, l.next_step_at,
            l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.person_id,
-           p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state,
+           p.first_name, p.last_name, p.email, p.phone_e164, p.city, p.state, p.contact_type,
+           c.name as company_name,
            ls.label as source_label, ls.source_key as source_key, ls.channel as source_channel,
            u.full_name as owner_name
       from leads l
       join persons p on p.id = l.person_id
+      left join companies c on c.id = p.company_id and c.tenant_id = l.tenant_id
       join lead_sources ls on ls.id = l.lead_source_id
       left join users u on u.id = l.assigned_user_id
      where ${where.join(' and ')}

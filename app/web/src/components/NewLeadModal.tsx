@@ -21,13 +21,19 @@ export function NewLeadModal({
   const { t, lang } = useI18n();
   const [states, setStates] = useState<{ code: string; name: string }[]>([]);
   const [products, setProducts] = useState<string[]>([]);
+  const [contactType, setContactType] = useState<'residential' | 'business'>('residential');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [phone, setPhone] = useState('');
+  const [phoneType, setPhoneType] = useState<'mobile' | 'home' | 'work'>('mobile');
   const [email, setEmail] = useState('');
+  const [companyName, setCompanyName] = useState('');
+  const [jobTitle, setJobTitle] = useState('');
+  const [addressLine, setAddressLine] = useState('');
   const [city, setCity] = useState('');
   const [state, setState] = useState('');
   const [zip, setZip] = useState('');
+  const [dnc, setDnc] = useState(false);
   const [product, setProduct] = useState('');
   const [source, setSource] = useState('manual');
   const [consent, setConsent] = useState(false);
@@ -55,6 +61,10 @@ export function NewLeadModal({
       setError(t('new.required'));
       return;
     }
+    if (contactType === 'business' && !companyName.trim()) {
+      setError(t('contact.companyRequired'));
+      return;
+    }
     setBusy(true);
     try {
       const consentText = lang === 'es' ? t('new.consentTextEs') : t('new.consentText');
@@ -63,9 +73,15 @@ export function NewLeadModal({
         last_name: lastName.trim(),
         phone: phone.trim() || null,
         email: email.trim() || null,
+        contact_type: contactType,
+        company_name: contactType === 'business' ? companyName.trim() : null,
+        job_title: contactType === 'business' ? jobTitle.trim() || null : null,
+        address_line1: addressLine.trim() || null,
         city: city.trim() || null,
         state: state || null,
         zip: zip.trim() || null,
+        phone_type: phoneType,
+        dnc,
         product_interest: product || null,
         source_key: source,
         attribution: { campaign_key: 'manual-entry' },
@@ -78,13 +94,19 @@ export function NewLeadModal({
         ];
       }
       const res = await api.createLead(payload);
+      setContactType('residential');
       setFirstName('');
       setLastName('');
       setPhone('');
+      setPhoneType('mobile');
       setEmail('');
+      setCompanyName('');
+      setJobTitle('');
+      setAddressLine('');
       setCity('');
       setState('');
       setZip('');
+      setDnc(false);
       setProduct('');
       setSource('manual');
       setConsent(false);
@@ -123,9 +145,44 @@ export function NewLeadModal({
                 <input id="nl-phone" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="(813) 555-0100" />
               </div>
               <div className="field">
+                <label htmlFor="nl-phone-type">{t('contact.phoneType')}</label>
+                <select id="nl-phone-type" value={phoneType} onChange={(e) => setPhoneType(e.target.value as 'mobile' | 'home' | 'work')}>
+                  <option value="mobile">{t('contact.mobile')}</option>
+                  <option value="home">{t('contact.home')}</option>
+                  <option value="work">{t('contact.work')}</option>
+                </select>
+              </div>
+              <div className="field">
                 <label htmlFor="nl-email">{t('new.email')}</label>
                 <input id="nl-email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
               </div>
+              <div className="field">
+                <label htmlFor="nl-type">{t('contact.type')}</label>
+                <select id="nl-type" value={contactType} onChange={(e) => setContactType(e.target.value as 'residential' | 'business')}>
+                  <option value="residential">{t('contact.residential')}</option>
+                  <option value="business">{t('contact.business')}</option>
+                </select>
+              </div>
+              {contactType === 'business' && (
+                <>
+                  <div className="field">
+                    <label htmlFor="nl-company">{t('contact.company')} *</label>
+                    <input id="nl-company" value={companyName} onChange={(e) => setCompanyName(e.target.value)} placeholder={t('contact.companyPh')} required />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="nl-job">{t('contact.jobTitle')}</label>
+                    <input id="nl-job" value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} placeholder={t('contact.jobTitlePh')} />
+                  </div>
+                </>
+              )}
+            </div>
+            <div className="field">
+              <label htmlFor="nl-address">
+                {contactType === 'business' ? t('contact.companyAddress') : t('contact.homeAddress')}
+              </label>
+              <input id="nl-address" value={addressLine} onChange={(e) => setAddressLine(e.target.value)} placeholder={t('contact.addressPh')} />
+            </div>
+            <div className="grid2">
               <div className="field">
                 <label htmlFor="nl-city">{t('new.city')}</label>
                 <input id="nl-city" value={city} onChange={(e) => setCity(e.target.value)} />
@@ -167,6 +224,13 @@ export function NewLeadModal({
                 </select>
               </div>
             </div>
+            <label className="check">
+              <input type="checkbox" checked={dnc} onChange={(e) => setDnc(e.target.checked)} />
+              <span>
+                {t('contact.dnc')}
+                <small>{t('contact.dncNote')}</small>
+              </span>
+            </label>
             <label className="check">
               <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
               <span>
