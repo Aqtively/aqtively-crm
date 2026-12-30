@@ -214,4 +214,85 @@ describe('Media Studio: job queue, provider router and self-hosted voice worker'
     });
     expect(missing.statusCode).toBe(404);
   });
+
+  it('runs an avatar video (lip sync) job through the router and serves the MP4', async () => {
+    process.env.MEDIA_WORKER_TOKEN = WORKER_TOKEN;
+
+    // Make a ready voice first.
+    const created = await createVoice();
+    const voiceId = created.json().voice.id as string;
+    const cloneJobId = created.json().job.id as string;
+    expect((await claim()).json().job.id).toBe(cloneJobId);
+    await app.inject({
+      method: 'POST',
+      url: `/api/media/worker/jobs/${cloneJobId}/complete`,
+      headers: { 'x-worker-token': WORKER_TOKEN },
+      payload: { model_voice_id: `worker-${voiceId}` },
+    });
+
+    // The provider router lists avatar_video for the self-hosted worker.
+    const status = await app.inject({ method: 'GET', url: '/api/media/status', headers: { cookie } });
+    expect(status.json().providers[0].kinds).toContain('avatar_video');
+    expect(status.json().providers[0].kinds).toContain('speech');
+
+    const IMAGE_BYTES = Buffer.alloc(512, 3);
+    const IMAGE_B64 = IMAGE_BYTES.toString('base64');
+    const VIDEO_BYTES = Buffer.alloc(4096, 5);
+    const VIDEO_B64 = VIDEO_BYTES.toString('base64');
+
+    const badImage = await app.inject({
+      method: 'POST',
+      url: '/api/media/jobs/avatar',
+      headers: { cookie },
+      payload: { voice_id: voiceId, text: 'Hello Maria.', avatar_mime: 'image/gif', avatar_image: IMAGE_B64 },
+    });
+    expect(badImage.statusCode).toBe(422);
+
+    const jobRes = await app.inject({
+      method: 'POST',
+      url: '/api/media/jobs/avatar',
+      headers: { cookie },
+      payload: { voice_id: voiceId, text: 'Hello Maria, this is Walter.', avatar_mime: 'image/png', avatar_image: IMAGE_B64 },
+    });
+    expect(jobRes.statusCode).toBe(201);
+    expect(jobRes.json().job).toMatchObject({ kind: 'avatar_video', status: 'queued', provider: 'self_hosted' });
+    const avatarJobId = jobRes.json().job.id as string;
+
+    // The worker claims it and gets the photo, the text and the voice sample.
+    const claimed = await claim();
+    expect(claimed.json().job).toMatchObject({ id: avatarJobId, kind: 'avatar_video', text: 'Hello Maria, this is Walter.' });
+    expect(claimed.json().job.image).toBe(IMAGE_B64);
+    expect(claimed.json().job.image_mime).toBe('image/png');
+    expect(claimed.json().job.voice.sample_audio).toBe(SAMPLE_B64);
+
+    // Audio output is refused for an avatar job; video output is accepted.
+    const wrongMime = await app.inject({
+      method: 'POST',
+      url: `/api/media/worker/jobs/${avatarJobId}/complete`,
+      headers: { 'x-worker-token': WORKER_TOKEN },
+      payload: { output_mime: 'audio/wav', output_audio: OUTPUT_B64 },
+    });
+    expect(wrongMime.statusCode).toBe(422);
+    expect(wrongMime.json().error).toBe('output_invalid');
+
+    const done = await app.inject({
+      method: 'POST',
+      url: `/api/media/worker/jobs/${avatarJobId}/complete`,
+      headers: { 'x-worker-token': WORKER_TOKEN },
+      payload: { output_mime: 'video/mp4', output_audio: VIDEO_B64 },
+    });
+    expect(done.statusCode).toBe(200);
+
+    const jobs = await app.inject({ method: 'GET', url: '/api/media/jobs', headers: { cookie } });
+    const row = (jobs.json().jobs as { id: string; status: string; has_output: boolean }[]).find((j) => j.id === avatarJobId);
+    expect(row).toMatchObject({ status: 'done', has_output: true });
+
+    const video = await app.inject({ method: 'GET', url: `/api/media/jobs/${avatarJobId}/media`, headers: { cookie } });
+    expect(video.statusCode).toBe(200);
+    expect(video.headers['content-type']).toContain('video/mp4');
+    expect(video.rawPayload.equals(VIDEO_BYTES)).toBe(true);
+
+    const audit = await db.query("select 1 from audit_events where action = 'media.avatar_video_requested'");
+    expect(audit.rowCount).toBe(1);
+  });
 });

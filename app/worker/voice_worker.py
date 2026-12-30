@@ -18,6 +18,14 @@ Environment:
   WORKER_DEVICE        cuda | cpu (default cuda, falls back to cpu when no GPU)
   WORKER_POLL_SECONDS  wait time between polls when the queue is empty (default 5)
 
+Avatar video (lip sync) jobs also need a lip sync engine on the same machine:
+  LIPSYNC_COMMAND      shell command that turns {image} + {audio} into an MP4 in {out}.
+                       Example:
+                       python SadTalker/scripts/inference.py --driven_audio {audio} --source_image {image} --result_dir {out} --still
+  SADTALKER_DIR        shortcut: when LIPSYNC_COMMAND is empty and SADTALKER_DIR is set, the SadTalker
+                       command is built for you.
+  LIPSYNC_TIMEOUT      max seconds for the lip sync step (default 1800)
+
 Install on the worker machine:
   python -m venv .venv && source .venv/bin/activate
   pip install chatterbox-tts torch torchaudio
@@ -30,6 +38,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shlex
+import subprocess
 import sys
 import time
 import urllib.error
@@ -45,6 +55,11 @@ ENGINE = os.environ.get("VOICE_ENGINE", "chatterbox").strip()
 LANGUAGE = os.environ.get("VOICE_LANGUAGE", "en").strip()
 DEVICE = os.environ.get("WORKER_DEVICE", "cuda").strip()
 POLL_SECONDS = float(os.environ.get("WORKER_POLL_SECONDS", "5"))
+LIPSYNC_COMMAND = os.environ.get("LIPSYNC_COMMAND", "").strip()
+SADTALKER_DIR = os.environ.get("SADTALKER_DIR", "").strip()
+LIPSYNC_TIMEOUT = int(os.environ.get("LIPSYNC_TIMEOUT", "1800"))
+
+IMAGE_EXT = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp"}
 
 MIME_EXT = {
     "audio/mpeg": "mp3",
@@ -93,7 +108,7 @@ def claim_job() -> dict | None:
 
 
 def complete_job(job_id: str, payload: dict) -> None:
-    request("POST", f"/api/media/worker/jobs/{job_id}/complete", payload, timeout=180)
+    request("POST", f"/api/media/worker/jobs/{job_id}/complete", payload, timeout=300)
 
 
 def fail_job(job_id: str, message: str) -> None:
@@ -127,8 +142,12 @@ def load_engine():
     return _engine
 
 
+def safe_name(value: object) -> str:
+    return "".join(ch for ch in str(value or "") if ch.isalnum() or ch in "-_") or "item"
+
+
 def save_sample(voice: dict) -> Path:
-    voice_id = str(voice.get("id") or "voice")
+    voice_id = safe_name(voice.get("id") or "voice")
     raw = voice.get("sample_audio") or ""
     bytes_ = base64.b64decode(raw)
     if len(bytes_) < 64:
@@ -157,6 +176,54 @@ def generate_speech(text: str, reference: Path) -> Path:
     return out
 
 
+def save_avatar_image(job: dict) -> Path:
+    raw = job.get("image") or ""
+    bytes_ = base64.b64decode(raw)
+    if len(bytes_) < 64:
+        raise RuntimeError("avatar image is empty")
+    ext = IMAGE_EXT.get(str(job.get("image_mime") or "image/jpeg").lower(), "jpg")
+    target = DATA_DIR / "avatars" / f"{safe_name(job.get('id'))}.{ext}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(bytes_)
+    return target
+
+
+def lipsync_command(image: Path, audio: Path, out_dir: Path) -> str:
+    template = LIPSYNC_COMMAND
+    if not template and SADTALKER_DIR:
+        template = (
+            'python "$SADTALKER_DIR/scripts/inference.py" --driven_audio {audio} '
+            "--source_image {image} --result_dir {out} --still --preprocess full"
+        )
+    if not template:
+        raise RuntimeError(
+            "No lip sync engine is set. Install MuseTalk, EchoMimic or SadTalker on this machine and set "
+            "LIPSYNC_COMMAND (see app/worker/README.md)."
+        )
+    cmd = (
+        template.replace("{image}", shlex.quote(str(image)))
+        .replace("{audio}", shlex.quote(str(audio)))
+        .replace("{out}", shlex.quote(str(out_dir)))
+    )
+    if SADTALKER_DIR:
+        cmd = cmd.replace("$SADTALKER_DIR", shlex.quote(SADTALKER_DIR))
+    return cmd
+
+
+def run_lipsync(image: Path, audio: Path, out_dir: Path) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = lipsync_command(image, audio, out_dir)
+    log("lip sync:", cmd)
+    proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=LIPSYNC_TIMEOUT)
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-4:]
+        raise RuntimeError("lip sync engine failed: " + " | ".join(tail)[-400:])
+    videos = sorted(out_dir.rglob("*.mp4"), key=lambda p: p.stat().st_mtime)
+    if not videos:
+        raise RuntimeError("lip sync engine finished but wrote no .mp4 file in the output folder")
+    return videos[-1]
+
+
 def handle(job: dict) -> None:
     job_id = job["id"]
     kind = job["kind"]
@@ -180,6 +247,22 @@ def handle(job: dict) -> None:
         audio_b64 = base64.b64encode(out.read_bytes()).decode("ascii")
         complete_job(job_id, {"output_mime": "audio/wav", "output_audio": audio_b64})
         log("speech ready:", out.name)
+        return
+
+    if kind == "avatar_video":
+        text = (job.get("text") or "").strip()
+        if not text:
+            raise RuntimeError("avatar video job has no text")
+        if not job.get("image"):
+            raise RuntimeError("avatar video job has no image")
+        reference = save_sample(voice)
+        audio = generate_speech(text, reference)
+        image = save_avatar_image(job)
+        out_dir = DATA_DIR / "avatar" / safe_name(job_id)
+        video = run_lipsync(image, audio, out_dir)
+        video_b64 = base64.b64encode(video.read_bytes()).decode("ascii")
+        complete_job(job_id, {"output_mime": "video/mp4", "output_audio": video_b64})
+        log("avatar video ready:", video.name)
         return
 
     raise RuntimeError(f"unsupported job kind: {kind}")

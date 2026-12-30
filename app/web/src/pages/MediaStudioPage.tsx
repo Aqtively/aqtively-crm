@@ -3,6 +3,8 @@ import { api, ApiError, type MediaJob, type MediaStatus, type MediaVoice } from 
 import { useI18n } from '../i18nContext';
 
 const MAX_SAMPLE_BYTES = 8 * 1024 * 1024;
+const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
+const AVATAR_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
 
 function fmtDateTime(iso: string | null): string {
   if (!iso) return '—';
@@ -29,6 +31,8 @@ function errorKey(err: unknown): string {
     if (err.code === 'sample_invalid') return 'media.error.sampleInvalid';
     if (err.code === 'sample_too_large') return 'media.error.sampleTooLarge';
     if (err.code === 'voice_not_ready') return 'media.error.voiceNotReady';
+    if (err.code === 'image_invalid') return 'media.error.imageInvalid';
+    if (err.code === 'image_too_large') return 'media.error.imageTooLarge';
     if (err.code === 'validation_error') return 'media.error.validation';
   }
   return 'media.error.generic';
@@ -50,6 +54,11 @@ export function MediaStudioPage() {
   const [voiceId, setVoiceId] = useState('');
   const [text, setText] = useState('');
   const [speaking, setSpeaking] = useState(false);
+
+  const [avatarVoiceId, setAvatarVoiceId] = useState('');
+  const [avatarFile, setAvatarFile] = useState<File | null>(null);
+  const [avatarText, setAvatarText] = useState('');
+  const [avatarBusy, setAvatarBusy] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -84,6 +93,11 @@ export function MediaStudioPage() {
     if (voiceId && readyVoices.some((v) => v.id === voiceId)) return;
     setVoiceId(readyVoices[0]?.id ?? '');
   }, [readyVoices, voiceId]);
+
+  useEffect(() => {
+    if (avatarVoiceId && readyVoices.some((v) => v.id === avatarVoiceId)) return;
+    setAvatarVoiceId(readyVoices[0]?.id ?? '');
+  }, [readyVoices, avatarVoiceId]);
 
   function onFile(e: ChangeEvent<HTMLInputElement>) {
     setError(null);
@@ -140,6 +154,49 @@ export function MediaStudioPage() {
     }
   }
 
+  function onAvatarFile(e: ChangeEvent<HTMLInputElement>) {
+    setError(null);
+    const f = e.target.files?.[0] ?? null;
+    if (!f) {
+      setAvatarFile(null);
+      return;
+    }
+    if (!AVATAR_TYPES.includes(f.type)) {
+      setError(t('media.error.imageInvalid'));
+      setAvatarFile(null);
+      return;
+    }
+    if (f.size > MAX_AVATAR_BYTES) {
+      setError(t('media.error.imageTooLarge'));
+      setAvatarFile(null);
+      return;
+    }
+    setAvatarFile(f);
+  }
+
+  async function submitAvatar(e: FormEvent) {
+    e.preventDefault();
+    if (!avatarVoiceId || !avatarFile || !avatarText.trim() || avatarBusy) return;
+    setAvatarBusy(true);
+    setError(null);
+    try {
+      const avatar_image = await readFileBase64(avatarFile);
+      await api.createAvatarVideo({
+        voice_id: avatarVoiceId,
+        text: avatarText.trim(),
+        avatar_mime: avatarFile.type || 'image/jpeg',
+        avatar_image,
+      });
+      setAvatarText('');
+      setAvatarFile(null);
+      await refresh();
+    } catch (err) {
+      setError(t(errorKey(err)));
+    } finally {
+      setAvatarBusy(false);
+    }
+  }
+
   if (!status && !loadError) {
     return <div className="panel"><div className="state-box">{t('common.loading')}</div></div>;
   }
@@ -167,6 +224,7 @@ export function MediaStudioPage() {
         <p className="helper" style={{ marginTop: 6 }}>
           {worker?.configured ? t('media.workerOn') : t('media.workerOff')}
         </p>
+        <p className="helper" style={{ marginTop: 6 }}>{t('media.lipsyncNote')}</p>
         {status && (
           <p className="helper" style={{ marginTop: 6 }}>
             {t('media.roadmap', { list: status.planned.map((p) => p.label).join(', ') })}
@@ -266,6 +324,55 @@ export function MediaStudioPage() {
         </form>
       </div>
 
+      <div className="panel panelpad" style={{ maxWidth: 900, marginBottom: 14 }}>
+        <h3>{t('media.avatar')}</h3>
+        <div className="sub">{t('media.avatarSub')}</div>
+        <form onSubmit={submitAvatar} className="stack" style={{ marginTop: 12 }}>
+          <div className="grid2">
+            <div className="field">
+              <label htmlFor="media-avatar-voice">{t('media.voice')}</label>
+              <select
+                id="media-avatar-voice"
+                value={avatarVoiceId}
+                onChange={(e) => setAvatarVoiceId(e.target.value)}
+                disabled={readyVoices.length === 0}
+              >
+                {readyVoices.length === 0 && <option value="">{t('media.noReadyVoice')}</option>}
+                {readyVoices.map((v) => (
+                  <option key={v.id} value={v.id}>{v.name}</option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="media-avatar-image">{t('media.avatarImage')}</label>
+              <input
+                id="media-avatar-image"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={onAvatarFile}
+              />
+              <p className="helper" style={{ marginTop: 4 }}>{t('media.avatarImageHint')}</p>
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="media-avatar-text">{t('media.avatarText')}</label>
+            <textarea
+              id="media-avatar-text"
+              value={avatarText}
+              onChange={(e) => setAvatarText(e.target.value)}
+              placeholder={t('media.avatarTextPlaceholder')}
+              maxLength={1500}
+              style={{ minHeight: 90 }}
+            />
+          </div>
+          <div className="row">
+            <button type="submit" className="btn primary sm" disabled={avatarBusy || !avatarVoiceId || !avatarFile || !avatarText.trim()}>
+              {avatarBusy ? t('media.avatarSending') : t('media.avatarBtn')}
+            </button>
+          </div>
+        </form>
+      </div>
+
       <div className="panel" style={{ maxWidth: 900 }}>
         <div className="tabs">
           <span className="tab on" style={{ cursor: 'default' }}>{t('media.jobs')}</span>
@@ -280,7 +387,7 @@ export function MediaStudioPage() {
                   <th>{t('media.col.job')}</th>
                   <th>{t('media.col.status')}</th>
                   <th>{t('media.col.created')}</th>
-                  <th>{t('media.col.audio')}</th>
+                  <th>{t('media.col.output')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -299,8 +406,15 @@ export function MediaStudioPage() {
                     </td>
                     <td><small className="muted">{fmtDateTime(j.created_at)}</small></td>
                     <td>
-                      {j.kind === 'speech' && j.status === 'done' && j.has_output ? (
-                        <audio controls preload="none" src={api.mediaJobAudioUrl(j.id)} style={{ height: 32, maxWidth: 240 }} />
+                      {j.status === 'done' && j.has_output && j.kind === 'speech' ? (
+                        <audio controls preload="none" src={api.mediaJobMediaUrl(j.id)} style={{ height: 32, maxWidth: 240 }} />
+                      ) : j.status === 'done' && j.has_output && j.kind === 'avatar_video' ? (
+                        <video
+                          controls
+                          preload="none"
+                          src={api.mediaJobMediaUrl(j.id)}
+                          style={{ maxWidth: 240, maxHeight: 150, borderRadius: 6 }}
+                        />
                       ) : (
                         <span className="muted">—</span>
                       )}

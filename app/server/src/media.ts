@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { db, type Db } from './db.js';
 import { DomainError } from './errors.js';
-import type { MediaSpeechInput, MediaVoiceCloneInput } from './schemas.js';
+import type { MediaAvatarInput, MediaSpeechInput, MediaVoiceCloneInput } from './schemas.js';
 
 /**
  * Media Studio: job queue and provider router for voice clone and speech jobs.
@@ -10,7 +10,7 @@ import type { MediaSpeechInput, MediaVoiceCloneInput } from './schemas.js';
  * to PROVIDERS with their API adapter when keys are available.
  */
 
-export type MediaKind = 'voice_clone' | 'speech';
+export type MediaKind = 'voice_clone' | 'speech' | 'avatar_video';
 
 export interface MediaProviderDef {
   key: string;
@@ -34,15 +34,15 @@ export function workerAuthorized(token: unknown): boolean {
 const PROVIDERS: MediaProviderDef[] = [
   {
     key: 'self_hosted',
-    label: 'Self-hosted voice worker',
-    kinds: ['voice_clone', 'speech'],
+    label: 'Self-hosted voice and avatar worker',
+    kinds: ['voice_clone', 'speech', 'avatar_video'],
     configured: () => Boolean(workerToken()),
   },
 ];
 
 export const PLANNED_PROVIDERS = [
   { key: 'elevenlabs', label: 'ElevenLabs (cloud)', kinds: ['voice_clone', 'speech'] },
-  { key: 'heygen', label: 'HeyGen (cloud avatar)', kinds: ['avatar_video', 'lipsync'] },
+  { key: 'heygen', label: 'HeyGen (cloud avatar)', kinds: ['avatar_video'] },
 ];
 
 export const MEDIA_AUDIO_MIMES = [
@@ -60,8 +60,13 @@ export const MEDIA_AUDIO_MIMES = [
   'audio/aac',
 ];
 
+export const MEDIA_VIDEO_MIMES = ['video/mp4', 'video/webm'];
+export const MEDIA_IMAGE_MIMES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+
 const MAX_SAMPLE_BYTES = 8 * 1024 * 1024;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_VIDEO_OUTPUT_BYTES = 16 * 1024 * 1024;
 const STALE_RUNNING_MS = 20 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 
@@ -214,6 +219,39 @@ export async function createSpeechJob(
   return { job: publicJob(job.rows[0]) };
 }
 
+export async function createAvatarVideoJob(
+  client: Db,
+  tenantId: string,
+  input: MediaAvatarInput,
+  userId: string | null,
+  ip?: string | null,
+) {
+  const voiceRes = await client.query('select id, name, status from media_voices where id = $1 and tenant_id = $2 limit 1', [input.voice_id, tenantId]);
+  const voice = voiceRes.rows[0];
+  if (!voice) throw new DomainError('not_found', 404, 'Voice not found.');
+  if (voice.status !== 'ready') throw new DomainError('voice_not_ready', 422, 'This voice is not ready yet.');
+  const mime = input.avatar_mime.trim().toLowerCase();
+  if (!MEDIA_IMAGE_MIMES.includes(mime)) {
+    throw new DomainError('image_invalid', 422, 'Use a JPG, PNG or WEBP image with one clear front-facing face.');
+  }
+  const image = decodeAudio(input.avatar_image, MAX_IMAGE_BYTES, 'image_too_large', 'image_invalid');
+  const provider = chooseProvider('avatar_video', input.provider ?? null);
+  const now = new Date().toISOString();
+  const jobId = crypto.randomUUID();
+  await client.query(
+    `insert into media_jobs (id, tenant_id, kind, status, provider, voice_id, input_text, input_image_mime, input_image, created_by, created_at, updated_at)
+     values ($1, $2, 'avatar_video', 'queued', $3, $4, $5, $6, $7, $8, $9, $9)`,
+    [jobId, tenantId, provider, input.voice_id, input.text, mime, image, userId, now],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'media.avatar_video_requested', 'media_job', $3, $4, $5)`,
+    [tenantId, userId, jobId, JSON.stringify({ provider, voice_id: input.voice_id, chars: input.text.length }), ip ?? null],
+  );
+  const job = await client.query(`select ${JOB_COLS} from media_jobs j left join media_voices v on v.id = j.voice_id where j.id = $1 and j.tenant_id = $2 limit 1`, [jobId, tenantId]);
+  return { job: publicJob(job.rows[0]) };
+}
+
 export async function listJobs(client: Db, tenantId: string) {
   const res = await client.query(
     `select ${JOB_COLS} from media_jobs j left join media_voices v on v.id = j.voice_id
@@ -239,7 +277,7 @@ export async function getJobAudio(client: Db, tenantId: string, id: string): Pro
     [id, tenantId],
   );
   const row = res.rows[0];
-  if (!row || row.status !== 'done' || !row.output_audio) throw new DomainError('not_found', 404, 'Audio not found.');
+  if (!row || row.status !== 'done' || !row.output_audio) throw new DomainError('not_found', 404, 'Output not found.');
   return { mime: (row.output_mime as string) || 'audio/wav', buffer: Buffer.from(row.output_audio as string, 'base64') };
 }
 
@@ -267,7 +305,7 @@ export async function claimJob(workerId: string) {
          where provider = 'self_hosted' and status = 'queued'
          order by created_at asc limit 1
       )
-      returning id, tenant_id, kind, voice_id, input_text, input_json, attempts`,
+      returning id, tenant_id, kind, voice_id, input_text, input_json, input_image_mime, input_image, attempts`,
     [workerId, now],
   );
   const job = res.rows[0];
@@ -295,6 +333,8 @@ export async function claimJob(workerId: string) {
     voice_id: job.voice_id ?? null,
     text: job.input_text ?? null,
     input: job.input_json ?? null,
+    image_mime: job.kind === 'avatar_video' ? (job.input_image_mime ?? null) : null,
+    image: job.kind === 'avatar_video' ? (job.input_image ?? null) : null,
     attempt: Number(job.attempts ?? 0),
     voice,
   };
@@ -323,15 +363,17 @@ export async function completeJob(
     return { ok: true };
   }
 
+  const isVideo = job.kind === 'avatar_video';
   const mime = (body.output_mime ?? '').trim().toLowerCase();
-  if (!MEDIA_AUDIO_MIMES.includes(mime)) {
-    throw new DomainError('output_invalid', 422, 'The audio type is not supported.');
+  const allowed = isVideo ? MEDIA_VIDEO_MIMES : MEDIA_AUDIO_MIMES;
+  if (!allowed.includes(mime)) {
+    throw new DomainError('output_invalid', 422, isVideo ? 'The video type is not supported.' : 'The audio type is not supported.');
   }
-  const audio = decodeAudio(body.output_audio ?? '', MAX_OUTPUT_BYTES, 'output_too_large', 'output_invalid');
+  const output = decodeAudio(body.output_audio ?? '', isVideo ? MAX_VIDEO_OUTPUT_BYTES : MAX_OUTPUT_BYTES, 'output_too_large', 'output_invalid');
   await db.query(
     `update media_jobs set status = 'done', output_mime = $1, output_audio = $2, error = null, finished_at = $3, updated_at = $3
       where id = $4`,
-    [mime, audio, now, jobId],
+    [mime, output, now, jobId],
   );
   return { ok: true };
 }

@@ -19,7 +19,7 @@ Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, b
 - **Bilingual UI (English / Español):** one-click switch on the login page and top bar. The choice is saved in the browser and on the user account. Consent wording entered through the UI is stored in the language in use.
 - **Nationwide:** state list covers all 50 states, DC and inhabited US territories.
 - **Pages:** Leads (list, tabs, search, detail, notes, new lead), Bookings, Pipeline (read-only stages), Dashboard (live counts, source mix, stage funnel), Settings.
-- **Tests:** 37 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude) and Media Studio (job queue, provider router, worker flow).
+- **Tests:** 38 integration tests for ingest, dedupe, idempotency, suppression, validation, append-only tables, tenant isolation, login, manual leads, notes, dashboard, branding, calendar bookings, website chat, inbox, call log, reports, AI routes (including live free-model loading, rotation and Claude) and Media Studio (job queue, provider router, voice clone, speech and avatar video).
 
 ## Phase 2: communications and AI
 
@@ -31,14 +31,15 @@ Phase 1 scope only: leads, contacts, consent, attribution, login, list/detail, b
 - **AI Coach (optional):** role-play a call with a simulated prospect, or paste a transcript to get a score and tips. A score is coaching feedback, not a compliance approval.
 - **AI setup (free models in turn):** add one or more free keys in Render → Environment (or as project secrets): `OPENROUTER_API_KEY` (free models on OpenRouter such as GLM 5.3, Nemotron, Gemma 4, INTELLECT-4 and Flint), `GROQ_API_KEY` (Groq free tier: GPT-OSS), `GEMINI_API_KEY` (Google Gemini 2.5 Flash). The router uses the free models in turn. When a model fails, times out (6 seconds per model, 18 seconds per request) or hits its free limit, it moves to the next one. Every answer shows which model replied. A model picker on the Assistant and Coach pages switches between any configured model for one chat; "Auto" keeps the free rotation. Optional paid keys: `ANTHROPIC_API_KEY` (Claude Sonnet and Haiku, selectable in the picker), `DEEPSEEK_API_KEY` (DeepSeek direct). Each key can override its model list with `<PROVIDER>_MODELS` (comma separated). Legacy custom endpoint: `AI_API_KEY`, `AI_BASE_URL` and `AI_MODEL`. Without a key the AI pages show "not connected" and the rest of the CRM works.
 - **OpenRouter live list:** when `OPENROUTER_API_KEY` is set and `OPENROUTER_MODELS` is empty, the CRM loads the current free text models from openrouter.ai (cached one hour; falls back to a built-in list and retries in 5 minutes if the list cannot be loaded). Free model names cannot go stale.
-- **Database:** migration `003_calls.sql` adds `call_logs` and `004_media.sql` adds `media_voices` and `media_jobs`. Run `npm run db:turso` to apply them to Turso.
+- **Database:** migration `003_calls.sql` adds `call_logs`, `004_media.sql` adds `media_voices` and `media_jobs`, and `005_media_avatar.sql` adds the `avatar_video` job kind and avatar image columns. Run `npm run db:turso` to apply them to Turso.
 
 ## Phase 3: Media Studio (voice clone and speech)
 
-- **Job queue and provider router:** `/api/media/status` shows which media providers are configured (self-hosted voice worker now; ElevenLabs and HeyGen are listed as planned). A job picks the requested provider, or the first ready provider for that kind. Jobs queue in `media_jobs`; a dead job is returned to the queue after 20 minutes and marked failed after 3 tries.
+- **Job queue and provider router:** `/api/media/status` shows which media providers are configured (self-hosted worker now, with `voice_clone`, `speech` and `avatar_video`; ElevenLabs and HeyGen are listed as planned). A job picks the requested provider, or the first ready provider for that kind. Jobs queue in `media_jobs`; a dead job is returned to the queue after 20 minutes and marked failed after 3 tries.
 - **Voices:** upload a 30 to 60 second sample (MP3, WAV, M4A, OGG, WEBM or FLAC, 8 MB max) and confirm written consent. The CRM queues a voice clone job. Raw samples are stored in the database and are never sent to the browser list.
-- **Speech:** choose a ready voice, type up to 2000 characters, and the worker returns WAV audio that plays in the Media Studio job list (`GET /api/media/jobs/:id/audio`).
-- **Self-hosted voice worker:** `app/worker/voice_worker.py` polls the CRM with `x-worker-token` (`MEDIA_WORKER_TOKEN` on the CRM, `CRM_WORKER_TOKEN` on the worker) and runs jobs with Chatterbox (MIT, open source). See `app/worker/README.md`. The worker needs a GPU machine; Hetzner does not rent GPUs, so use your own PC or a rented GPU server. The worker script is not yet run on a GPU in this build.
+- **Speech:** choose a ready voice, type up to 2000 characters, and the worker returns WAV audio that plays in the Media Studio job list (`GET /api/media/jobs/:id/media`).
+- **Avatar video (lip sync):** choose a ready voice, upload one front-facing photo (JPG, PNG or WEBP, 5 MB max) and a script (1500 characters max). The worker makes the speech audio, then runs its lip sync engine to make an MP4 (16 MB max). Start with EchoMimic (Apache-2.0, single photo) or SadTalker; MuseTalk (MIT) is the best lip sync engine but needs a talking-head video clip. See `app/worker/README.md`.
+- **Self-hosted voice and avatar worker:** `app/worker/voice_worker.py` polls the CRM with `x-worker-token` (`MEDIA_WORKER_TOKEN` on the CRM, `CRM_WORKER_TOKEN` on the worker) and runs jobs with Chatterbox (MIT, open source) and a lip sync command (`LIPSYNC_COMMAND` or `SADTALKER_DIR`). See `app/worker/README.md`. The worker needs a GPU machine; Hetzner does not rent GPUs, so use your own PC or a rented GPU server. The worker script is not yet run on a GPU in this build.
 - **Worker API:** `POST /api/media/worker/claim`, `POST /api/media/worker/jobs/:id/complete`, `POST /api/media/worker/jobs/:id/fail` (token auth, no login).
 
 ## Quick start (this workspace)
@@ -60,7 +61,7 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `npm test` | Runs the 37 integration tests against a temporary local libSQL file |
+| `npm test` | Runs the 38 integration tests against a temporary local libSQL file |
 | `npm run db:reset` | Drops the local tables and data, runs migrations and seeds again |
 | `npm run db:turso` | Creates the schema in your Turso database (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`) |
 | `npm run db:copy` | Copies local data (leads, branding, bookings, users) to Turso |

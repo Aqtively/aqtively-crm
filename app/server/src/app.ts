@@ -12,7 +12,7 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema } from './schemas.js';
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema } from './schemas.js';
 import {
   addNote, createLead, getDashboard, getLeadDetail, listLeads,
 } from './leads.js';
@@ -23,8 +23,8 @@ import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
 import { aiStatus, assistantAsk, coachReply, scoreCall, suggestReply } from './ai.js';
 import {
-  claimJob, completeJob, createSpeechJob, createVoiceClone, failJob, getJob, getJobAudio, listJobs, listVoices, mediaStatus,
-  workerAuthorized,
+  claimJob, completeJob, createAvatarVideoJob, createSpeechJob, createVoiceClone, failJob, getJob, getJobAudio, listJobs, listVoices,
+  mediaStatus, workerAuthorized,
 } from './media.js';
 import { STAGES, PRODUCTS, US_STATES, CONSENT_CHANNELS, CONSENT_PURPOSES } from './constants.js';
 
@@ -613,22 +613,38 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
-  app.get('/api/media/jobs/:id/audio', async (req, reply) => {
+  app.post('/api/media/jobs/avatar', { bodyLimit: 12 * 1024 * 1024 }, async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const { id } = req.params as { id: string };
-    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = mediaAvatarSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const audio = await withTenant(config.tenantId, (c) => getJobAudio(c, config.tenantId, id));
-      reply.header('Content-Type', audio.mime);
-      reply.header('Content-Disposition', `inline; filename="aqtively-${id}.audio"`);
-      reply.header('Cache-Control', 'private, no-store');
-      return reply.send(audio.buffer);
+      const result = await withTenant(config.tenantId, (c) => createAvatarVideoJob(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
     }
   });
+
+  const sendJobMedia = async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const media = await withTenant(config.tenantId, (c) => getJobAudio(c, config.tenantId, id));
+      reply.header('Content-Type', media.mime);
+      reply.header('Content-Disposition', `inline; filename="aqtively-${id}.media"`);
+      reply.header('Cache-Control', 'private, no-store');
+      return reply.send(media.buffer);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  };
+  app.get('/api/media/jobs/:id/media', sendJobMedia);
+  app.get('/api/media/jobs/:id/audio', sendJobMedia);
 
   // Worker endpoints: token auth (x-worker-token), no user login.
   app.post('/api/media/worker/claim', async (req, reply) => {
@@ -639,7 +655,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     return { job };
   });
 
-  app.post('/api/media/worker/jobs/:id/complete', { bodyLimit: 12 * 1024 * 1024 }, async (req, reply) => {
+  app.post('/api/media/worker/jobs/:id/complete', { bodyLimit: 24 * 1024 * 1024 }, async (req, reply) => {
     if (!workerAuthorized(req.headers['x-worker-token'])) return reply.code(401).send({ error: 'worker_unauthorized' });
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });

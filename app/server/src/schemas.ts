@@ -174,3 +174,12 @@ export const mediaWorkerCompleteSchema = z.object({
 });
 
 export const mediaWorkerFailSchema = z.object({ error: z.string().trim().min(1).max(500) });
+
+export const mediaAvatarSchema = z.object({
+  voice_id: z.string().trim().min(1).max(64),
+  text: z.string().trim().min(1).max(1500),
+  avatar_mime: z.enum(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']),
+  avatar_image: z.string().min(10).max(12_000_000),
+  provider: mediaProviderChoice,
+});
+export type MediaAvatarInput = z.infer<typeof mediaAvatarSchema>;

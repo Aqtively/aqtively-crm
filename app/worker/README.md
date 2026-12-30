@@ -54,6 +54,53 @@ If the worker stops in the middle of a job, the CRM puts the job back in the que
 after 20 minutes (and marks it failed after 3 tries). Errors in a job appear in the
 job row in Media Studio.
 
+## Avatar video (lip sync)
+
+Avatar video jobs need one more open-source engine on the worker machine. The worker
+makes the speech audio with Chatterbox, then runs your lip sync command with the
+avatar photo and the audio. The result is an MP4.
+
+Open-source lip sync options (checked 2026-12-30):
+
+| Engine | Stars | License | Active | Input | Notes |
+|---|---|---|---|---|---|
+| **MuseTalk** (TMElyralab/MuseTalk) | 7.4k | MIT | yes (Dec 2026) | short talking-head video + audio | Best pick for lip sync quality and speed. Real time. Needs a face video, not one photo. |
+| **EchoMimic** (antgroup/echomimic) | 4.4k | Apache-2.0 | yes (Nov 2026) | one portrait photo + audio | Best pick for avatar video from a single photo. Friendly license. |
+| **SadTalker** (OpenTalker/SadTalker) | 14.3k | custom (check it) | yes (Dec 2026) | one portrait photo + audio | Most popular and easy to run. Check the license before commercial use. |
+| **LatentSync** (bytedance/LatentSync) | 6.5k | Apache-2.0 | older (Jun 2025) | video + audio | High quality, less active. |
+| Wav2Lip (Rudrabha/Wav2Lip) | 13.3k | research only (check it) | older (2025) | video + audio | Old, low resolution. Not the first pick. |
+
+Start with **MuseTalk** if you have a short talking-head video clip, or **EchoMimic**
+if you only have a photo. Both have commercial-friendly licenses.
+
+Set `LIPSYNC_COMMAND` to any shell command that reads the photo and the audio and
+writes an `.mp4` into the output folder. Use these placeholders: `{image}`, `{audio}`,
+`{out}`. The worker quotes each path for you.
+
+SadTalker shortcut (no command template needed):
+
+```bash
+git clone https://github.com/OpenTalker/SadTalker
+# follow the SadTalker README to install its Python packages and models
+pip install -r SadTalker/requirements.txt
+
+export SADTALKER_DIR="$PWD/SadTalker"
+```
+
+Or with another engine: write a small wrapper script that takes the image path, the
+audio path and an output folder, calls the engine's inference script, and puts the
+result `.mp4` in the output folder. Then set:
+
+```bash
+export LIPSYNC_COMMAND='python /opt/echomimic_wrapper.py {image} {audio} {out}'
+```
+
+This job kind takes one photo. MuseTalk (best lip sync quality) works from a short
+talking-head video clip instead, so use it after a video-source job kind is added.
+
+The worker fails the job with a clear message when no engine is configured or when
+the engine writes no `.mp4` file. The maximum result size is 16 MB.
+
 ## Notes
 
 - The CRM stores samples and output audio in its database. Each file must be 8 MB or

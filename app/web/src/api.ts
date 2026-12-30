@@ -276,7 +276,7 @@ export interface MediaVoice {
 
 export interface MediaJob {
   id: string;
-  kind: 'voice_clone' | 'speech';
+  kind: 'voice_clone' | 'speech' | 'avatar_video';
   status: 'queued' | 'running' | 'done' | 'failed' | 'canceled';
   provider: string;
   voice_id: string | null;
@@ -474,5 +474,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  mediaJobAudioUrl: (id: string) => `/api/media/jobs/${id}/audio`,
+  createAvatarVideo: (payload: { voice_id: string; text: string; avatar_mime: string; avatar_image: string }) =>
+    request<{ job: MediaJob }>('/api/media/jobs/avatar', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  mediaJobMediaUrl: (id: string) => `/api/media/jobs/${id}/media`,
 };
