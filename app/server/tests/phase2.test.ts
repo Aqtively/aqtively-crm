@@ -368,8 +368,9 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
 
     const status = await app.inject({ method: 'GET', url: '/api/ai/status', headers: { cookie } });
     expect(status.json().configured).toBe(true);
-    expect(status.json().free_count).toBe(7);
+    expect(status.json().free_count).toBe(8);
     expect(status.json().models.some((m: { provider: string; free: boolean }) => m.provider === 'openrouter' && m.free)).toBe(true);
+    const nextBefore = status.json().model as string;
 
     const ask = () =>
       app.inject({ method: 'POST', url: '/api/ai/assistant', headers: { cookie }, payload: { question: 'How many leads?' } });
@@ -383,6 +384,10 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
     const m2 = second.json().model_id as string;
     expect(m1).not.toBe(m2);
     expect(m1.startsWith('openrouter:') || m1.startsWith('groq:')).toBe(true);
+
+    // The status "next model" moves with the rotation.
+    const statusAfter = await app.inject({ method: 'GET', url: '/api/ai/status', headers: { cookie } });
+    expect(statusAfter.json().model).not.toBe(nextBefore);
 
     // Pin an OpenRouter model while OpenRouter is rate limited: the router falls back to Groq.
     openrouterLimited = true;
@@ -403,7 +408,7 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
       expect(String(url)).toContain('api.anthropic.com/v1/messages');
       expect(init?.headers?.['x-api-key']).toBe('ant-key');
       const body = JSON.parse(String(init?.body)) as { model: string; system?: string; messages: { role: string }[] };
-      expect(body.model).toBe('claude-sonnet-4-5');
+      expect(body.model).toBe('claude-sonnet-5');
       expect(body.system ?? '').toContain('Aqtively CRM');
       expect(body.messages[0].role).toBe('user');
       return jsonResponse({ content: [{ type: 'text', text: 'Claude here.' }] });
@@ -412,16 +417,16 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
 
     const status = await app.inject({ method: 'GET', url: '/api/ai/status', headers: { cookie } });
     const models = status.json().models as { id: string; label: string; free: boolean }[];
-    expect(models.some((m) => m.id === 'anthropic:claude-sonnet-4-5' && !m.free)).toBe(true);
+    expect(models.some((m) => m.id === 'anthropic:claude-sonnet-5' && !m.free)).toBe(true);
 
     const res = await app.inject({
       method: 'POST',
       url: '/api/ai/assistant',
       headers: { cookie },
-      payload: { question: 'Hello?', model: 'anthropic:claude-sonnet-4-5' },
+      payload: { question: 'Hello?', model: 'anthropic:claude-sonnet-5' },
     });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({ answer: 'Claude here.', model: 'Claude Sonnet 4.5', model_id: 'anthropic:claude-sonnet-4-5' });
+    expect(res.json()).toMatchObject({ answer: 'Claude here.', model: 'Claude Sonnet 5', model_id: 'anthropic:claude-sonnet-5' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

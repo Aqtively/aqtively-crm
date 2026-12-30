@@ -86,12 +86,15 @@ function configuredProviders(): ProviderDef[] {
   const openrouterKey = env('OPENROUTER_API_KEY');
   if (openrouterKey) {
     const custom = envModels('OPENROUTER_MODELS');
+    // Free model names on OpenRouter change often. Checked live 2026-12-30 against /api/v1/models.
+    // Set OPENROUTER_MODELS to use other or newer free models.
     const defaults: ModelSpec[] = [
-      { model: 'deepseek/deepseek-chat-v3-0324:free', label: 'DeepSeek V3 (free)', free: true },
-      { model: 'openai/gpt-oss-20b:free', label: 'OpenAI GPT-OSS 20B (free)', free: true },
-      { model: 'qwen/qwen3-30b-a3b:free', label: 'Qwen3 30B (free)', free: true },
-      { model: 'meta-llama/llama-3.3-70b-instruct:free', label: 'Llama 3.3 70B (free)', free: true },
-      { model: 'mistralai/mistral-small-3.2-24b-instruct:free', label: 'Mistral Small 3.2 (free)', free: true },
+      { model: 'z-ai/glm-5.3:free', label: 'GLM 5.3 (free)', free: true },
+      { model: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (free)', free: true },
+      { model: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (free)', free: true },
+      { model: 'prime-intellect/intellect-4:free', label: 'INTELLECT-4 (free)', free: true },
+      { model: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning (free)', free: true },
+      { model: 'recursive/flint-v1.1:free', label: 'Flint 1.1 (free)', free: true },
     ];
     out.push({
       key: 'openrouter',
@@ -109,8 +112,8 @@ function configuredProviders(): ProviderDef[] {
   if (groqKey) {
     const custom = envModels('GROQ_MODELS');
     const defaults: ModelSpec[] = [
-      { model: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B (Groq free)', free: true },
-      { model: 'openai/gpt-oss-120b', label: 'OpenAI GPT-OSS 120B (Groq free)', free: true },
+      { model: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B (Groq free)', free: true },
+      { model: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B (Groq free)', free: true },
     ];
     out.push({
       key: 'groq',
@@ -127,7 +130,7 @@ function configuredProviders(): ProviderDef[] {
     const custom = envModels('GEMINI_MODELS');
     const defaults: ModelSpec[] = [
       { model: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Google free)', free: true },
-      { model: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash (Google free)', free: true },
+      { model: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Google free)', free: true },
     ];
     out.push({
       key: 'gemini',
@@ -143,7 +146,7 @@ function configuredProviders(): ProviderDef[] {
   if (anthropicKey) {
     const custom = envModels('ANTHROPIC_MODELS');
     const defaults: ModelSpec[] = [
-      { model: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', free: false },
+      { model: 'claude-sonnet-5', label: 'Claude Sonnet 5', free: false },
       { model: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', free: false },
     ];
     out.push({
@@ -159,7 +162,10 @@ function configuredProviders(): ProviderDef[] {
   const deepseekKey = env('DEEPSEEK_API_KEY');
   if (deepseekKey) {
     const custom = envModels('DEEPSEEK_MODELS');
-    const defaults: ModelSpec[] = [{ model: 'deepseek-chat', label: 'DeepSeek Chat', free: false }];
+    const defaults: ModelSpec[] = [
+      { model: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash', free: false },
+      { model: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro', free: false },
+    ];
     out.push({
       key: 'deepseek',
       label: 'DeepSeek',
@@ -206,14 +212,24 @@ function catalog(): ModelEntry[] {
   return out;
 }
 
+/** Index of the next free model to try. Advances after every answer, so calls use free models in turn. */
+let cursor = 0;
+
+/** Which model would answer the next automatic (Auto) call right now. */
+function nextModelLabel(entries: ModelEntry[]): string | null {
+  const free = entries.filter((e) => e.info.free);
+  const pool = free.length > 0 ? free : entries;
+  return pool.length > 0 ? pool[cursor % pool.length].info.label : null;
+}
+
 export function aiStatus(): AiStatus {
-  const models = catalog().map((e) => e.info);
-  const free = models.filter((m) => m.free);
+  const entries = catalog();
+  const models = entries.map((e) => e.info);
   return {
     configured: models.length > 0,
-    model: free[0]?.label ?? models[0]?.label ?? null,
+    model: nextModelLabel(entries),
     models,
-    free_count: free.length,
+    free_count: models.filter((m) => m.free).length,
   };
 }
 
@@ -238,14 +254,16 @@ export interface ChatResult {
   provider: string;
 }
 
-/** Index of the next free model to try. Advances after every answer, so calls use free models in turn. */
-let cursor = 0;
+// Short timeout per model, and a total budget per AI call, so dead or slow models cannot stall a request.
+const PER_MODEL_TIMEOUT_MS = 6_000;
+const TOTAL_BUDGET_MS = 18_000;
 
 async function callOpenAiCompatible(
   p: ProviderDef,
   model: string,
   messages: ChatMessage[],
   opts: ChatOptions,
+  timeoutMs: number,
 ): Promise<string> {
   const res = await fetch(`${p.baseUrl}/chat/completions`, {
     method: 'POST',
@@ -256,7 +274,7 @@ async function callOpenAiCompatible(
       temperature: opts.temperature ?? 0.3,
       max_tokens: opts.maxTokens ?? 700,
     }),
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`http_${res.status}`);
   const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
@@ -270,6 +288,7 @@ async function callAnthropic(
   model: string,
   messages: ChatMessage[],
   opts: ChatOptions,
+  timeoutMs: number,
 ): Promise<string> {
   const system = messages
     .filter((m) => m.role === 'system')
@@ -298,7 +317,7 @@ async function callAnthropic(
       temperature: opts.temperature ?? 0.3,
       max_tokens: opts.maxTokens ?? 700,
     }),
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`http_${res.status}`);
   const data = (await res.json()) as { content?: { type?: string; text?: string }[] };
@@ -324,13 +343,17 @@ async function chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<Ch
   const rotated = [...pool.slice(start), ...pool.slice(0, start)];
   const candidates = pinned ? [pinned, ...rotated.filter((e) => e.info.id !== pinned.info.id)] : rotated;
 
-  // Try up to 8 models; stop at the first answer.
+  // Try up to 8 models; stop at the first answer or when the total budget is used.
+  const startedAt = Date.now();
   for (const entry of candidates.slice(0, 8)) {
+    const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt);
+    if (remaining < 500) break;
+    const timeoutMs = Math.min(PER_MODEL_TIMEOUT_MS, remaining);
     try {
       const text =
         entry.provider.kind === 'anthropic'
-          ? await callAnthropic(entry.provider, entry.info.model, messages, opts)
-          : await callOpenAiCompatible(entry.provider, entry.info.model, messages, opts);
+          ? await callAnthropic(entry.provider, entry.info.model, messages, opts, timeoutMs)
+          : await callOpenAiCompatible(entry.provider, entry.info.model, messages, opts, timeoutMs);
       const poolIndex = pool.findIndex((e) => e.info.id === entry.info.id);
       if (poolIndex >= 0) cursor = (poolIndex + 1) % pool.length;
       return {
