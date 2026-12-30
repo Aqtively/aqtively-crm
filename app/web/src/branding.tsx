@@ -66,14 +66,12 @@ export function applyBranding(b: Branding): void {
   set('--on-primary', inkFor(primary));
   set('--blue', dark ? mix(primary, '#2563eb', 0.25) : mix(primary, '#000000', 0.2));
   set('--bluebg', mix(primary, '#ffffff', 0.9));
-  // Light sidebar in every theme, for better vision.
-  set('--side-bg', '#ffffff');
-  set('--side-brand', '#12203a');
-  set('--side-text', '#33415c');
-  set('--side-muted', '#66748c');
-  set('--side-line', '#e3e8f1');
-  set('--side-hover', mix(primary, '#ffffff', 0.93));
-  set('--side-on', mix(primary, '#ffffff', 0.86));
+  set('--side-brand', dark ? '#ffffff' : '#0b1220');
+  set('--side-text', shift(0.8));
+  set('--side-muted', shift(0.55));
+  set('--side-line', shift(0.16));
+  set('--side-hover', shift(0.1));
+  set('--side-on', shift(0.2));
   set('--focus', mix(primary, '#ffffff', 0.55));
   document.title = b.brand_name || DEFAULT_BRANDING.brand_name;
 }
