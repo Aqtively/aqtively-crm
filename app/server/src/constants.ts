@@ -41,6 +41,9 @@ export type ProductKey = (typeof PRODUCTS)[number];
 export const LEAD_LANGUAGES = ['en', 'es'] as const;
 export type LeadLanguage = (typeof LEAD_LANGUAGES)[number];
 
+export const LEAD_EVENT_TYPES = ['appointment', 'schedule', 'follow_up', 'call_back', 'other'] as const;
+export type LeadEventType = (typeof LEAD_EVENT_TYPES)[number];
+
 export const CONSENT_CHANNELS = ['call', 'sms', 'email', 'whatsapp'] as const;
 export const CONSENT_PURPOSES = ['service', 'marketing'] as const;
 export const SOURCE_CHANNELS = ['website', 'meta_lead_ads', 'referral', 'vendor', 'manual', 'other'] as const;

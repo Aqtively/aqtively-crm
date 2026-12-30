@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CONSENT_CHANNELS, CONSENT_PURPOSES, PRODUCTS, STAGES, STATE_CODES } from './constants.js';
+import { CONSENT_CHANNELS, CONSENT_PURPOSES, PRODUCTS, STAGES, STATE_CODES, LEAD_EVENT_TYPES } from './constants.js';
 
 const optionalText = (max: number) => z.string().trim().max(max).optional().nullable();
 
@@ -533,3 +533,23 @@ export const teamUpdateSchema = z.object({
   is_active: z.boolean().optional(),
 });
 export type TeamUpdateInput = z.infer<typeof teamUpdateSchema>;
+
+// ---------- Phase 19: lead calendar events ----------
+export const calendarEventCreateSchema = z.object({
+  lead_id: z.string().trim().min(1).max(64),
+  event_type: z.enum(LEAD_EVENT_TYPES),
+  title: optionalText(160),
+  starts_at: z.string().datetime(),
+  duration_minutes: z.number().int().min(5).max(720).optional(),
+  notes: optionalText(1000),
+});
+export type CalendarEventCreateInput = z.infer<typeof calendarEventCreateSchema>;
+
+export const calendarEventUpdateSchema = z.object({
+  event_type: z.enum(LEAD_EVENT_TYPES).optional(),
+  title: optionalText(160),
+  starts_at: z.string().datetime().optional(),
+  duration_minutes: z.number().int().min(5).max(720).optional(),
+  notes: optionalText(1000),
+});
+export type CalendarEventUpdateInput = z.infer<typeof calendarEventUpdateSchema>;

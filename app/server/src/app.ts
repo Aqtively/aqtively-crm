@@ -18,7 +18,7 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
   leadIdsSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, dialPhoneSchema, dialCallSchema,
-  teamCreateSchema, teamUpdateSchema } from './schemas.js';
+  teamCreateSchema, teamUpdateSchema, calendarEventCreateSchema, calendarEventUpdateSchema } from './schemas.js';
 import { createScript, deleteScript, listScripts, renameScript, setLeadScripts } from './scripts.js';
 import { bridgeTwiml, getDialSettings, setDialPhone, startBridgeCall } from './bridgeDial.js';
 import {
@@ -33,6 +33,7 @@ import {
 } from './messages.js';
 import { getBranding, updateBranding } from './branding.js';
 import { getLeadBookings, ingestBooking, listBookings } from './bookings.js';
+import { createLeadEvent, deleteLeadEvent, listCalendarEvents, updateLeadEvent } from './calendarEvents.js';
 import { agentReply, getConversation, listConversations, startChat, visitorMessages, visitorSend } from './inbox.js';
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
@@ -1294,6 +1295,69 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const rows = await withTenant(config.tenantId, (c) => listBookings(c, config.tenantId));
     return { bookings: rows };
+  });
+
+  // ---------- Phase 19: calendar events for leads ----------
+  app.get('/api/calendar/events', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const q = req.query as { from?: string; to?: string };
+    const fromDate = q.from ? new Date(q.from) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const toDate = q.to ? new Date(q.to) : new Date(Date.now() + 60 * 24 * 60 * 60 * 1000);
+    if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime()) || fromDate >= toDate) {
+      return reply.code(422).send({ error: 'validation_error' });
+    }
+    const events = await withTenant(config.tenantId, (c) =>
+      listCalendarEvents(c, config.tenantId, fromDate.toISOString(), toDate.toISOString()),
+    );
+    return { events };
+  });
+
+  app.post('/api/calendar/events', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = calendarEventCreateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const event = await withTenant(config.tenantId, (c) =>
+        createLeadEvent(c, config.tenantId, parsed.data, user.id, req.ip),
+      );
+      return reply.code(201).send({ event });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.patch('/api/calendar/events/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = calendarEventUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const event = await withTenant(config.tenantId, (c) =>
+        updateLeadEvent(c, config.tenantId, id, parsed.data, user.id, req.ip),
+      );
+      return { event };
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.delete('/api/calendar/events/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteLeadEvent(c, config.tenantId, id, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
   });
 
   // ---------- white-label settings ----------

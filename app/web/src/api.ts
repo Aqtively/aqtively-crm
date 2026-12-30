@@ -105,6 +105,24 @@ export interface ImportLeadsResult {
   results: ImportLeadRowOutcome[];
 }
 
+export interface CalendarEvent {
+  id: string;
+  source: 'crm' | 'booking' | 'next_step';
+  event_type: string;
+  title: string;
+  starts_at: string;
+  duration_minutes: number;
+  notes: string | null;
+  lead_id: string;
+  lead_name: string;
+  lead_phone?: string | null;
+  lead_status?: string | null;
+  provider?: string;
+  booking_status?: string;
+  meeting_url?: string | null;
+  location?: string | null;
+}
+
 export interface LeadCompany {
   id: string;
   name: string;
@@ -1007,6 +1025,21 @@ export const api = {
     }),
   integrations: () => request<IntegrationSettings>('/api/settings/integrations'),
   bookings: () => request<{ bookings: BookingListItem[] }>('/api/bookings'),
+  calendarEvents: (from: string, to: string) =>
+    request<{ events: CalendarEvent[] }>(`/api/calendar/events?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`),
+  createCalendarEvent: (payload: {
+    lead_id: string;
+    event_type: string;
+    title?: string | null;
+    starts_at: string;
+    duration_minutes?: number;
+    notes?: string | null;
+  }) => request<{ event: CalendarEvent }>('/api/calendar/events', { method: 'POST', body: JSON.stringify(payload) }),
+  updateCalendarEvent: (
+    id: string,
+    payload: { event_type?: string; title?: string | null; starts_at?: string; duration_minutes?: number; notes?: string | null },
+  ) => request<{ event: CalendarEvent }>(`/api/calendar/events/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteCalendarEvent: (id: string) => request<{ deleted: string }>(`/api/calendar/events/${id}`, { method: 'DELETE' }),
   inboxConversations: () => request<{ conversations: ConversationListItem[] }>('/api/inbox/conversations'),
   inboxConversation: (id: string) => request<ConversationDetail>(`/api/inbox/conversations/${id}`),
   inboxReply: (id: string, body: string) =>
