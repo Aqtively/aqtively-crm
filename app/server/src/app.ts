@@ -27,7 +27,7 @@ import {
 import { createScript, deleteScript, listScripts, renameScript, setLeadScripts } from './scripts.js';
 import { bridgeTwiml, getDialSettings, setDialPhone, startBridgeCall } from './bridgeDial.js';
 import {
-  createCarrier, deleteCarrier, listCarriers, matchForTenant, saveQualification, setChosenCarrier, updateCarrier,
+  createCarrier, deleteCarrier, listCarriers, matchForTenant, saveQualification, searchMedications, setChosenCarrier, updateCarrier,
 } from './carrierMatch.js';
 import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
@@ -1859,6 +1859,14 @@ export async function buildApp(): Promise<FastifyInstance> {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
     }
+  });
+
+  // Medication search linked to conditions (used by the mini app and the Coach case review).
+  app.get('/api/carriers/medications', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { q } = req.query as { q?: string };
+    return { medications: searchMedications(typeof q === 'string' ? q : '') };
   });
 
   // Run the match without saving. The mini app calls this as the answers change.

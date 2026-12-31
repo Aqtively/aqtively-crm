@@ -520,6 +520,18 @@ html.dim .chip.on{background:#3a2622;color:var(--red)}
 .qmatch-actions small{font-size:11px}
 .qband-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:6px}
 .carrierform .qband-row input{width:130px;flex:0 0 auto}
+.carrierform .qband-row select{width:auto;flex:0 0 auto;max-width:170px}
+.qmatch-side{display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:0 0 auto}
+.qpremium{font-size:14px;font-weight:750;color:var(--ink);white-space:nowrap}
+.qbest{margin-left:6px;margin-top:0}
+.caseguide{display:flex;flex-direction:column;gap:2px;margin-bottom:8px}
+.qmedsearch{margin:8px 0 10px}
+.qmedsearch input{width:100%}
+.qmedresults{display:flex;flex-direction:column;gap:4px;margin-top:6px;border:1px solid var(--line);border-radius:9px;padding:5px;background:var(--panel)}
+.qmeditem{display:flex;justify-content:space-between;align-items:baseline;gap:8px;text-align:left;border:0;background:transparent;border-radius:7px;padding:5px 7px;cursor:pointer;font:inherit;color:var(--ink)}
+.qmeditem:hover,.qmeditem:focus-visible{background:var(--soft)}
+.qmeditem b{font-size:12.5px}
+.qmeditem span{font-size:11.5px;color:var(--muted);white-space:nowrap}
 .qband-row .linkbtn{margin-left:0}
 .chosen-carrier{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--bg)}
 .chosen-carrier b{font-size:13px}

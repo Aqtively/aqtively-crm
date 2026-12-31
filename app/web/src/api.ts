@@ -277,6 +277,8 @@ export interface CarrierMatch {
   notes: string | null;
   eapp_url: string | null;
   source_checked_at: string | null;
+  monthly_premium: number | null;
+  best_value: boolean;
 }
 
 export interface CarrierDecline {
@@ -311,6 +313,22 @@ export interface BuildPoint {
   max_weight: number;
 }
 
+export interface RateRow {
+  product: string;
+  age_min: number;
+  age_max: number;
+  gender: 'any' | 'male' | 'female';
+  tobacco: 'any' | 'no' | 'yes' | 'quit';
+  face_amount: number;
+  monthly_premium: number;
+}
+
+export interface MedicationMatch {
+  name: string;
+  brand: string | null;
+  condition: string;
+}
+
 export interface ChosenCarrier {
   id: string | null;
   name: string;
@@ -334,6 +352,7 @@ export interface Carrier {
   senior_max_coverage: number | null;
   age_bands: AgeBand[];
   build_chart: BuildPoint[];
+  rates: RateRow[];
   source_checked_at: string | null;
   eapp_url: string | null;
   tobacco: 'accepted' | 'declined';
@@ -784,6 +803,18 @@ export interface CarrierOption {
   fit: 'strong' | 'possible' | 'check';
   why: string;
   watch_out: string;
+  plan?: string | null;
+  underwriting?: 'simplified' | 'guaranteed';
+  monthly_premium?: number | null;
+  best_value?: boolean;
+  eapp_url?: string | null;
+  source_checked_at?: string | null;
+}
+
+export interface CaseGuideDecline {
+  name: string;
+  plan: string | null;
+  reasons: MatchReason[];
 }
 
 export interface CaseReview {
@@ -797,6 +828,10 @@ export interface CaseReview {
   sources: KbSource[];
   model: string;
   model_id: string;
+  guide_conditions: string[];
+  guide_declined: CaseGuideDecline[];
+  guide_skipped: number;
+  guide_total: number;
 }
 
 export interface CaseReviewInput {
@@ -1339,6 +1374,8 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteCarrier: (id: string) => request<{ ok: boolean }>(`/api/carriers/${id}`, { method: 'DELETE' }),
+  searchMedications: (q: string) =>
+    request<{ medications: MedicationMatch[] }>(`/api/carriers/medications?q=${encodeURIComponent(q)}`),
   matchCarriers: (answers: QualifyAnswers) =>
     request<{ result: MatchResult }>('/api/carriers/match', {
       method: 'POST',

@@ -19,6 +19,7 @@ import {
   type LiveSuggestion,
 } from '../api';
 import { useI18n } from '../i18nContext';
+import { reasonLabel } from '../components/CarrierMatchApp';
 import { getAiModel, setAiModel } from '../aiModel';
 import { ModelSelect } from '../ModelSelect';
 
@@ -918,17 +919,40 @@ function CasePanel({ modelChoice }: { modelChoice: string }) {
             )}
 
             <div className="section-title">{t('case.carriers')}</div>
+            {typeof result.guide_total === 'number' && (
+              <div className="caseguide">
+                <small className="muted">
+                  {t('case.guideSummary', {
+                    total: result.guide_total,
+                    fit: result.carrier_options.length,
+                    declined: result.guide_declined?.length ?? 0,
+                  })}
+                </small>
+                {result.guide_conditions?.length > 0 && (
+                  <small className="muted">{t('case.guideConditions', { list: result.guide_conditions.join(', ') })}</small>
+                )}
+              </div>
+            )}
             {result.carrier_options.length === 0 ? (
               <p className="helper" style={{ margin: 0 }}>{t('case.noCarriers')}</p>
             ) : (
               <div className="stack" style={{ gap: 8 }}>
                 {result.carrier_options.map((c, i) => (
                   <div key={i} className="scorepanel" style={{ background: 'var(--soft)' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'baseline' }}>
-                      <b>{c.carrier}</b>
-                      <span className={`badge ${c.fit === 'strong' ? 'good' : c.fit === 'possible' ? 'mid' : 'low'}`}>
-                        {t(`case.fit.${c.fit}`)}
-                      </span>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                      <div>
+                        <b>{c.carrier}</b>
+                        {c.plan && <span className="qplan">{c.plan}</span>}
+                        {c.best_value && <span className="badge good qbest">{t('case.bestValue')}</span>}
+                      </div>
+                      <div className="qmatch-side">
+                        {c.monthly_premium != null && (
+                          <span className="qpremium">{t('case.premium', { amount: c.monthly_premium.toFixed(2) })}</span>
+                        )}
+                        <span className={`badge ${c.fit === 'strong' ? 'good' : c.fit === 'possible' ? 'mid' : 'low'}`}>
+                          {t(`case.fit.${c.fit}`)}
+                        </span>
+                      </div>
                     </div>
                     {c.why && <p style={{ margin: '6px 0 0', fontSize: 13 }}>{c.why}</p>}
                     {c.watch_out && (
@@ -936,9 +960,39 @@ function CasePanel({ modelChoice }: { modelChoice: string }) {
                         {t('case.watchOut')}: {c.watch_out}
                       </p>
                     )}
+                    {(c.source_checked_at || c.eapp_url) && (
+                      <div className="qmatch-actions">
+                        {c.eapp_url && /^https?:\/\//i.test(c.eapp_url) && (
+                          <a className="linkbtn" href={c.eapp_url} target="_blank" rel="noopener noreferrer">
+                            {t('qualify.openApp')}
+                          </a>
+                        )}
+                        <small className="muted">
+                          {c.source_checked_at
+                            ? t('qualify.guideChecked', { date: c.source_checked_at })
+                            : t('qualify.guideNotChecked')}
+                        </small>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
+            )}
+            {result.guide_skipped > 0 && (
+              <p className="helper">{t('case.guideSkipped', { n: result.guide_skipped })}</p>
+            )}
+            {result.guide_declined?.length > 0 && (
+              <details className="qdeclined">
+                <summary>{t('case.guideDeclined', { n: result.guide_declined.length })}</summary>
+                <div className="qdeclist">
+                  {result.guide_declined.map((d, i) => (
+                    <div key={i} className="qdec">
+                      <b>{d.name}{d.plan ? ` — ${d.plan}` : ''}</b>
+                      <span>{d.reasons.map((r) => reasonLabel(r, t)).join(' · ')}</span>
+                    </div>
+                  ))}
+                </div>
+              </details>
             )}
 
             {result.health_notes.length > 0 && (

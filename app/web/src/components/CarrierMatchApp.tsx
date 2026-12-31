@@ -6,7 +6,9 @@ import {
   type ChosenCarrier,
   type MatchReason,
   type MatchResult,
+  type MedicationMatch,
   type QualifyAnswers,
+  type RateRow,
   type SavedQualification,
 } from '../api';
 import { useI18n } from '../i18nContext';
@@ -33,7 +35,7 @@ const ALL_CONDITIONS = [...HEALTH_CONDITIONS, ...OTHER_CONDITIONS];
 
 type T = (key: string, vars?: Record<string, string | number>) => string;
 
-function reasonLabel(r: MatchReason, t: T): string {
+export function reasonLabel(r: MatchReason, t: T): string {
   if (r.code === 'condition') return r.condition ? t(`qualify.cond.${r.condition}`) : '';
   if (r.code === 'age') return t('qualify.reason.age', { min: r.min ?? 0, max: r.max ?? 0 });
   if (r.code === 'state') return t('qualify.reason.state', { state: r.state ?? '' });
@@ -98,6 +100,13 @@ export function CarrierMatchApp({
   const [weight, setWeight] = useState(saved?.answers.weight != null ? String(saved.answers.weight) : '');
   const [conditions, setConditions] = useState<Set<string>>(new Set(saved?.answers.conditions ?? []));
   const [notes, setNotes] = useState(saved?.answers.notes ?? '');
+
+  // Medication search linked to conditions
+  const [medQuery, setMedQuery] = useState('');
+  const [medResults, setMedResults] = useState<MedicationMatch[]>([]);
+  const [medSearched, setMedSearched] = useState(false);
+  const [medError, setMedError] = useState(false);
+  const [medAdded, setMedAdded] = useState<string | null>(null);
 
   // Live match state
   const [result, setResult] = useState<MatchResult | null>(saved?.result ?? null);
@@ -185,6 +194,47 @@ export function CarrierMatchApp({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [age, gender, stateCode, product, tobacco, coverage, heightFt, heightIn, weight, conditions, notes, tab, rulesVersion]);
 
+  // Search medications as the agent types (short pause so typing does not flood the server).
+  useEffect(() => {
+    const q = medQuery.trim();
+    setMedError(false);
+    setMedAdded(null);
+    if (q.length < 2) {
+      setMedResults([]);
+      setMedSearched(false);
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      api
+        .searchMedications(q)
+        .then((r) => {
+          if (!alive) return;
+          setMedResults(r.medications);
+          setMedSearched(true);
+        })
+        .catch(() => {
+          if (!alive) return;
+          setMedError(true);
+          setMedResults([]);
+        });
+    }, 250);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [medQuery]);
+
+  function addMedicationCondition(condition: string) {
+    setSaveMsg(null);
+    setConditions((prev) => {
+      const next = new Set(prev);
+      next.add(condition);
+      return next;
+    });
+    setMedAdded(condition);
+  }
+
   function toggleCondition(c: string) {
     setSaveMsg(null);
     setConditions((prev) => {
@@ -207,6 +257,10 @@ export function CarrierMatchApp({
     setWeight('');
     setConditions(new Set());
     setNotes('');
+    setMedQuery('');
+    setMedResults([]);
+    setMedSearched(false);
+    setMedAdded(null);
     setResult(null);
     setSaveMsg(null);
     setSaveError(null);
@@ -443,6 +497,38 @@ export function CarrierMatchApp({
 
               <div className="section-title">{t('qualify.section.health')}</div>
               <p className="helper qhint">{t('qualify.conditionsHint')}</p>
+              <div className="field qmedsearch">
+                <label htmlFor="q-med">{t('qualify.medSearch')}</label>
+                <input
+                  id="q-med"
+                  value={medQuery}
+                  onChange={(e) => setMedQuery(e.target.value)}
+                  placeholder={t('qualify.medSearchPh')}
+                  maxLength={60}
+                  autoComplete="off"
+                />
+                <p className="helper">{t('qualify.medSearchHint')}</p>
+                {medError && <div className="form-error" role="alert">{t('qualify.medSearchError')}</div>}
+                {medAdded && <p className="savedmsg">{t('qualify.medAdded', { condition: t(`qualify.cond.${medAdded}`) })}</p>}
+                {medResults.length > 0 && (
+                  <div className="qmedresults">
+                    {medResults.map((m, i) => (
+                      <button
+                        key={`${m.name}-${m.condition}-${i}`}
+                        type="button"
+                        className="qmeditem"
+                        onClick={() => addMedicationCondition(m.condition)}
+                      >
+                        <b>{m.name}{m.brand ? ` (${m.brand})` : ''}</b>
+                        <span>{t('qualify.medAdds', { condition: t(`qualify.cond.${m.condition}`) })}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {medSearched && medResults.length === 0 && !medError && (
+                  <p className="helper">{t('qualify.medNoMatch')}</p>
+                )}
+              </div>
               <div className="chips">
                 {HEALTH_CONDITIONS.map((c) => (
                   <button
@@ -519,6 +605,9 @@ export function CarrierMatchApp({
                       <b>{result.skipped > 0 && result.total === result.skipped ? t('qualify.noCarriers') : t('qualify.noMatches')}</b>
                     </div>
                   )}
+                  {result.matches.some((m) => m.monthly_premium != null) && (
+                    <p className="helper">{t('qualify.sortedByValue')}</p>
+                  )}
                   {result.matches.length > 0 && (
                     <div className="qmatches">
                       {result.matches.map((m) => (
@@ -527,10 +616,16 @@ export function CarrierMatchApp({
                             <div>
                               <b>{m.name}</b>
                               {m.plan && <span className="qplan">{m.plan}</span>}
+                              {m.best_value && <span className="badge good qbest">{t('qualify.bestValue')}</span>}
                             </div>
-                            <span className={`badge ${m.fit === 'strong' ? 'good' : 'mid'}`}>
-                              {m.underwriting === 'guaranteed' ? t('qualify.fit.guaranteed') : t(`qualify.fit.${m.fit}`)}
-                            </span>
+                            <div className="qmatch-side">
+                              {m.monthly_premium != null && (
+                                <span className="qpremium">{t('qualify.premium', { amount: m.monthly_premium.toFixed(2) })}</span>
+                              )}
+                              <span className={`badge ${m.fit === 'strong' ? 'good' : 'mid'}`}>
+                                {m.underwriting === 'guaranteed' ? t('qualify.fit.guaranteed') : t(`qualify.fit.${m.fit}`)}
+                              </span>
+                            </div>
                           </div>
                           {m.watch_outs.length > 0 && (
                             <ul className="qwatch">
@@ -702,6 +797,9 @@ function CarrierGuide({ canManage, onRulesChanged }: { canManage: boolean; onRul
                     <small className="muted">{t('carriers.buildChartShort', { n: c.build_chart.length })}</small>
                   )}
                   <small className="muted">
+                    {c.rates.length > 0 ? t('carriers.ratesShort', { n: c.rates.length }) : t('carriers.ratesNone')}
+                  </small>
+                  <small className="muted">
                     {c.source_checked_at
                       ? t('qualify.guideChecked', { date: c.source_checked_at })
                       : t('qualify.guideNotChecked')}
@@ -769,7 +867,30 @@ function carrierToForm(c: Carrier | null) {
       inch: String(p.height_in % 12),
       maxWeight: String(p.max_weight),
     })),
+    rates: (c?.rates ?? []).map((r) => ({
+      product: r.product,
+      ageMin: String(r.age_min),
+      ageMax: String(r.age_max),
+      gender: r.gender,
+      tobacco: r.tobacco,
+      face: String(r.face_amount),
+      premium: String(r.monthly_premium),
+    })),
   };
+}
+
+type RateRowForm = {
+  product: string;
+  ageMin: string;
+  ageMax: string;
+  gender: 'any' | 'male' | 'female';
+  tobacco: 'any' | 'no' | 'yes' | 'quit';
+  face: string;
+  premium: string;
+};
+
+function emptyRateRow(defaultProduct: string): RateRowForm {
+  return { product: defaultProduct, ageMin: '', ageMax: '', gender: 'any', tobacco: 'any', face: '', premium: '' };
 }
 
 function CarrierForm({
@@ -795,6 +916,7 @@ function CarrierForm({
   const [eappUrl, setEappUrl] = useState(init.eappUrl);
   const [ageBands, setAgeBands] = useState(init.ageBands);
   const [buildChart, setBuildChart] = useState(init.buildChart);
+  const [rates, setRates] = useState<RateRowForm[]>(init.rates);
   const [tobacco, setTobacco] = useState<'accepted' | 'declined'>(init.tobacco);
   const [excluded, setExcluded] = useState(init.excluded);
   const [maxBmi, setMaxBmi] = useState(init.maxBmi);
@@ -862,6 +984,33 @@ function CarrierForm({
       }
       chart.push({ height_in: ft * 12 + inch, max_weight: Math.round(wt) });
     }
+    // Rate table: skip fully blank rows; each filled row needs product, age range, face amount and premium.
+    const rateRows: RateRow[] = [];
+    for (const r of rates) {
+      if (!r.ageMin.trim() && !r.ageMax.trim() && !r.face.trim() && !r.premium.trim()) continue;
+      const aMin = Number(r.ageMin);
+      const aMax = Number(r.ageMax);
+      const face = Number(r.face);
+      const prem = Number(r.premium);
+      if (
+        r.ageMin.trim() === '' || r.ageMax.trim() === '' || r.face.trim() === '' || r.premium.trim() === ''
+        || !Number.isInteger(aMin) || !Number.isInteger(aMax) || aMin < 0 || aMax > 120 || aMax < aMin
+        || !Number.isFinite(face) || face <= 0 || face > 10000000
+        || !Number.isFinite(prem) || prem <= 0 || prem > 100000
+      ) {
+        setError(t('carriers.error'));
+        return;
+      }
+      rateRows.push({
+        product: r.product,
+        age_min: aMin,
+        age_max: aMax,
+        gender: r.gender,
+        tobacco: r.tobacco,
+        face_amount: Math.round(face),
+        monthly_premium: Math.round(prem * 100) / 100,
+      });
+    }
     const payload: CarrierPayload = {
       name: name.trim(),
       plan: plan.trim() || null,
@@ -875,6 +1024,7 @@ function CarrierForm({
       senior_max_coverage: null,
       age_bands: bands,
       build_chart: chart,
+      rates: rateRows,
       source_checked_at: sourceDate.trim() || null,
       eapp_url: eappUrl.trim() || null,
       tobacco,
@@ -1050,6 +1200,83 @@ function CarrierForm({
         ))}
         <button type="button" className="btn sm" onClick={() => setBuildChart((prev) => [...prev, { ft: '', inch: '', maxWeight: '' }])}>
           {t('carriers.buildChartAdd')}
+        </button>
+      </div>
+      <div className="field">
+        <span>{t('carriers.rates')}</span>
+        <p className="helper">{t('carriers.ratesHint')}</p>
+        {rates.map((r, i) => (
+          <div key={i} className="qband-row qrate-row">
+            <select
+              aria-label={t('carriers.rateProduct')}
+              value={r.product}
+              onChange={(e) => setRates((prev) => prev.map((row, idx) => (idx === i ? { ...row, product: e.target.value } : row)))}
+            >
+              {PRODUCTS.map((p) => (
+                <option key={p} value={p}>{t(`product.${p}`)}</option>
+              ))}
+            </select>
+            <input
+              type="number"
+              min={0}
+              max={120}
+              aria-label={t('carriers.rateAgeFrom')}
+              placeholder={t('carriers.rateAgeFrom')}
+              value={r.ageMin}
+              onChange={(e) => setRates((prev) => prev.map((row, idx) => (idx === i ? { ...row, ageMin: e.target.value } : row)))}
+            />
+            <input
+              type="number"
+              min={0}
+              max={120}
+              aria-label={t('carriers.rateAgeTo')}
+              placeholder={t('carriers.rateAgeTo')}
+              value={r.ageMax}
+              onChange={(e) => setRates((prev) => prev.map((row, idx) => (idx === i ? { ...row, ageMax: e.target.value } : row)))}
+            />
+            <select
+              aria-label={t('carriers.rateGender')}
+              value={r.gender}
+              onChange={(e) => setRates((prev) => prev.map((row, idx) => (idx === i ? { ...row, gender: e.target.value as RateRowForm['gender'] } : row)))}
+            >
+              <option value="any">{t('carriers.rateAny')}</option>
+              <option value="male">{t('qualify.gender.male')}</option>
+              <option value="female">{t('qualify.gender.female')}</option>
+            </select>
+            <select
+              aria-label={t('carriers.rateTobacco')}
+              value={r.tobacco}
+              onChange={(e) => setRates((prev) => prev.map((row, idx) => (idx === i ? { ...row, tobacco: e.target.value as RateRowForm['tobacco'] } : row)))}
+            >
+              <option value="any">{t('carriers.rateAny')}</option>
+              <option value="no">{t('qualify.tobacco.no')}</option>
+              <option value="yes">{t('qualify.tobacco.yes')}</option>
+              <option value="quit">{t('qualify.tobacco.quit')}</option>
+            </select>
+            <input
+              type="number"
+              min={0}
+              aria-label={t('carriers.rateFace')}
+              placeholder={t('carriers.rateFace')}
+              value={r.face}
+              onChange={(e) => setRates((prev) => prev.map((row, idx) => (idx === i ? { ...row, face: e.target.value } : row)))}
+            />
+            <input
+              type="number"
+              min={0}
+              step="0.01"
+              aria-label={t('carriers.ratePremium')}
+              placeholder={t('carriers.ratePremium')}
+              value={r.premium}
+              onChange={(e) => setRates((prev) => prev.map((row, idx) => (idx === i ? { ...row, premium: e.target.value } : row)))}
+            />
+            <button type="button" className="linkbtn dangerlink" onClick={() => setRates((prev) => prev.filter((_, idx) => idx !== i))}>
+              {t('carriers.remove')}
+            </button>
+          </div>
+        ))}
+        <button type="button" className="btn sm" onClick={() => setRates((prev) => [...prev, emptyRateRow(Array.from(products)[0] ?? 'final_expense')])}>
+          {t('carriers.ratesAdd')}
         </button>
       </div>
       <div className="field">

@@ -535,9 +535,15 @@ describe('case assistant', () => {
     const body = res.json();
     expect(body.summary).toContain('62-year-old');
     expect(body.product_fit).toContain('Final expense');
-    expect(body.carrier_options).toEqual([
-      { carrier: 'Acme Life', fit: 'strong', why: 'Guide accepts controlled blood pressure at ages 50 to 85.', watch_out: 'Confirm state availability.' },
+    // Carrier options now come from the shared Carrier Match guide (starter carriers), not from the AI text.
+    expect(body.carrier_options.map((c: { carrier: string }) => c.carrier)).toEqual([
+      'Foresters Financial', 'Mutual of Omaha', 'Royal Neighbors of America', 'Transamerica',
     ]);
+    expect(body.carrier_options[0]).toMatchObject({ fit: 'strong', underwriting: 'simplified', monthly_premium: null });
+    expect(body.carrier_options.map((c: { carrier: string }) => c.carrier)).not.toContain('Acme Life');
+    expect(body.guide_total).toBe(6);
+    expect(body.guide_conditions).toEqual(['High blood pressure']);
+    expect(body.guide_declined).toEqual([]);
     expect(body.health_notes).toEqual(['Ask about all medications and recent hospital visits.']);
     expect(body.missing_info).toEqual(['Height and weight']);
     expect(body.next_steps).toHaveLength(3);
@@ -547,7 +553,9 @@ describe('case assistant', () => {
     expect(sentBody).not.toBeNull();
     const system = sentBody!.messages[0].content;
     expect(system).toContain('REFERENCE LIBRARY');
-    expect(system).toContain('ONLY the reference library');
+    expect(system).toContain('CARRIER GUIDE MATCH');
+    expect(system).toContain('ONLY from the guide matches');
+    expect(system).toContain('Mutual of Omaha');
     expect(system).toContain('carrier_options');
     const user = sentBody!.messages[1].content;
     expect(user).toContain('Age: 62');

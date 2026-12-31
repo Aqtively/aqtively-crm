@@ -13,12 +13,17 @@ import type {
   AiStudyInput,
   CoachScenarioSaveInput,
   MediaScriptAssistInput,
+  QualifyAnswersInput,
   CoachDifficulty,
   CoachScenario,
 } from './schemas.js';
 import { getDashboard } from './leads.js';
 import { callHistory } from './calls.js';
 import { formatSources, searchKnowledge } from './knowledge.js';
+import {
+  conditionLabel, conditionsFromMedications, conditionsFromText, listCarriers, matchCarriers, reasonText,
+  type MatchReason,
+} from './carrierMatch.js';
 
 /**
  * AI provider router. Uses free models in turn and moves to the next model when
@@ -2089,6 +2094,19 @@ export interface CarrierOption {
   fit: 'strong' | 'possible' | 'check';
   why: string;
   watch_out: string;
+  /** Extra guide data from the shared Carrier Match guide (same as the lead tool). */
+  plan?: string | null;
+  underwriting?: 'simplified' | 'guaranteed';
+  monthly_premium?: number | null;
+  best_value?: boolean;
+  eapp_url?: string | null;
+  source_checked_at?: string | null;
+}
+
+export interface CaseGuideDecline {
+  name: string;
+  plan: string | null;
+  reasons: MatchReason[];
 }
 
 export interface CaseReview {
@@ -2102,6 +2120,52 @@ export interface CaseReview {
   sources: SourceRef[];
   model: string;
   model_id: string;
+  /** Conditions the guide read from the case text and medications. */
+  guide_conditions: string[];
+  /** Carriers the agency guide ruled out for this case. */
+  guide_declined: CaseGuideDecline[];
+  guide_skipped: number;
+  guide_total: number;
+}
+
+// ---------- Case text parsers (feed the shared carrier guide) ----------
+
+function parseHeightText(text: string | null | undefined): { ft: number; inch: number } | null {
+  const raw = (text ?? '').trim().toLowerCase();
+  if (!raw) return null;
+  let totalIn: number | null = null;
+  const ftIn = raw.match(/(\d)\s*(?:ft|feet|foot|')\s*(?:(\d{1,2})\s*(?:in|inch|inches|")?)?/);
+  if (ftIn) totalIn = Number(ftIn[1]) * 12 + (ftIn[2] ? Number(ftIn[2]) : 0);
+  if (totalIn == null) {
+    const inches = raw.match(/^(\d{2,3})\s*(?:in|inch|inches|")?$/);
+    if (inches) totalIn = Number(inches[1]);
+  }
+  if (totalIn == null || totalIn < 36 || totalIn > 95) return null;
+  const ft = Math.floor(totalIn / 12);
+  const inch = totalIn % 12;
+  if (ft < 3 || ft > 8 || inch < 0 || inch > 11) return null;
+  return { ft, inch };
+}
+
+function parseWeightText(text: string | null | undefined): number | null {
+  const raw = (text ?? '').trim().toLowerCase();
+  if (!raw) return null;
+  const m = raw.match(/(\d{2,4})(?:\.\d+)?/);
+  if (!m) return null;
+  const lb = Math.round(Number(m[1]));
+  return lb >= 50 && lb <= 1000 ? lb : null;
+}
+
+function parseMoneyText(text: string | null | undefined): number | null {
+  const raw = (text ?? '').trim().toLowerCase();
+  if (!raw) return null;
+  const m = raw.match(/(\d[\d,]*(?:\.\d+)?)\s*(k|thousand)?/);
+  if (!m) return null;
+  let n = Number(m[1].replace(/,/g, ''));
+  if (!Number.isFinite(n)) return null;
+  if (m[2] === 'k' || m[2] === 'thousand') n *= 1000;
+  const val = Math.round(n);
+  return val > 0 && val <= 10000000 ? val : null;
 }
 
 /**
@@ -2148,6 +2212,62 @@ export async function caseReview(
   if (leadLine) lines.push(leadLine);
   const caseText = lines.join('\n');
 
+  // The Coach case review reads the SAME carrier guide as Carrier Match on the lead.
+  // The guide decides carrier names, fit and rule reasons; the AI explains them.
+  const guideCarriers = await listCarriers(client, tenantId);
+  const parsedHeight = parseHeightText(input.height);
+  const parsedWeight = parseWeightText(input.weight);
+  const parsedCoverage = parseMoneyText(input.coverage_amount);
+  const guideConditions = Array.from(new Set([
+    ...conditionsFromText(input.health_conditions),
+    ...conditionsFromMedications(input.medications),
+  ]));
+  const guideAnswers: QualifyAnswersInput = {
+    age: input.age,
+    gender: input.sex ?? null,
+    state: input.state ? input.state.toUpperCase() : null,
+    product: input.product_type ?? null,
+    tobacco: input.tobacco ?? null,
+    coverage: parsedCoverage,
+    height_ft: parsedHeight ? parsedHeight.ft : null,
+    height_in: parsedHeight ? parsedHeight.inch : null,
+    weight: parsedHeight && parsedWeight ? parsedWeight : null,
+    conditions: guideConditions,
+    notes: null,
+  };
+  const guide = matchCarriers(guideCarriers, guideAnswers);
+  const guideLines: string[] = [
+    `Carriers in the agency Carrier Match guide: ${guide.total}. Product filter: ${input.product_type ?? 'all products'}.`,
+  ];
+  if (guide.matches.length > 0) {
+    guideLines.push('Guide matches (in best-value order):');
+    for (const m of guide.matches) {
+      const bits = [
+        `${m.name}${m.plan ? ` (${m.plan})` : ''}`,
+        `fit: ${m.fit}`,
+        m.underwriting === 'guaranteed' ? 'guaranteed issue' : 'health questions',
+      ];
+      if (m.monthly_premium != null) bits.push(`monthly premium $${m.monthly_premium.toFixed(2)}`);
+      if (m.watch_outs.length > 0) bits.push(`watch-outs: ${m.watch_outs.map(reasonText).join('; ')}`);
+      bits.push(m.source_checked_at ? `guide checked ${m.source_checked_at}` : 'guide not checked yet');
+      if (m.notes) bits.push(`note: ${m.notes.slice(0, 220)}`);
+      guideLines.push(`- ${bits.join(' | ')}`);
+    }
+  } else {
+    guideLines.push('Guide matches: none. No carrier in the agency guide fits this profile.');
+  }
+  if (guide.declined.length > 0) {
+    guideLines.push(`Not eligible in the guide (${guide.declined.length}):`);
+    for (const d of guide.declined.slice(0, 12)) {
+      guideLines.push(`- ${d.name}${d.plan ? ` (${d.plan})` : ''}: ${d.reasons.map(reasonText).join('; ')}`);
+    }
+  }
+  if (guide.skipped > 0) guideLines.push(`${guide.skipped} carriers skipped: they do not offer this product.`);
+  if (guideConditions.length > 0) {
+    guideLines.push(`Conditions read from the case: ${guideConditions.map(conditionLabel).join(', ')}.`);
+  }
+  const guideSection = `\n\nCARRIER GUIDE MATCH (same rules and results as the Carrier Match tool on the lead):\n${guideLines.join('\n')}`;
+
   const queryA = [
     input.state,
     input.product_type,
@@ -2171,9 +2291,9 @@ export async function caseReview(
   const sources = formatSources(hits);
   const kbSection =
     hits.length > 0
-      ? '\n\nREFERENCE LIBRARY (the ONLY source for carrier names, underwriting rules and product facts):\n' +
+      ? '\n\nREFERENCE LIBRARY (use for product facts and client guidance; the CARRIER GUIDE MATCH above is the source for carrier names and fit):\n' +
         hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n')
-      : '\n\nREFERENCE LIBRARY: empty for this case. You have no carrier or underwriting facts. Set carrier_options to [] and say what guides to add.';
+      : '\n\nREFERENCE LIBRARY: empty for this case. Use only the CARRIER GUIDE MATCH above for carriers.';
 
   const result = await chat(
     [
@@ -2181,20 +2301,21 @@ export async function caseReview(
         role: 'system',
         content:
           `${BASE_RULES}\n\nYou help a licensed life insurance agent review ONE client case before an application. ` +
-          'Use ONLY the reference library below for carrier names, underwriting rules, state rules and product details. ' +
+          'Use the CARRIER GUIDE MATCH below for carrier names, underwriting rules, state rules and carrier fit. It comes from the same agency Carrier Match guide the lead tool uses, so both tools give the same answers. Use the REFERENCE LIBRARY for product facts. ' +
           'Never invent carrier names, rates, approval odds, medical facts or state rules. ' +
-          'If the library does not name carriers or does not cover this profile, return an empty carrier_options list and put the missing guides in missing_info. ' +
+          'Take carrier names and fits ONLY from the guide matches. Never name a carrier that is not in the guide matches list. If the guide match list is empty, return an empty carrier_options list and put the missing information in missing_info. ' +
           'Do not give medical advice and do not diagnose. Never promise approval or a rate: say "could fit" or "check with the carrier". ' +
           'Reply in English unless the client goal or agent notes are clearly in Spanish; then reply in Spanish. ' +
           'Return ONLY a JSON object with this exact shape: ' +
           '{"summary": string, "product_fit": string, "carrier_options": [{"carrier": string, "fit": "strong"|"possible"|"check", "why": string, "watch_out": string}], ' +
           '"health_notes": string[], "missing_info": string[], "next_steps": string[], "compliance_notes": string[]}. ' +
           'product_fit: 2 to 4 sentences that explain which product types fit this goal and why. ' +
-          'carrier_options: at most 4 carriers, each named in the library only. ' +
+          'carrier_options: at most 4 carriers, each from the guide matches list only, with the fit shown in the guide. ' +
           'health_notes: what the client must disclose and what the agent should verify with the carrier (no medical advice). ' +
-          'missing_info: facts that would sharpen this case, including missing library guides. ' +
+          'missing_info: facts that would sharpen this case, including guide entries to check or add. ' +
           'next_steps: 3 to 5 concrete actions for the agent. compliance_notes: 1 to 3 short reminders for this case. ' +
           'Use at most 4 short items per list.' +
+          guideSection +
           kbSection,
       },
       { role: 'user', content: `CLIENT CASE:\n${caseText}` },
@@ -2236,6 +2357,31 @@ export async function caseReview(
   }
   const summary = str(obj.summary, 1200) || result.text.trim().slice(0, 1200);
 
+  // Carrier options always come from the shared guide result, so the Case tab and
+  // Carrier Match list the same carriers with the same fit. The AI only adds words.
+  const guideOptions: CarrierOption[] = guide.matches.slice(0, 4).map((m) => {
+    const ai = carrierOptions.find((o) => o.carrier.toLowerCase() === m.name.toLowerCase());
+    const watch = m.watch_outs.map(reasonText).join('; ');
+    const fallbackWhy = m.fit === 'strong'
+      ? 'Fits the agency carrier guide rules.'
+      : `Fits the guide, with items to review${watch ? `: ${watch}` : ''}.`;
+    const whyWithPremium = m.monthly_premium != null
+      ? `${fallbackWhy} Monthly premium $${m.monthly_premium.toFixed(2)} from the rate table.`
+      : fallbackWhy;
+    return {
+      carrier: m.name,
+      fit: m.fit,
+      why: ai?.why || whyWithPremium,
+      watch_out: ai?.watch_out || watch,
+      plan: m.plan,
+      underwriting: m.underwriting,
+      monthly_premium: m.monthly_premium,
+      best_value: m.best_value,
+      eapp_url: m.eapp_url,
+      source_checked_at: m.source_checked_at,
+    };
+  });
+
   await client.query(
     `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
      values ($1, 'user', $2, 'ai.case_reviewed', $3, $4, $5, $6)`,
@@ -2248,7 +2394,9 @@ export async function caseReview(
         age: input.age,
         state: input.state ? String(input.state).toUpperCase() : null,
         product_type: input.product_type ?? null,
-        carriers: carrierOptions.length,
+        carriers: guideOptions.length,
+        guide_matches: guide.matches.length,
+        guide_declined: guide.declined.length,
         sources: sources.length,
         model_id: result.modelId,
       }),
@@ -2258,7 +2406,7 @@ export async function caseReview(
   return {
     summary,
     product_fit: str(obj.product_fit, 1500),
-    carrier_options: carrierOptions,
+    carrier_options: guideOptions,
     health_notes: list(obj.health_notes),
     missing_info: list(obj.missing_info),
     next_steps: list(obj.next_steps),
@@ -2266,6 +2414,10 @@ export async function caseReview(
     sources,
     model: result.model,
     model_id: result.modelId,
+    guide_conditions: guideConditions.map(conditionLabel),
+    guide_declined: guide.declined.map((d) => ({ name: d.name, plan: d.plan, reasons: d.reasons })),
+    guide_skipped: guide.skipped,
+    guide_total: guide.total,
   };
 }
 

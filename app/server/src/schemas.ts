@@ -660,6 +660,15 @@ const buildPointSchema = z.object({
   max_weight: z.number().int().min(50).max(1000),
 });
 const eappUrlText = z.string().trim().max(500).regex(/^https?:\/\//i, 'invalid_eapp_url');
+const rateSchema = z.object({
+  product: z.enum(PRODUCTS),
+  age_min: z.number().int().min(0).max(120),
+  age_max: z.number().int().min(0).max(120),
+  gender: z.enum(['any', 'male', 'female']).optional().default('any'),
+  tobacco: z.enum(['any', 'no', 'yes', 'quit']).optional().default('any'),
+  face_amount: z.number().int().min(0).max(10000000),
+  monthly_premium: z.number().min(0.01).max(100000),
+});
 
 export const carrierSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -681,6 +690,7 @@ export const carrierSchema = z.object({
   max_bmi: z.number().min(0).max(100).optional().nullable(),
   age_bands: z.array(ageBandSchema).max(20).optional().default([]),
   build_chart: z.array(buildPointSchema).max(120).optional().default([]),
+  rates: z.array(rateSchema).max(1000).optional().default([]),
   source_checked_at: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'invalid_date').optional().nullable(),
   eapp_url: eappUrlText.optional().nullable(),
   rules: z.record(z.string(), z.enum(['review', 'decline'])).optional().default({}),

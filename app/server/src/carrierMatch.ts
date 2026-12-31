@@ -43,6 +43,24 @@ export interface BuildPoint {
   max_weight: number;
 }
 
+export type RateGender = 'any' | 'male' | 'female';
+export type RateTobacco = 'any' | 'no' | 'yes' | 'quit';
+
+/**
+ * One row of a carrier rate table: the monthly premium for one product,
+ * age range, gender, tobacco class and face amount. The agency copies these
+ * from its contracted rate sheet. The CRM never invents rates.
+ */
+export interface RateRow {
+  product: string;
+  age_min: number;
+  age_max: number;
+  gender: RateGender;
+  tobacco: RateTobacco;
+  face_amount: number;
+  monthly_premium: number;
+}
+
 export interface Carrier {
   id: string;
   name: string;
@@ -57,6 +75,7 @@ export interface Carrier {
   senior_max_coverage: number | null;
   age_bands: AgeBand[];
   build_chart: BuildPoint[];
+  rates: RateRow[];
   source_checked_at: string | null;
   eapp_url: string | null;
   tobacco: 'accepted' | 'declined';
@@ -91,6 +110,10 @@ export interface CarrierMatch {
   notes: string | null;
   eapp_url: string | null;
   source_checked_at: string | null;
+  /** Monthly premium from the carrier rate table, or null when the guide has no matching rate. */
+  monthly_premium: number | null;
+  /** True for the lowest quoted monthly premium in the result. */
+  best_value: boolean;
 }
 
 export interface CarrierDecline {
@@ -108,9 +131,10 @@ export interface MatchResult {
   total: number;
 }
 
-type StarterCarrier = Omit<Carrier, 'id' | 'created_at' | 'updated_at' | 'age_bands' | 'build_chart' | 'source_checked_at' | 'eapp_url'> & {
+type StarterCarrier = Omit<Carrier, 'id' | 'created_at' | 'updated_at' | 'age_bands' | 'build_chart' | 'rates' | 'source_checked_at' | 'eapp_url'> & {
   age_bands?: AgeBand[];
   build_chart?: BuildPoint[];
+  rates?: RateRow[];
   source_checked_at?: string | null;
   eapp_url?: string | null;
 };
@@ -220,7 +244,7 @@ export const STARTER_CARRIERS: StarterCarrier[] = [
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const uuid = () => crypto.randomUUID();
 const CARRIER_COLS = `id, name, plan, underwriting, products, min_age, max_age, min_coverage, max_coverage,
-  senior_age, senior_max_coverage, age_bands, build_chart, source_checked_at, eapp_url,
+  senior_age, senior_max_coverage, age_bands, build_chart, rates, source_checked_at, eapp_url,
   tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at`;
 
 function parseJsonArray(raw: unknown): string[] {
@@ -291,6 +315,42 @@ function parseBuildChart(raw: unknown): BuildPoint[] {
   }
 }
 
+function parseRates(raw: unknown): RateRow[] {
+  if (typeof raw !== 'string') return [];
+  try {
+    const v = JSON.parse(raw);
+    if (!Array.isArray(v)) return [];
+    const out: RateRow[] = [];
+    for (const item of v) {
+      if (!item || typeof item !== 'object') continue;
+      const it = item as Record<string, unknown>;
+      const product = typeof it.product === 'string' ? it.product.trim() : '';
+      const min = Number(it.age_min);
+      const max = Number(it.age_max);
+      const gender = it.gender === 'male' || it.gender === 'female' ? it.gender : 'any';
+      const tobacco = it.tobacco === 'no' || it.tobacco === 'yes' || it.tobacco === 'quit' ? it.tobacco : 'any';
+      const face = Number(it.face_amount);
+      const premium = Number(it.monthly_premium);
+      if (!product) continue;
+      if (!Number.isFinite(min) || !Number.isFinite(max) || min < 0 || max > 120 || max < min) continue;
+      if (!Number.isFinite(face) || face < 0 || face > 10000000) continue;
+      if (!Number.isFinite(premium) || premium <= 0 || premium > 100000) continue;
+      out.push({
+        product,
+        age_min: Math.round(min),
+        age_max: Math.round(max),
+        gender,
+        tobacco,
+        face_amount: Math.round(face),
+        monthly_premium: Math.round(premium * 100) / 100,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function cleanEappUrl(raw: string | null | undefined): string | null {
   const v = (raw ?? '').trim();
   if (!v || v.length > 500) return null;
@@ -312,6 +372,7 @@ function publicCarrier(row: Record<string, any>): Carrier {
     senior_max_coverage: row.senior_max_coverage == null ? null : Number(row.senior_max_coverage),
     age_bands: parseAgeBands(row.age_bands),
     build_chart: parseBuildChart(row.build_chart),
+    rates: parseRates(row.rates),
     source_checked_at: typeof row.source_checked_at === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(row.source_checked_at)
       ? row.source_checked_at
       : null,
@@ -352,6 +413,24 @@ function cleanCarrierInput(input: CarrierInput) {
   const buildChart: BuildPoint[] = Array.from(buildByHeight.entries())
     .map(([height_in, max_weight]) => ({ height_in, max_weight }))
     .sort((a, b) => a.height_in - b.height_in);
+  const rates: RateRow[] = [];
+  for (const r of input.rates ?? []) {
+    if (r.age_max < r.age_min) throw new DomainError('validation_error', 422, 'A rate row ends before it starts.');
+    if (r.monthly_premium <= 0) throw new DomainError('validation_error', 422, 'A rate row needs a monthly premium over 0.');
+    rates.push({
+      product: r.product,
+      age_min: r.age_min,
+      age_max: r.age_max,
+      gender: r.gender ?? 'any',
+      tobacco: r.tobacco ?? 'any',
+      face_amount: r.face_amount,
+      monthly_premium: Math.round(r.monthly_premium * 100) / 100,
+    });
+  }
+  rates.sort((a, b) =>
+    a.product.localeCompare(b.product) || a.age_min - b.age_min || a.age_max - b.age_max
+    || a.gender.localeCompare(b.gender) || a.tobacco.localeCompare(b.tobacco)
+    || a.face_amount - b.face_amount || a.monthly_premium - b.monthly_premium);
   const eappUrl = input.eapp_url ? input.eapp_url.trim() : null;
   if (eappUrl && !/^https?:\/\//i.test(eappUrl)) throw new DomainError('validation_error', 422, 'e-App link must start with http:// or https://.');
   return {
@@ -367,6 +446,7 @@ function cleanCarrierInput(input: CarrierInput) {
     senior_max_coverage: seniorAge != null ? seniorMax : null,
     age_bands: JSON.stringify(ageBands),
     build_chart: JSON.stringify(buildChart),
+    rates: JSON.stringify(rates),
     source_checked_at: input.source_checked_at ?? null,
     eapp_url: eappUrl,
     tobacco: input.tobacco,
@@ -386,13 +466,13 @@ export async function ensureStarterCarriers(client: Db, tenantId: string): Promi
   for (const c of STARTER_CARRIERS) {
     await client.query(
       `insert into carriers (id, tenant_id, name, plan, underwriting, products, min_age, max_age, min_coverage, max_coverage,
-                             senior_age, senior_max_coverage, age_bands, build_chart, source_checked_at, eapp_url,
+                             senior_age, senior_max_coverage, age_bands, build_chart, rates, source_checked_at, eapp_url,
                              tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22)`,
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $23)`,
       [
         crypto.randomUUID(), tenantId, c.name, c.plan, c.underwriting, JSON.stringify(c.products), c.min_age, c.max_age,
         c.min_coverage, c.max_coverage, c.senior_age, c.senior_max_coverage,
-        JSON.stringify(c.age_bands ?? []), JSON.stringify(c.build_chart ?? []),
+        JSON.stringify(c.age_bands ?? []), JSON.stringify(c.build_chart ?? []), JSON.stringify(c.rates ?? []),
         c.source_checked_at ?? null, c.eapp_url ?? null, c.tobacco,
         JSON.stringify(c.excluded_states), c.max_bmi, JSON.stringify(c.rules), c.notes, now,
       ],
@@ -422,12 +502,12 @@ export async function createCarrier(
   const now = new Date().toISOString();
   await client.query(
     `insert into carriers (id, tenant_id, name, plan, underwriting, products, min_age, max_age, min_coverage, max_coverage,
-                           senior_age, senior_max_coverage, age_bands, build_chart, source_checked_at, eapp_url,
+                           senior_age, senior_max_coverage, age_bands, build_chart, rates, source_checked_at, eapp_url,
                            tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22)`,
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $23)`,
     [
       id, tenantId, c.name, c.plan, c.underwriting, c.products, c.min_age, c.max_age, c.min_coverage, c.max_coverage,
-      c.senior_age, c.senior_max_coverage, c.age_bands, c.build_chart, c.source_checked_at, c.eapp_url,
+      c.senior_age, c.senior_max_coverage, c.age_bands, c.build_chart, c.rates, c.source_checked_at, c.eapp_url,
       c.tobacco, c.excluded_states, c.max_bmi, c.rules, c.notes, now,
     ],
   );
@@ -456,12 +536,12 @@ export async function updateCarrier(
     `update carriers
         set name = $2, plan = $3, underwriting = $4, products = $5, min_age = $6, max_age = $7,
             min_coverage = $8, max_coverage = $9, senior_age = $10, senior_max_coverage = $11,
-            age_bands = $12, build_chart = $13, source_checked_at = $14, eapp_url = $15,
-            tobacco = $16, excluded_states = $17, max_bmi = $18, rules = $19, notes = $20, updated_at = $21
-      where id = $1 and tenant_id = $22`,
+            age_bands = $12, build_chart = $13, rates = $14, source_checked_at = $15, eapp_url = $16,
+            tobacco = $17, excluded_states = $18, max_bmi = $19, rules = $20, notes = $21, updated_at = $22
+      where id = $1 and tenant_id = $23`,
     [
       id, c.name, c.plan, c.underwriting, c.products, c.min_age, c.max_age, c.min_coverage, c.max_coverage,
-      c.senior_age, c.senior_max_coverage, c.age_bands, c.build_chart, c.source_checked_at, c.eapp_url,
+      c.senior_age, c.senior_max_coverage, c.age_bands, c.build_chart, c.rates, c.source_checked_at, c.eapp_url,
       c.tobacco, c.excluded_states, c.max_bmi, c.rules, c.notes,
       new Date().toISOString(), tenantId,
     ],
@@ -587,6 +667,7 @@ export function matchCarriers(carriers: Carrier[], answers: QualifyAnswersInput)
       continue;
     }
     const score = guaranteed ? 75 : Math.max(50, 100 - watch.length * 8);
+    const rate = findRate(c, answers);
     ranked.push({
       match: {
         carrier_id: c.id,
@@ -598,21 +679,320 @@ export function matchCarriers(carriers: Carrier[], answers: QualifyAnswersInput)
         notes: c.notes,
         eapp_url: c.eapp_url,
         source_checked_at: c.source_checked_at,
+        monthly_premium: rate ? rate.monthly_premium : null,
+        best_value: false,
       },
       score,
       guaranteed,
     });
   }
 
-  ranked.sort((a, b) => b.score - a.score || Number(a.guaranteed) - Number(b.guaranteed) || a.match.name.localeCompare(b.match.name));
+  // Best value first: quoted carriers by lowest monthly premium, then fit and name.
+  // Carriers without a matching rate row come after quoted carriers, by fit.
+  ranked.sort((a, b) => {
+    const ap = a.match.monthly_premium;
+    const bp = b.match.monthly_premium;
+    if (ap != null && bp != null) return ap - bp || b.score - a.score || a.match.name.localeCompare(b.match.name);
+    if (ap != null) return -1;
+    if (bp != null) return 1;
+    return b.score - a.score || Number(a.guaranteed) - Number(b.guaranteed) || a.match.name.localeCompare(b.match.name);
+  });
   declined.sort((a, b) => a.name.localeCompare(b.name));
+  const matches = ranked.map((r) => r.match);
+  if (matches.length > 0 && matches[0].monthly_premium != null) matches[0].best_value = true;
 
   return {
-    matches: ranked.map((r) => r.match),
+    matches,
     declined,
     skipped,
     total: carriers.length,
   };
+}
+
+/**
+ * Find the best matching rate row for one client's answers.
+ * A row matches when the product, age range, gender, tobacco class and face amount fit.
+ * Rows marked "any" for gender or tobacco fit every answer. The lowest premium wins.
+ */
+export function findRate(carrier: Carrier, answers: QualifyAnswersInput): RateRow | null {
+  const coverage = answers.coverage;
+  if (coverage == null || coverage <= 0) return null;
+  const product = answers.product ?? '';
+  const gender = answers.gender ?? null;
+  const tobacco = answers.tobacco ?? null;
+  let best: RateRow | null = null;
+  for (const r of carrier.rates ?? []) {
+    if (!product || r.product !== product) continue;
+    if (answers.age < r.age_min || answers.age > r.age_max) continue;
+    if (r.face_amount !== coverage) continue;
+    if (r.gender !== 'any' && (!gender || r.gender !== gender)) continue;
+    if (r.tobacco !== 'any' && (!tobacco || r.tobacco !== tobacco)) continue;
+    if (!best || r.monthly_premium < best.monthly_premium) best = r;
+  }
+  return best;
+}
+
+// ---------- Shared condition helpers (Carrier Match and Coach Case review) ----------
+
+export const CONDITION_LABELS: Record<ConditionId, string> = {
+  high_bp: 'High blood pressure',
+  high_cholesterol: 'High cholesterol',
+  diabetes: 'Diabetes',
+  heart_disease: 'Heart disease or heart attack',
+  stroke: 'Stroke or TIA',
+  cancer: 'Cancer',
+  copd: 'COPD or emphysema',
+  asthma: 'Asthma',
+  kidney_disease: 'Kidney disease or dialysis',
+  liver_disease: 'Liver disease or hepatitis C',
+  depression: 'Depression or anxiety',
+  arthritis: 'Arthritis or chronic pain',
+  sleep_apnea: 'Sleep apnea',
+  thyroid: 'Thyroid disorder',
+  blood_clot: 'Blood clot disorder',
+  aneurysm: 'Aneurysm',
+  alzheimers: 'Alzheimer or dementia',
+  hiv: 'HIV or AIDS',
+  transplant: 'Organ transplant',
+  oxygen: 'Oxygen or wheelchair',
+  hospice: 'Hospice, nursing home or terminal illness',
+  amputation: 'Amputation',
+  huntington_als: "Huntington's, ALS or muscular dystrophy",
+  sickle_cell: 'Sickle cell anemia',
+  hospitalized: 'Hospital stay in last 12 months',
+  disability: 'Needs help with daily activities',
+  dui: 'DUI or DWI in last 5 years',
+  felony: 'Felony or probation in last 7 years',
+  declined: 'Declined or canceled by a carrier in last 2 years',
+};
+
+export function conditionLabel(id: string): string {
+  return CONDITION_LABELS[id as ConditionId] ?? id;
+}
+
+/** Plain-text reason for one match rule, in English (used in prompts and guide text). */
+export function reasonText(r: MatchReason): string {
+  if (r.code === 'condition') return r.condition ? conditionLabel(r.condition) : 'condition';
+  if (r.code === 'age') return `Issue ages ${r.min ?? 0} to ${r.max ?? 0}`;
+  if (r.code === 'state') return `Not offered in ${r.state ?? ''}`.trim();
+  if (r.code === 'tobacco') return 'Does not accept tobacco use';
+  if (r.code === 'coverage_min') return `Minimum coverage is $${(r.min ?? 0).toLocaleString('en-US')}`;
+  if (r.code === 'coverage_max') return `Maximum coverage is $${(r.max ?? 0).toLocaleString('en-US')}`;
+  if (r.code === 'build') {
+    if (r.unit === 'lb') return `Weight (${r.value ?? 0} lb) is over the guide limit of ${r.max ?? 0} lb`;
+    return `Build (BMI ${r.value ?? 0}) is over the guide limit of ${r.max ?? 0}`;
+  }
+  return r.code;
+}
+
+const CONDITION_KEYWORDS: [ConditionId, string[]][] = [
+  ['high_bp', ['high blood pressure', 'hypertension', 'blood pressure']],
+  ['high_cholesterol', ['high cholesterol', 'cholesterol']],
+  ['diabetes', ['diabetes', 'diabetic', 'type 1', 'type 2']],
+  ['heart_disease', ['heart disease', 'heart attack', 'heart failure', 'coronary', 'bypass', 'stent', 'cardiomyopathy', 'atrial fibrillation', 'afib']],
+  ['stroke', ['stroke', 'tia', 'transient ischemic']],
+  ['cancer', ['cancer', 'carcinoma', 'lymphoma', 'leukemia', 'melanoma']],
+  ['copd', ['copd', 'emphysema', 'chronic bronchitis']],
+  ['asthma', ['asthma']],
+  ['kidney_disease', ['kidney disease', 'kidney failure', 'renal', 'dialysis']],
+  ['liver_disease', ['liver disease', 'cirrhosis', 'hepatitis']],
+  ['depression', ['depression', 'anxiety', 'bipolar']],
+  ['arthritis', ['arthritis', 'chronic pain', 'rheumatoid']],
+  ['sleep_apnea', ['sleep apnea', 'apnea', 'cpap']],
+  ['thyroid', ['thyroid', 'hypothyroid', 'hyperthyroid', 'graves']],
+  ['blood_clot', ['blood clot', 'dvt', 'pulmonary embolism', 'deep vein']],
+  ['aneurysm', ['aneurysm']],
+  ['alzheimers', ['alzheimer', 'dementia', 'memory loss']],
+  ['hiv', ['hiv', 'aids']],
+  ['transplant', ['transplant']],
+  ['oxygen', ['oxygen', 'wheelchair', 'oxygen tank']],
+  ['hospice', ['hospice', 'nursing home', 'terminal illness']],
+  ['amputation', ['amputation', 'amputee']],
+  ['huntington_als', ['huntington', 'als', 'muscular dystrophy', 'lou gehrig']],
+  ['sickle_cell', ['sickle cell']],
+  ['hospitalized', ['hospitalized', 'hospital stay', 'hospitalization', 'in the hospital']],
+  ['disability', ['disability', 'needs help with daily', 'unable to care for self']],
+  ['dui', ['dui', 'dwi', 'drunk driving']],
+  ['felony', ['felony', 'probation', 'prison']],
+  ['declined', ['declined', 'turned down', 'canceled by a carrier']],
+];
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasPhrase(text: string, phrase: string): boolean {
+  return new RegExp(`(^|[^a-z0-9])${escapeRegex(phrase)}([^a-z0-9]|$)`, 'i').test(text);
+}
+
+/** Read condition IDs from free text (case notes, health conditions). */
+export function conditionsFromText(text: string | null | undefined): ConditionId[] {
+  const raw = (text ?? '').trim();
+  if (!raw) return [];
+  const out: ConditionId[] = [];
+  for (const [id, words] of CONDITION_KEYWORDS) {
+    if (out.includes(id)) continue;
+    if (words.some((w) => hasPhrase(raw, w))) out.push(id);
+  }
+  return out;
+}
+
+// ---------- Medication search linked to conditions ----------
+
+export interface MedicationEntry {
+  name: string;
+  brand?: string;
+  condition: ConditionId;
+}
+
+// Common medications seen in final expense and simplified issue underwriting.
+// The link is a prompt to ask the client, not a diagnosis. Confirm every condition.
+export const MEDICATIONS: MedicationEntry[] = [
+  // Diabetes
+  { name: 'Metformin', brand: 'Glucophage', condition: 'diabetes' },
+  { name: 'Insulin glargine', brand: 'Lantus', condition: 'diabetes' },
+  { name: 'Insulin lispro', brand: 'Humalog', condition: 'diabetes' },
+  { name: 'Glipizide', brand: 'Glucotrol', condition: 'diabetes' },
+  { name: 'Glyburide', brand: 'Diabeta', condition: 'diabetes' },
+  { name: 'Glimepiride', brand: 'Amaryl', condition: 'diabetes' },
+  { name: 'Sitagliptin', brand: 'Januvia', condition: 'diabetes' },
+  { name: 'Empagliflozin', brand: 'Jardiance', condition: 'diabetes' },
+  { name: 'Dapagliflozin', brand: 'Farxiga', condition: 'diabetes' },
+  { name: 'Semaglutide', brand: 'Ozempic', condition: 'diabetes' },
+  { name: 'Dulaglutide', brand: 'Trulicity', condition: 'diabetes' },
+  { name: 'Pioglitazone', brand: 'Actos', condition: 'diabetes' },
+  // High blood pressure
+  { name: 'Lisinopril', brand: 'Prinivil', condition: 'high_bp' },
+  { name: 'Amlodipine', brand: 'Norvasc', condition: 'high_bp' },
+  { name: 'Losartan', brand: 'Cozaar', condition: 'high_bp' },
+  { name: 'Valsartan', brand: 'Diovan', condition: 'high_bp' },
+  { name: 'Olmesartan', brand: 'Benicar', condition: 'high_bp' },
+  { name: 'Metoprolol', brand: 'Lopressor', condition: 'high_bp' },
+  { name: 'Atenolol', brand: 'Tenormin', condition: 'high_bp' },
+  { name: 'Propranolol', brand: 'Inderal', condition: 'high_bp' },
+  { name: 'Hydrochlorothiazide', brand: 'Microzide', condition: 'high_bp' },
+  { name: 'Enalapril', brand: 'Vasotec', condition: 'high_bp' },
+  { name: 'Ramipril', brand: 'Altace', condition: 'high_bp' },
+  { name: 'Clonidine', brand: 'Catapres', condition: 'high_bp' },
+  { name: 'Carvedilol', brand: 'Coreg', condition: 'heart_disease' },
+  // High cholesterol
+  { name: 'Atorvastatin', brand: 'Lipitor', condition: 'high_cholesterol' },
+  { name: 'Simvastatin', brand: 'Zocor', condition: 'high_cholesterol' },
+  { name: 'Rosuvastatin', brand: 'Crestor', condition: 'high_cholesterol' },
+  { name: 'Pravastatin', brand: 'Pravachol', condition: 'high_cholesterol' },
+  { name: 'Lovastatin', brand: 'Mevacor', condition: 'high_cholesterol' },
+  { name: 'Ezetimibe', brand: 'Zetia', condition: 'high_cholesterol' },
+  // Heart disease
+  { name: 'Nitroglycerin', brand: 'Nitrostat', condition: 'heart_disease' },
+  { name: 'Furosemide', brand: 'Lasix', condition: 'heart_disease' },
+  { name: 'Spironolactone', brand: 'Aldactone', condition: 'heart_disease' },
+  { name: 'Digoxin', brand: 'Lanoxin', condition: 'heart_disease' },
+  { name: 'Isosorbide', brand: 'Isordil', condition: 'heart_disease' },
+  { name: 'Entresto', brand: 'Sacubitril valsartan', condition: 'heart_disease' },
+  { name: 'Ticagrelor', brand: 'Brilinta', condition: 'heart_disease' },
+  // Blood clots
+  { name: 'Warfarin', brand: 'Coumadin', condition: 'blood_clot' },
+  { name: 'Apixaban', brand: 'Eliquis', condition: 'blood_clot' },
+  { name: 'Rivaroxaban', brand: 'Xarelto', condition: 'blood_clot' },
+  { name: 'Clopidogrel', brand: 'Plavix', condition: 'blood_clot' },
+  { name: 'Dabigatran', brand: 'Pradaxa', condition: 'blood_clot' },
+  { name: 'Enoxaparin', brand: 'Lovenox', condition: 'blood_clot' },
+  // Asthma
+  { name: 'Albuterol', brand: 'Ventolin', condition: 'asthma' },
+  { name: 'Fluticasone', brand: 'Flovent', condition: 'asthma' },
+  { name: 'Montelukast', brand: 'Singulair', condition: 'asthma' },
+  { name: 'Budesonide', brand: 'Pulmicort', condition: 'asthma' },
+  { name: 'Budesonide formoterol', brand: 'Symbicort', condition: 'asthma' },
+  { name: 'Fluticasone salmeterol', brand: 'Advair', condition: 'asthma' },
+  // COPD
+  { name: 'Tiotropium', brand: 'Spiriva', condition: 'copd' },
+  { name: 'Ipratropium', brand: 'Atrovent', condition: 'copd' },
+  { name: 'Umeclidinium', brand: 'Incruse', condition: 'copd' },
+  { name: 'Roflumilast', brand: 'Daliresp', condition: 'copd' },
+  // Depression or anxiety
+  { name: 'Sertraline', brand: 'Zoloft', condition: 'depression' },
+  { name: 'Fluoxetine', brand: 'Prozac', condition: 'depression' },
+  { name: 'Citalopram', brand: 'Celexa', condition: 'depression' },
+  { name: 'Escitalopram', brand: 'Lexapro', condition: 'depression' },
+  { name: 'Paroxetine', brand: 'Paxil', condition: 'depression' },
+  { name: 'Venlafaxine', brand: 'Effexor', condition: 'depression' },
+  { name: 'Duloxetine', brand: 'Cymbalta', condition: 'depression' },
+  { name: 'Bupropion', brand: 'Wellbutrin', condition: 'depression' },
+  { name: 'Mirtazapine', brand: 'Remeron', condition: 'depression' },
+  { name: 'Trazodone', brand: 'Desyrel', condition: 'depression' },
+  { name: 'Alprazolam', brand: 'Xanax', condition: 'depression' },
+  { name: 'Clonazepam', brand: 'Klonopin', condition: 'depression' },
+  { name: 'Lorazepam', brand: 'Ativan', condition: 'depression' },
+  // Thyroid
+  { name: 'Levothyroxine', brand: 'Synthroid', condition: 'thyroid' },
+  { name: 'Liothyronine', brand: 'Cytomel', condition: 'thyroid' },
+  { name: 'Methimazole', brand: 'Tapazole', condition: 'thyroid' },
+  // Arthritis or chronic pain
+  { name: 'Meloxicam', brand: 'Mobic', condition: 'arthritis' },
+  { name: 'Celecoxib', brand: 'Celebrex', condition: 'arthritis' },
+  { name: 'Naproxen', brand: 'Naprosyn', condition: 'arthritis' },
+  { name: 'Methotrexate', brand: 'Rheumatrex', condition: 'arthritis' },
+  { name: 'Hydroxychloroquine', brand: 'Plaquenil', condition: 'arthritis' },
+  { name: 'Gabapentin', brand: 'Neurontin', condition: 'arthritis' },
+  { name: 'Pregabalin', brand: 'Lyrica', condition: 'arthritis' },
+  { name: 'Tramadol', brand: 'Ultram', condition: 'arthritis' },
+  // Alzheimer or dementia
+  { name: 'Donepezil', brand: 'Aricept', condition: 'alzheimers' },
+  { name: 'Memantine', brand: 'Namenda', condition: 'alzheimers' },
+  { name: 'Rivastigmine', brand: 'Exelon', condition: 'alzheimers' },
+  { name: 'Galantamine', brand: 'Razadyne', condition: 'alzheimers' },
+  // Sleep apnea
+  { name: 'CPAP', condition: 'sleep_apnea' },
+  // Cancer
+  { name: 'Tamoxifen', brand: 'Nolvadex', condition: 'cancer' },
+  { name: 'Anastrozole', brand: 'Arimidex', condition: 'cancer' },
+  { name: 'Letrozole', brand: 'Femara', condition: 'cancer' },
+  // Kidney disease
+  { name: 'Epoetin', brand: 'Epogen', condition: 'kidney_disease' },
+  { name: 'Sevelamer', brand: 'Renagel', condition: 'kidney_disease' },
+  // Liver disease
+  { name: 'Lactulose', brand: 'Enulose', condition: 'liver_disease' },
+  { name: 'Rifaximin', brand: 'Xifaxan', condition: 'liver_disease' },
+  // Stroke
+  { name: 'Dipyridamole', brand: 'Persantine', condition: 'stroke' },
+  // Sickle cell
+  { name: 'Hydroxyurea', brand: 'Droxia', condition: 'sickle_cell' },
+  // HIV
+  { name: 'Biktarvy', brand: 'bictegravir', condition: 'hiv' },
+  { name: 'Truvada', brand: 'emtricitabine tenofovir', condition: 'hiv' },
+  { name: 'Atripla', brand: 'efavirenz', condition: 'hiv' },
+];
+
+export interface MedicationMatch {
+  name: string;
+  brand: string | null;
+  condition: ConditionId;
+}
+
+/** Search the medication list by drug name or brand name. Needs at least 2 letters. */
+export function searchMedications(query: string): MedicationMatch[] {
+  const q = query.trim().toLowerCase();
+  if (q.length < 2) return [];
+  const out: MedicationMatch[] = [];
+  for (const m of MEDICATIONS) {
+    const hay = `${m.name} ${m.brand ?? ''}`.toLowerCase();
+    if (!hay.includes(q)) continue;
+    out.push({ name: m.name, brand: m.brand ?? null, condition: m.condition });
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+/** Condition IDs linked to medications named in free text (e.g. a medication list). */
+export function conditionsFromMedications(text: string | null | undefined): ConditionId[] {
+  const raw = (text ?? '').trim();
+  if (!raw) return [];
+  const out: ConditionId[] = [];
+  for (const m of MEDICATIONS) {
+    if (out.includes(m.condition)) continue;
+    if (hasPhrase(raw, m.name) || (m.brand && hasPhrase(raw, m.brand))) out.push(m.condition);
+  }
+  return out;
 }
 
 export async function matchForTenant(client: Db, tenantId: string, answers: QualifyAnswersInput): Promise<MatchResult> {

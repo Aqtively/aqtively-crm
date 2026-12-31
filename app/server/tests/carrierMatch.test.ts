@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app.js';
 import { client, db, closeDb } from '../src/db.js';
 import { dropAll, runMigrations } from '../src/migrate.js';
 import { hashPassword } from '../src/auth.js';
-import { bmiFor, matchCarriers, type Carrier } from '../src/carrierMatch.js';
+import { bmiFor, conditionsFromMedications, conditionsFromText, matchCarriers, searchMedications, type Carrier } from '../src/carrierMatch.js';
 import type { QualifyAnswersInput } from '../src/schemas.js';
 
 const TENANT_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -59,7 +59,7 @@ function carrier(over: Partial<Carrier>): Carrier {
   return {
     id: uuid(), name: 'Test Carrier', plan: 'Plan', underwriting: 'simplified', products: ['final_expense'],
     min_age: 45, max_age: 85, min_coverage: 2000, max_coverage: 50000, senior_age: null, senior_max_coverage: null,
-    age_bands: [], build_chart: [], source_checked_at: null, eapp_url: null,
+    age_bands: [], build_chart: [], rates: [], source_checked_at: null, eapp_url: null,
     tobacco: 'accepted', excluded_states: [], max_bmi: null, rules: {}, notes: null,
     created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z', ...over,
   };
@@ -175,6 +175,50 @@ describe('carrier match logic', () => {
     const gi = carrier({ name: 'GI Chart Co', underwriting: 'guaranteed', max_bmi: 30, build_chart: [{ height_in: 70, max_weight: 100 }] });
     const giResult = matchCarriers([gi], { ...BASE_ANSWERS, height_ft: 5, height_in: 10, weight: 400 });
     expect(giResult.matches[0]).toMatchObject({ fit: 'strong', watch_outs: [] });
+  });
+
+  it('quotes the matching rate row and sorts matches by best value', () => {
+    const pricey = carrier({
+      name: 'Pricey Co',
+      rates: [{ product: 'final_expense', age_min: 50, age_max: 70, gender: 'any', tobacco: 'no', face_amount: 15000, monthly_premium: 92.5 }],
+    });
+    const cheap = carrier({
+      name: 'Cheap Co',
+      rates: [{ product: 'final_expense', age_min: 50, age_max: 70, gender: 'female', tobacco: 'any', face_amount: 15000, monthly_premium: 61.2 }],
+    });
+    const noRate = carrier({ name: 'No Rate Co' });
+    const guaranteed = carrier({ name: 'GI Co', underwriting: 'guaranteed' });
+    const r = matchCarriers([noRate, pricey, guaranteed, cheap], {
+      ...BASE_ANSWERS, age: 60, gender: 'female', tobacco: 'no', product: 'final_expense', coverage: 15000,
+    });
+    expect(r.matches.map((m) => m.name)).toEqual(['Cheap Co', 'Pricey Co', 'No Rate Co', 'GI Co']);
+    expect(r.matches[0]).toMatchObject({ monthly_premium: 61.2, best_value: true, fit: 'strong' });
+    expect(r.matches[1]).toMatchObject({ monthly_premium: 92.5, best_value: false });
+    expect(r.matches[2]).toMatchObject({ monthly_premium: null, best_value: false });
+
+    // A row for men does not quote a woman; a row for another face amount does not quote $15,000.
+    const menOnly = carrier({
+      name: 'Men Co',
+      rates: [{ product: 'final_expense', age_min: 50, age_max: 70, gender: 'male', tobacco: 'any', face_amount: 15000, monthly_premium: 70 }],
+    });
+    const wrongFace = carrier({
+      name: 'Face Co',
+      rates: [{ product: 'final_expense', age_min: 50, age_max: 70, gender: 'any', tobacco: 'any', face_amount: 25000, monthly_premium: 70 }],
+    });
+    const q = matchCarriers([menOnly, wrongFace], { ...BASE_ANSWERS, gender: 'female', coverage: 15000 });
+    expect(q.matches.every((m) => m.monthly_premium === null)).toBe(true);
+
+    // Unknown tobacco: a row that names a tobacco class does not quote, an "any" row does.
+    const tob = matchCarriers([pricey], { ...BASE_ANSWERS, tobacco: null });
+    expect(tob.matches[0].monthly_premium).toBeNull();
+  });
+
+  it('links medications to conditions', () => {
+    expect(searchMedications('metf')).toEqual([{ name: 'Metformin', brand: 'Glucophage', condition: 'diabetes' }]);
+    expect(searchMedications('eliquis')).toEqual([{ name: 'Apixaban', brand: 'Eliquis', condition: 'blood_clot' }]);
+    expect(searchMedications('a')).toEqual([]);
+    expect(conditionsFromText('Type 2 diabetes and high blood pressure')).toEqual(['high_bp', 'diabetes']);
+    expect(conditionsFromMedications('metformin 500mg and lisinopril')).toEqual(['diabetes', 'high_bp']);
   });
 });
 
@@ -369,5 +413,96 @@ describe('carrier guide API and saved qualification', () => {
     // Deleted lead returns 404.
     await app.inject({ method: 'DELETE', url: `/api/leads/${leadId}`, headers: { cookie: ownerCookie } });
     expect((await app.inject({ method: 'PUT', url: `/api/leads/${leadId}/chosen-carrier`, headers: { cookie: agentCookie }, payload: { carrier_id: null } })).statusCode).toBe(404);
+  });
+
+  it('saves and validates rate rows, searches medications, and shares the guide with the Coach Case review', async () => {
+    // Medication search linked to conditions.
+    const med = await app.inject({ method: 'GET', url: '/api/carriers/medications?q=metf', headers: { cookie: agentCookie } });
+    expect(med.statusCode).toBe(200);
+    expect(med.json().medications).toEqual([{ name: 'Metformin', brand: 'Glucophage', condition: 'diabetes' }]);
+    const bp = await app.inject({ method: 'GET', url: '/api/carriers/medications?q=lisi', headers: { cookie: agentCookie } });
+    expect(bp.json().medications[0]).toMatchObject({ name: 'Lisinopril', condition: 'high_bp' });
+    expect((await app.inject({ method: 'GET', url: '/api/carriers/medications?q=a', headers: { cookie: agentCookie } })).json().medications).toEqual([]);
+    expect((await app.inject({ method: 'GET', url: '/api/carriers/medications?q=metformin' })).statusCode).toBe(401);
+
+    // Seed the starter guide first, then the owner adds a carrier with one rate row.
+    expect((await app.inject({ method: 'GET', url: '/api/carriers', headers: { cookie: agentCookie } })).statusCode).toBe(200);
+    const ratePayload = {
+      name: 'Rate Co', plan: 'FE Level', underwriting: 'simplified', products: ['final_expense'],
+      min_age: 45, max_age: 85, min_coverage: 2000, max_coverage: 50000, tobacco: 'accepted',
+      excluded_states: [], rules: {}, notes: null, source_checked_at: '2026-12-31', eapp_url: 'https://example.com/apply',
+      rates: [{ product: 'final_expense', age_min: 50, age_max: 70, gender: 'any', tobacco: 'no', face_amount: 15000, monthly_premium: 58.25 }],
+    };
+    expect((await app.inject({ method: 'POST', url: '/api/carriers', headers: { cookie: agentCookie }, payload: ratePayload })).statusCode).toBe(403);
+    const added = await app.inject({ method: 'POST', url: '/api/carriers', headers: { cookie: ownerCookie }, payload: ratePayload });
+    expect(added.statusCode, JSON.stringify(added.json())).toBe(201);
+    expect(added.json().carrier.rates).toEqual([
+      { product: 'final_expense', age_min: 50, age_max: 70, gender: 'any', tobacco: 'no', face_amount: 15000, monthly_premium: 58.25 },
+    ]);
+
+    // Bad rate rows are rejected.
+    for (const bad of [
+      { rates: [{ ...ratePayload.rates[0], monthly_premium: 0 }] },
+      { rates: [{ ...ratePayload.rates[0], age_min: 70, age_max: 60 }] },
+      { rates: [{ ...ratePayload.rates[0], face_amount: -100 }] },
+      { rates: [{ ...ratePayload.rates[0], product: 'bogus' }] },
+    ]) {
+      const res = await app.inject({ method: 'POST', url: '/api/carriers', headers: { cookie: ownerCookie }, payload: { ...ratePayload, ...bad, name: 'Bad Rate Co' } });
+      expect(res.statusCode, JSON.stringify(bad)).toBe(422);
+    }
+
+    // The match shows the rate as best value, before the carriers that have no rate.
+    const match = await app.inject({ method: 'POST', url: '/api/carriers/match', headers: { cookie: agentCookie }, payload: BASE_ANSWERS });
+    expect(match.statusCode).toBe(200);
+    const matches = match.json().result.matches as { name: string; monthly_premium: number | null; best_value: boolean; fit: string }[];
+    expect(matches[0]).toMatchObject({ name: 'Rate Co', monthly_premium: 58.25, best_value: true, fit: 'strong' });
+    expect(matches[1]).toMatchObject({ monthly_premium: null, best_value: false });
+
+    // The Coach Case review reads the same guide: same carriers, fit and premium.
+    process.env.AI_API_KEY = 'test-key';
+    let sentBody: { messages: { role: string; content: string }[] } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        sentBody = JSON.parse(String(init?.body));
+        return new Response(
+          JSON.stringify({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  summary: '60-year-old in Florida who takes metformin.',
+                  product_fit: 'Final expense fits the funeral cost goal.',
+                  carrier_options: [{ carrier: 'Made Up Co', fit: 'strong', why: 'Invented.', watch_out: 'None.' }],
+                  health_notes: [], missing_info: [], next_steps: [], compliance_notes: [],
+                }),
+              },
+            }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }),
+    );
+    const caseRes = await app.inject({
+      method: 'POST', url: '/api/ai/case', headers: { cookie: agentCookie },
+      payload: {
+        age: 60, state: 'FL', tobacco: 'no', product_type: 'final_expense', coverage_amount: '$15,000',
+        medications: 'metformin 500mg',
+      },
+    });
+    expect(caseRes.statusCode, JSON.stringify(caseRes.json())).toBe(200);
+    const body = caseRes.json();
+    expect(body.guide_total).toBe(7);
+    expect(body.guide_conditions).toEqual(['Diabetes']);
+    expect(body.carrier_options).toHaveLength(4);
+    expect(body.carrier_options.map((c: { carrier: string }) => c.carrier)).toEqual(matches.slice(0, 4).map((m) => m.name));
+    expect(body.carrier_options[0]).toMatchObject({
+      carrier: 'Rate Co', fit: 'strong', monthly_premium: 58.25, best_value: true, plan: 'FE Level', eapp_url: 'https://example.com/apply',
+    });
+    expect(body.carrier_options.map((c: { carrier: string }) => c.carrier)).not.toContain('Made Up Co');
+    const system = sentBody!.messages[0].content;
+    expect(system).toContain('CARRIER GUIDE MATCH');
+    expect(system).toContain('Rate Co');
+    expect(system).toContain('monthly premium $58.25');
+    vi.unstubAllGlobals();
   });
 });
