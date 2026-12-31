@@ -270,7 +270,8 @@ describe('JDI ringless voicemail and text queue', () => {
     const status = await getStatus();
     expect(status.connected).toBe(false);
     expect(status.auth_error).toContain('approve this server IP (51.81.166.85)');
-    expect(status.auth_error).toContain('JDI_EMAIL');
+    expect(status.auth_error).toContain('JDI portal');
+    expect(status.auth_error).not.toContain('JDI_EMAIL');
 
     const lead = await createLead('Fail');
     const res = await app.inject({

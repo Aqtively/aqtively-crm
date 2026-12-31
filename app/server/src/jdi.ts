@@ -77,10 +77,10 @@ function friendlyJdiError(code: string | undefined, message: string | undefined)
   const c = String(code || '');
   if (c === 'SOURCE_PENDING_APPROVAL' || msg.includes('SOURCE_PENDING_APPROVAL')) {
     const ipMatch = msg.match(/IP \(([^)]+)\)/);
-    return `JDI needs you to approve this server IP${ipMatch ? ` (${ipMatch[1]})` : ''} in the JDI portal. Or save the email of your JDI account as JDI_EMAIL so the CRM can use JDI login without IP approval.`;
+    return `JDI needs you to approve this server IP${ipMatch ? ` (${ipMatch[1]})` : ''} in the JDI portal. Open Ringless (JDI) again after you approve it. If the server IP changes, approve the new IP or turn off the API IP restriction in JDI.`;
   }
   if (msg.includes('Invalid API token or email')) {
-    return 'JDI login failed. Check that JDI_EMAIL is the email on your JDI account, or approve the server IP in the JDI portal for token access.';
+    return 'JDI login failed. Check that JDI_EMAIL is the email on your JDI account.';
   }
   if (c === 'UNAUTHORIZED' || c === 'Unauthorized') return 'JDI did not accept the API token. Check JDI_API_TOKEN and JDI_EMAIL.';
   return msg.slice(0, 300) || `JDI request failed${c ? ` (${c})` : ''}.`;
