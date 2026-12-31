@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
+  ApiError,
   api,
   type DashboardResponse,
   type LeadContactPayload,
@@ -885,7 +886,7 @@ function LeadRecord({
 
   // Stage and next step
   const [stageBusy, setStageBusy] = useState(false);
-  const [stageError, setStageError] = useState(false);
+  const [stageError, setStageError] = useState<string | null>(null);
   const [notBusy, setNotBusy] = useState(false);
   const [notError, setNotError] = useState(false);
   const [editingNext, setEditingNext] = useState(false);
@@ -1040,7 +1041,7 @@ function LeadRecord({
     setDeleteOpen(false);
     setExpanded(null);
     setQualifyOpen(false);
-    setStageError(false);
+    setStageError(null);
   }, [leadId]);
 
   // Escape closes the expanded card.
@@ -1079,13 +1080,13 @@ function LeadRecord({
   async function changeStage(status: string) {
     if (!detail?.lead || status === detail.lead.status) return;
     setStageBusy(true);
-    setStageError(false);
+    setStageError(null);
     try {
       await api.updateLead(leadId, { status });
       setLocalRefresh((r) => r + 1);
       onChanged();
-    } catch {
-      setStageError(true);
+    } catch (e) {
+      setStageError(e instanceof ApiError && e.code === 'certification_required' ? 'cert' : 'error');
     } finally {
       setStageBusy(false);
     }
@@ -1295,13 +1296,23 @@ function LeadRecord({
                     <option key={s} value={s}>{t(`stage.${s}`)}</option>
                   ))}
                 </select>
-                {stageError && <span className="err">{t('record.stageError')}</span>}
                 <span className="score">
                   <span className="sdot" style={{ background: scoreColor(lead.score) }} />
                   {lead.score}
                 </span>
               </div>
             </div>
+            {stageError && (
+              <div className="form-error" style={{ margin: '8px 0 0' }}>
+                {stageError === 'cert' ? t('gate.blockedLead') : t('record.stageError')}
+                {stageError === 'cert' && (
+                  <>
+                    {' '}
+                    <a href="#/coach?tab=progress" style={{ fontWeight: 700 }}>{t('gate.openCoach')}</a>
+                  </>
+                )}
+              </div>
+            )}
             <div className="actions">
               <button type="button" className="btn amber" disabled title={t('detail.phase2Title')}>{t('detail.call')}</button>
               <a className="btn" href={`#/live?lead=${encodeURIComponent(lead.id)}`}>{t('live.hints')}</a>
@@ -1321,6 +1332,22 @@ function LeadRecord({
               </button>
               <button type="button" className="btn primary" onClick={() => setQualifyOpen(true)}>{t('qualify.title')}</button>
             </div>
+            {detail?.certificate_gate?.applies && (
+              <div className="gate-note">
+                <b>{t('gate.leadTitle')}</b>
+                <span>
+                  {t('gate.leadBody', {
+                    skills: detail.certificate_gate.missing
+                      .map((s) => {
+                        const label = t(`coach.skill.${s}`);
+                        return label.startsWith('coach.skill.') ? s : label;
+                      })
+                      .join(', '),
+                  })}
+                </span>
+                <a href="#/coach?tab=progress">{t('gate.openCoach')}</a>
+              </div>
+            )}
             {notError && <span className="err">{t('detail.notInterestedError')}</span>}
           </div>
 

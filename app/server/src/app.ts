@@ -19,6 +19,7 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
   leadIdsSchema, leadLanguageBulkSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, chosenCarrierSchema, dialPhoneSchema, dialCallSchema,
   teamCreateSchema, teamUpdateSchema, calendarEventCreateSchema, calendarEventUpdateSchema,
+  coachTaskCreateSchema, coachTaskUpdateSchema, coachGateSchema,
   jdiSettingsSchema, jdiSendSchema, jdiAudioUploadSchema, jdiTtsSchema, jdiSendActionSchema } from './schemas.js';
 import {
   actOnJdiSend, createJdiSends, generateJdiTts, getJdiStatus, processDueJdiSends, syncJdiMissedTriggers,
@@ -60,8 +61,8 @@ import { agentReply, getConversation, listConversations, startChat, visitorMessa
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
 import {
-  aiStatus, assistantAsk, caseReview, coachGenerateScenario, coachLineFeedback, coachPlan, coachProgress, coachReply, coachSessionDetail, coachTeam, coachTeamMember, deleteCoachScenario,
-  latestCoachPlan, listCoachCertifications, listCoachScenarios, liveSuggest, saveCoachScenario, scoreCall, studioScript, studyAnswer, suggestReply,
+  aiStatus, assistantAsk, assertCertificateGate, caseReview, coachGateForLead, coachGateStatus, coachGenerateScenario, coachLineFeedback, coachPlan, coachProgress, coachReply, coachScorecards, coachSessionDetail, coachTeam, coachTeamMember, createCoachTask, deleteCoachScenario, deleteCoachTask,
+  latestCoachPlan, listCoachCertifications, listCoachScenarios, listCoachTasks, liveSuggest, saveCoachScenario, scoreCall, setCoachGate, studioScript, studyAnswer, suggestReply, updateCoachTask,
 } from './ai.js';
 import { addDocument, deleteDocument, listDocuments } from './knowledge.js';
 import {
@@ -1220,6 +1221,85 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
+  // ---------- Team accountability: coaching tasks, weekly scorecards, certificate gate ----------
+  app.get('/api/coach/tasks', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const q = req.query as { all?: string };
+    const wantAll = q.all === '1' || q.all === 'true';
+    if (wantAll && !isAdminRole(user.role)) return reply.code(403).send({ error: 'forbidden' });
+    const tasks = await withTenant(config.tenantId, (c) =>
+      listCoachTasks(c, config.tenantId, wantAll ? {} : { assignedTo: user.id }),
+    );
+    return tasks;
+  });
+
+  app.post('/api/coach/tasks', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = coachTaskCreateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const task = await withTenant(config.tenantId, (c) => createCoachTask(c, config.tenantId, user.id, parsed.data, req.ip));
+      return reply.code(201).send({ task });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.patch('/api/coach/tasks/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = coachTaskUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const task = await withTenant(config.tenantId, (c) =>
+        updateCoachTask(c, config.tenantId, { id: user.id, role: user.role }, id, parsed.data, req.ip),
+      );
+      return { task };
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.delete('/api/coach/tasks/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteCoachTask(c, config.tenantId, user.id, id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.get('/api/coach/scorecards', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    return await withTenant(config.tenantId, (c) => coachScorecards(c, config.tenantId));
+  });
+
+  app.get('/api/coach/gate', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return await withTenant(config.tenantId, (c) => coachGateStatus(c, config.tenantId, user.id, user.role));
+  });
+
+  app.put('/api/coach/gate', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = coachGateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    const settings = await withTenant(config.tenantId, (c) => setCoachGate(c, config.tenantId, user.id, parsed.data, req.ip));
+    return { settings };
+  });
+
   // ---------- AI Coach Studio: scenario builder, saved scenarios, line coach and plan ----------
   app.post('/api/coach/scenarios/generate', async (req, reply) => {
     const user = await requireUser(req, reply);
@@ -1865,7 +1945,13 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     const detail = await withTenant(config.tenantId, (c) => getLeadDetail(c, id, config.tenantId));
     if (!detail) return reply.code(404).send({ error: 'not_found' });
-    return detail;
+    const lead = (detail as { lead?: { product_interest?: string | null } }).lead;
+    const certificate_gate = lead
+      ? await withTenant(config.tenantId, (c) =>
+          coachGateForLead(c, config.tenantId, user.id, user.role, lead.product_interest ?? null),
+        )
+      : { applies: false, missing: [] };
+    return { ...(detail as Record<string, unknown>), certificate_gate };
   });
 
   // Move a lead to a new stage and/or set its next step.
@@ -1877,9 +1963,14 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = leadUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => updateLead(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      return await withTenant(config.tenantId, async (c) => {
+        if (parsed.data.status) {
+          await assertCertificateGate(c, config.tenantId, { id: user.id, role: user.role }, id, parsed.data.status);
+        }
+        return updateLead(c, config.tenantId, id, parsed.data, user.id, req.ip);
+      });
     } catch (e) {
-      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
   });

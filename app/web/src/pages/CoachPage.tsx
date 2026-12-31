@@ -6,12 +6,15 @@ import {
   type CallScore,
   type CaseReview,
   type CoachCertification,
+  type CoachGateStatus,
   type CoachLineFeedback,
   type CoachPersona,
   type CoachPlan,
   type CoachProgress,
   type CoachScenarioPreset,
+  type CoachScorecards,
   type CoachSessionDetail,
+  type CoachTask,
   type CoachTeamDetail,
   type CoachTeamMember,
   type KbDocument,
@@ -148,6 +151,22 @@ function scoreColor(n: number): string {
 
 function skillLabel(key: string, t: (k: string) => string): string {
   return (SKILL_KEYS as readonly string[]).includes(key) ? t(`coach.skill.${key}`) : key;
+}
+
+function formatDueDate(iso: string | null): string {
+  return iso ? String(iso).slice(0, 10) : '—';
+}
+
+function taskStatusLabel(task: CoachTask, t: (k: string) => string): string {
+  if (task.status === 'done') return t('tasks.status.done');
+  if (task.status === 'dismissed') return t('tasks.status.dismissed');
+  return task.overdue ? t('tasks.status.overdue') : t('tasks.status.open');
+}
+
+function taskStatusClass(task: CoachTask): string {
+  if (task.status === 'done') return 'good';
+  if (task.status === 'open' && !task.overdue) return 'mid';
+  return 'low';
 }
 
 interface DeliveryStats {
@@ -478,6 +497,34 @@ function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (sce
           </div>
         )}
       </div>
+
+      {data.week && (
+        <>
+          <div className="section-title">{t('week.title')}</div>
+          <div className="statgrid" style={{ marginBottom: 14 }}>
+            <div className="statbox"><span className="helper">{t('week.sessions')}</span><b>{data.week.sessions}</b></div>
+            <div className="statbox">
+              <span className="helper">{t('week.avg')}</span>
+              <b>
+                {data.week.avg_score ?? '—'}
+                {data.week.avg_delta !== null && data.week.avg_delta !== 0 && (
+                  <small className={data.week.avg_delta > 0 ? 'delta up' : 'delta down'}>
+                    {' '}{data.week.avg_delta > 0 ? '+' : ''}{data.week.avg_delta}
+                  </small>
+                )}
+              </b>
+            </div>
+            <div className="statbox"><span className="helper">{t('week.certs')}</span><b>{data.week.certifications_earned}</b></div>
+            <div className="statbox">
+              <span className="helper">{t('week.tasks')}</span>
+              <b>
+                {data.week.tasks_open}
+                {data.week.tasks_overdue > 0 && <small className="delta down"> {t('week.overdueN', { n: data.week.tasks_overdue })}</small>}
+              </b>
+            </div>
+          </div>
+        </>
+      )}
 
       {totals.sessions === 0 ? (
         <p className="helper">{t('progress.empty')}</p>
@@ -1296,19 +1343,166 @@ function KnowledgePanel() {
   );
 }
 
+function TasksPanel({ onPractice }: { onPractice: (scenario: string) => void }) {
+  const { t } = useI18n();
+  const [tasks, setTasks] = useState<CoachTask[] | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [showClosed, setShowClosed] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setTasks((await api.coachTasks()).tasks);
+      setError(false);
+    } catch {
+      setError(true);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function setStatus(task: CoachTask, status: 'open' | 'done') {
+    if (busyId) return;
+    setBusyId(task.id);
+    try {
+      await api.updateCoachTask(task.id, { status });
+      await load();
+    } catch {
+      setError(true);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  if (loading && !tasks) return <div className="panelpad"><p className="helper">{t('common.loading')}</p></div>;
+  if (!tasks) return <div className="panelpad"><div className="form-error">{t('tasks.loadError')}</div></div>;
+
+  const open = tasks.filter((x) => x.status === 'open');
+  const closed = tasks.filter((x) => x.status !== 'open');
+  const overdue = open.filter((x) => x.overdue).length;
+  const visible = showClosed ? [...open, ...closed] : open;
+
+  return (
+    <div className="panelpad">
+      <div className="coachbar" style={{ marginBottom: 12 }}>
+        <p className="helper" style={{ margin: 0, maxWidth: 560 }}>{t('tasks.hint')}</p>
+        <button type="button" className="btn sm" onClick={() => void load()} disabled={loading}>{t('progress.refresh')}</button>
+      </div>
+      {error && <div className="form-error" style={{ marginBottom: 10 }}>{t('tasks.loadError')}</div>}
+
+      <div className="statgrid" style={{ marginBottom: 14 }}>
+        <div className="statbox"><span className="helper">{t('tasks.open')}</span><b>{open.length}</b></div>
+        <div className="statbox"><span className="helper">{t('tasks.overdue')}</span><b>{overdue}</b></div>
+        <div className="statbox"><span className="helper">{t('tasks.done')}</span><b>{closed.filter((x) => x.status === 'done').length}</b></div>
+      </div>
+
+      {visible.length === 0 ? (
+        <p className="helper">{t('tasks.empty')}</p>
+      ) : (
+        <div className="stack" style={{ gap: 8 }}>
+          {visible.map((task) => (
+            <div key={task.id} className={`coach-task${task.status === 'open' ? '' : ' closed'}${task.overdue ? ' overdue' : ''}`}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="coach-task-head">
+                  <b>{task.title}</b>
+                  <span className={`badge ${taskStatusClass(task)}`}>{taskStatusLabel(task, t)}</span>
+                </div>
+                <div className="helper" style={{ marginTop: 3 }}>
+                  {task.assigner_name ? `${t('tasks.assignedBy')}: ${task.assigner_name}` : ''}
+                  {task.due_at ? ` · ${t('tasks.due')}: ${formatDueDate(task.due_at)}` : ''}
+                  {task.skill ? ` · ${t('tasks.focus')}: ${skillLabel(task.skill, t)}` : ''}
+                  {task.created_at ? ` · ${t('tasks.assignedOn')}: ${String(task.created_at).slice(0, 10)}` : ''}
+                </div>
+                {task.notes && <p className="helper" style={{ margin: '4px 0 0' }}>{task.notes}</p>}
+              </div>
+              <div className="coach-task-actions">
+                {task.status === 'open' && task.scenario && (SCENARIOS as readonly string[]).includes(task.scenario) && (
+                  <button type="button" className="btn sm" onClick={() => onPractice(task.scenario as string)}>{t('tasks.practice')}</button>
+                )}
+                {task.status === 'open' ? (
+                  <button type="button" className="btn sm primary" onClick={() => void setStatus(task, 'done')} disabled={busyId === task.id}>
+                    {busyId === task.id ? t('common.loading') : t('tasks.markDone')}
+                  </button>
+                ) : (
+                  <button type="button" className="btn sm" onClick={() => void setStatus(task, 'open')} disabled={busyId === task.id}>
+                    {busyId === task.id ? t('common.loading') : t('tasks.reopen')}
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {closed.length > 0 && (
+        <p style={{ marginTop: 10 }}>
+          <button type="button" className="linkbtn" onClick={() => setShowClosed((v) => !v)}>
+            {showClosed ? t('tasks.hideClosed') : t('tasks.showClosed')}
+          </button>
+        </p>
+      )}
+    </div>
+  );
+}
+
 function TeamPanel() {
   const { t } = useI18n();
   const [team, setTeam] = useState<CoachTeamMember[] | null>(null);
+  const [cards, setCards] = useState<CoachScorecards | null>(null);
+  const [tasks, setTasks] = useState<CoachTask[]>([]);
+  const [gate, setGate] = useState<CoachGateStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [detail, setDetail] = useState<CoachTeamDetail | null>(null);
   const [detailBusy, setDetailBusy] = useState<string | null>(null);
   const [detailError, setDetailError] = useState(false);
 
+  // Coaching task form
+  const [tMember, setTMember] = useState('');
+  const [tTitle, setTTitle] = useState('');
+  const [tSkill, setTSkill] = useState('');
+  const [tScenario, setTScenario] = useState('');
+  const [tDue, setTDue] = useState('');
+  const [tNotes, setTNotes] = useState('');
+  const [tBusy, setTBusy] = useState(false);
+  const [tError, setTError] = useState<string | null>(null);
+  const [tNotice, setTNotice] = useState<string | null>(null);
+  const [taskBusy, setTaskBusy] = useState<string | null>(null);
+  const [showClosed, setShowClosed] = useState(false);
+  const taskFormRef = useRef<HTMLDivElement | null>(null);
+  const taskTitleRef = useRef<HTMLInputElement | null>(null);
+
+  // Certificate gate form
+  const [gateEnabled, setGateEnabled] = useState(false);
+  const [gateProducts, setGateProducts] = useState<string[]>([]);
+  const [gateSkills, setGateSkills] = useState<string[]>([]);
+  const [gateBusy, setGateBusy] = useState(false);
+  const [gateSaved, setGateSaved] = useState<string | null>(null);
+  const [gateError, setGateError] = useState<string | null>(null);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      setTeam((await api.coachTeam()).team);
+      const [teamRes, cardsRes, tasksRes, gateRes] = await Promise.all([
+        api.coachTeam(),
+        api.coachScorecards(),
+        api.coachTasks(true),
+        api.coachGate(),
+      ]);
+      setTeam(teamRes.team);
+      setCards(cardsRes);
+      setTasks(tasksRes.tasks);
+      setGate(gateRes);
+      setGateEnabled(gateRes.settings.enabled);
+      setGateProducts(gateRes.settings.products);
+      setGateSkills(gateRes.settings.skills);
+      setTMember((cur) => cur || (teamRes.team.find((m) => m.role === 'agent') ?? teamRes.team[0])?.user_id || '');
       setError(false);
     } catch {
       setError(true);
@@ -1331,6 +1525,95 @@ function TeamPanel() {
       setDetailError(true);
     } finally {
       setDetailBusy(null);
+    }
+  }
+
+  function assignTo(userId: string) {
+    setTMember(userId);
+    taskFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    taskTitleRef.current?.focus();
+  }
+
+  async function assignTask(e: FormEvent) {
+    e.preventDefault();
+    if (tBusy) return;
+    const title = tTitle.trim();
+    if (!tMember || title.length < 2) {
+      setTError(t('tasks.formError'));
+      return;
+    }
+    setTError(null);
+    setTNotice(null);
+    setTBusy(true);
+    try {
+      await api.createCoachTask({
+        assigned_to: tMember,
+        title,
+        notes: tNotes.trim() || null,
+        skill: tSkill || null,
+        scenario: tScenario || null,
+        due_at: tDue ? new Date(tDue).toISOString() : null,
+      });
+      setTTitle('');
+      setTNotes('');
+      setTSkill('');
+      setTScenario('');
+      setTDue('');
+      setTNotice(t('tasks.assigned'));
+      await load();
+    } catch {
+      setTError(t('tasks.saveError'));
+    } finally {
+      setTBusy(false);
+    }
+  }
+
+  async function taskStatus(task: CoachTask, status: 'open' | 'done') {
+    if (taskBusy) return;
+    setTaskBusy(task.id);
+    try {
+      await api.updateCoachTask(task.id, { status });
+      await load();
+    } catch {
+      setTError(t('tasks.saveError'));
+    } finally {
+      setTaskBusy(null);
+    }
+  }
+
+  async function removeTask(taskId: string) {
+    if (taskBusy) return;
+    setTaskBusy(taskId);
+    try {
+      await api.deleteCoachTask(taskId);
+      await load();
+    } catch {
+      setTError(t('tasks.saveError'));
+    } finally {
+      setTaskBusy(null);
+    }
+  }
+
+  function toggle(list: string[], value: string): string[] {
+    return list.includes(value) ? list.filter((x) => x !== value) : [...list, value];
+  }
+
+  async function saveGate() {
+    if (gateBusy) return;
+    setGateSaved(null);
+    setGateError(null);
+    setGateBusy(true);
+    try {
+      const res = await api.saveCoachGate({ enabled: gateEnabled, products: gateProducts, skills: gateSkills });
+      setGateEnabled(res.settings.enabled);
+      setGateProducts(res.settings.products);
+      setGateSkills(res.settings.skills);
+      setGateSaved(t('gate.saved'));
+      await load();
+    } catch {
+      setGateError(t('gate.saveError'));
+    } finally {
+      setGateBusy(false);
     }
   }
 
@@ -1366,6 +1649,63 @@ function TeamPanel() {
         <div className="statbox"><span className="helper">{t('coach.team.certs')}</span><b>{totalCerts}</b></div>
       </div>
 
+      {cards && (
+        <>
+          <div className="section-title">{t('score.title')}</div>
+          <p className="helper" style={{ margin: '0 0 8px' }}>
+            {t('score.period', { from: String(cards.period.from).slice(0, 10), to: String(cards.period.to).slice(0, 10) })}
+          </p>
+          <div className="tablewrap" style={{ marginBottom: 6 }}>
+            <table className="acct-table">
+              <thead>
+                <tr>
+                  <th>{t('score.member')}</th>
+                  <th>{t('week.sessions')}</th>
+                  <th>{t('week.avg')}</th>
+                  <th>{t('score.certs')}</th>
+                  <th>{t('score.tasks')}</th>
+                  <th>{t('score.flags')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cards.members.map((m) => (
+                  <tr key={m.user_id}>
+                    <td>
+                      <b>{m.full_name || m.email}</b> <small className="muted">{m.role}</small>
+                    </td>
+                    <td>
+                      {m.week.sessions}
+                      {m.week.roleplay_sessions > 0 ? ` (${m.week.roleplay_sessions} ${t('score.roleplay')})` : ''}
+                    </td>
+                    <td>
+                      {m.week.avg_score ?? '—'}
+                      {m.week.avg_delta !== null && m.week.avg_delta !== 0 && (
+                        <small className={m.week.avg_delta > 0 ? 'delta up' : 'delta down'}>
+                          {' '}{m.week.avg_delta > 0 ? '+' : ''}{m.week.avg_delta}
+                        </small>
+                      )}
+                    </td>
+                    <td>{m.week.certifications_earned} / {m.certifications_total}</td>
+                    <td>{t('score.tasksCell', { done: m.week.tasks_done, open: m.week.tasks_open, overdue: m.week.tasks_overdue })}</td>
+                    <td>{m.week.high_flags}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="helper" style={{ marginBottom: 8 }}>
+            {t('score.teamLine', {
+              sessions: cards.team.sessions,
+              avg: cards.team.avg_score ?? '—',
+              certs: cards.team.certifications_earned,
+              done: cards.team.tasks_done,
+              open: cards.team.tasks_open,
+              overdue: cards.team.tasks_overdue,
+            })}
+          </p>
+        </>
+      )}
+
       {team.length === 0 ? (
         <p className="helper">{t('coach.team.empty')}</p>
       ) : (
@@ -1379,11 +1719,15 @@ function TeamPanel() {
                   <small className="muted">{m.role}</small>
                 </div>
                 <div className="helper" style={{ marginTop: 3 }}>
-                  {t('coach.team.callsCount', { n: m.sessions })} · {t('progress.avg')}: {m.avg_score ?? '—'} · {t('coach.team.certs')}: {m.certifications}
+                  {t('coach.team.callsCount', { n: m.sessions })} · {t('progress.avg')}: {m.avg_score ?? '—'} · {t('coach.team.certs')}: {m.certifications} · {t('tasks.open')}: {tasks.filter((x) => x.status === 'open' && x.assigned_to === m.user_id).length}
+                  {tasks.some((x) => x.status === 'open' && x.overdue && x.assigned_to === m.user_id)
+                    ? ` (${tasks.filter((x) => x.status === 'open' && x.overdue && x.assigned_to === m.user_id).length} ${t('tasks.overdueLower')})`
+                    : ''}
                   {m.weakest_skill ? ` · ${t('coach.team.weakest')}: ${skillLabel(m.weakest_skill, t)} (${m.weakest_score ?? '—'}/10)` : ''}
                   {m.last_activity ? ` · ${t('team.lastActivity')}: ${String(m.last_activity).slice(0, 10)}` : ` · ${t('coach.team.never')}`}
                 </div>
               </div>
+              <button type="button" className="btn sm" onClick={() => assignTo(m.user_id)}>{t('tasks.assign')}</button>
               <button type="button" className="btn sm" onClick={() => void open(m.user_id)} disabled={detailBusy === m.user_id}>
                 {detailBusy === m.user_id ? t('common.loading') : t('coach.team.view')}
               </button>
@@ -1391,6 +1735,165 @@ function TeamPanel() {
           ))}
         </div>
       )}
+
+      <div className="section-title">{t('tasks.teamTitle')}</div>
+      <div className="coach-card" ref={taskFormRef}>
+        <h4>{t('tasks.assignTitle')}</h4>
+        <form className="acct-form" onSubmit={(e) => void assignTask(e)}>
+          <div className="field">
+            <label htmlFor="task-member">{t('tasks.member')}</label>
+            <select id="task-member" value={tMember} onChange={(e) => setTMember(e.target.value)}>
+              {team.map((m) => (
+                <option key={m.user_id} value={m.user_id}>{m.full_name || m.email}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="task-title">{t('tasks.titleLabel')}</label>
+            <input
+              id="task-title"
+              ref={taskTitleRef}
+              value={tTitle}
+              onChange={(e) => setTTitle(e.target.value)}
+              maxLength={160}
+              placeholder={t('tasks.titlePh')}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="task-skill">{t('tasks.focus')}</label>
+            <select id="task-skill" value={tSkill} onChange={(e) => setTSkill(e.target.value)}>
+              <option value="">{t('tasks.none')}</option>
+              {SKILL_KEYS.map((k) => (
+                <option key={k} value={k}>{skillLabel(k, t)}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="task-scenario">{t('tasks.scenario')}</label>
+            <select id="task-scenario" value={tScenario} onChange={(e) => setTScenario(e.target.value)}>
+              <option value="">{t('tasks.none')}</option>
+              {SCENARIOS.map((s) => (
+                <option key={s} value={s}>{t(`coach.scenario.${s}`)}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="task-due">{t('tasks.due')}</label>
+            <input id="task-due" type="datetime-local" value={tDue} onChange={(e) => setTDue(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="task-notes">{t('tasks.notes')}</label>
+            <input id="task-notes" value={tNotes} onChange={(e) => setTNotes(e.target.value)} maxLength={1000} placeholder={t('tasks.notesPh')} />
+          </div>
+          <div className="acct-submit">
+            <button type="submit" className="btn primary sm" disabled={tBusy}>{tBusy ? t('tasks.saving') : t('tasks.assignBtn')}</button>
+            {tNotice && <span className="helper">{tNotice}</span>}
+          </div>
+        </form>
+        {tError && <div className="form-error" style={{ marginTop: 8, marginBottom: 0 }}>{tError}</div>}
+      </div>
+
+      {(() => {
+        const openTasks = tasks.filter((x) => x.status === 'open');
+        const closedTasks = tasks.filter((x) => x.status !== 'open');
+        const visibleTasks = showClosed ? [...openTasks, ...closedTasks] : openTasks;
+        return (
+          <>
+            {visibleTasks.length === 0 ? (
+              <p className="helper">{t('tasks.teamEmpty')}</p>
+            ) : (
+              <div className="stack" style={{ gap: 8 }}>
+                {visibleTasks.map((task) => (
+                  <div key={task.id} className={`coach-task${task.status === 'open' ? '' : ' closed'}${task.overdue ? ' overdue' : ''}`}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div className="coach-task-head">
+                        <b>{task.title}</b>
+                        <span className={`badge ${taskStatusClass(task)}`}>{taskStatusLabel(task, t)}</span>
+                      </div>
+                      <div className="helper" style={{ marginTop: 3 }}>
+                        {t('tasks.for')}: {task.assignee_name || task.assignee_email}
+                        {task.due_at ? ` · ${t('tasks.due')}: ${formatDueDate(task.due_at)}` : ''}
+                        {task.skill ? ` · ${t('tasks.focus')}: ${skillLabel(task.skill, t)}` : ''}
+                        {task.assigned_by && task.assigner_name ? ` · ${t('tasks.assignedBy')}: ${task.assigner_name}` : ''}
+                      </div>
+                      {task.notes && <p className="helper" style={{ margin: '4px 0 0' }}>{task.notes}</p>}
+                    </div>
+                    <div className="coach-task-actions">
+                      {task.status === 'open' && (
+                        <button type="button" className="btn sm" onClick={() => void taskStatus(task, 'done')} disabled={taskBusy === task.id}>
+                          {taskBusy === task.id ? t('common.loading') : t('tasks.markDone')}
+                        </button>
+                      )}
+                      {task.status !== 'open' && (
+                        <button type="button" className="btn sm" onClick={() => void taskStatus(task, 'open')} disabled={taskBusy === task.id}>
+                          {taskBusy === task.id ? t('common.loading') : t('tasks.reopen')}
+                        </button>
+                      )}
+                      <button type="button" className="btn sm" onClick={() => void removeTask(task.id)} disabled={taskBusy === task.id}>
+                        {t('tasks.remove')}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {closedTasks.length > 0 && (
+              <p style={{ margin: '8px 0 0' }}>
+                <button type="button" className="linkbtn" onClick={() => setShowClosed((v) => !v)}>
+                  {showClosed ? t('tasks.hideClosed') : t('tasks.showClosed')}
+                </button>
+              </p>
+            )}
+          </>
+        );
+      })()}
+
+      <div className="section-title">{t('gate.title')}</div>
+      <div className="coach-card">
+        <h4>{t('gate.heading')}</h4>
+        <p className="helper" style={{ margin: '0 0 8px', maxWidth: 640 }}>{t('gate.hint')}</p>
+        <label className="acct-check">
+          <input type="checkbox" checked={gateEnabled} onChange={(e) => setGateEnabled(e.target.checked)} />
+          <span><b>{t('gate.enable')}</b></span>
+        </label>
+        <div className="acct-gate-cols">
+          <div>
+            <div className="helper" style={{ fontWeight: 650, marginBottom: 4 }}>{t('gate.products')}</div>
+            <div className="acct-checks">
+              {PRODUCTS.map((p) => (
+                <label key={p} className="acct-check">
+                  <input type="checkbox" checked={gateProducts.includes(p)} onChange={() => setGateProducts((cur) => toggle(cur, p))} />
+                  <span>{t(`product.${p}`)}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+          <div>
+            <div className="helper" style={{ fontWeight: 650, marginBottom: 4 }}>{t('gate.skills')}</div>
+            <div className="acct-checks">
+              {SKILL_KEYS.map((k) => (
+                <label key={k} className="acct-check">
+                  <input type="checkbox" checked={gateSkills.includes(k)} onChange={() => setGateSkills((cur) => toggle(cur, k))} />
+                  <span>{skillLabel(k, t)}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+        </div>
+        {gate?.active && gate.applies_to_me && (
+          <p className="helper" style={{ marginTop: 8 }}>
+            {t('gate.current', { products: gate.settings.products.length, skills: gate.settings.skills.length })}
+            {gate.missing.length > 0 ? ` · ${t('gate.youMissing', { skills: gate.missing.map((s) => skillLabel(s, t)).join(', ') })}` : ''}
+          </p>
+        )}
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
+          <button type="button" className="btn primary sm" onClick={() => void saveGate()} disabled={gateBusy}>
+            {gateBusy ? t('common.loading') : t('gate.save')}
+          </button>
+          {gateSaved && <span className="helper">{gateSaved}</span>}
+          {gateError && <span className="err">{gateError}</span>}
+        </div>
+      </div>
 
       {detailError && <div className="form-error" style={{ marginTop: 10 }}>{t('coach.team.detailError')}</div>}
       {detail && (
@@ -1466,7 +1969,7 @@ function TeamPanel() {
   );
 }
 
-const COACH_TABS = ['roleplay', 'score', 'case', 'progress', 'study', 'knowledge', 'team'] as const;
+const COACH_TABS = ['roleplay', 'score', 'case', 'progress', 'tasks', 'study', 'knowledge', 'team'] as const;
 type CoachTab = (typeof COACH_TABS)[number];
 
 export function CoachPage({
@@ -2241,6 +2744,7 @@ export function CoachPage({
               ['score', 'coach.tab.score'],
               ['case', 'coach.tab.case'],
               ['progress', 'coach.tab.progress'],
+              ['tasks', 'coach.tab.tasks'],
               ...(isAdmin ? ([['team', 'coach.tab.team']] as const) : []),
               ['study', 'coach.tab.study'],
               ['knowledge', 'coach.tab.knowledge'],
@@ -2705,6 +3209,7 @@ export function CoachPage({
 
         {tab === 'case' && <CasePanel modelChoice={modelChoice} />}
         {tab === 'progress' && <ProgressPanel onPractice={practice} modelChoice={modelChoice} langCode={langCode} />}
+        {tab === 'tasks' && <TasksPanel onPractice={practice} />}
         {tab === 'team' && isAdmin && <TeamPanel />}
         {tab === 'study' && <StudyPanel modelChoice={modelChoice} />}
         {tab === 'knowledge' && <KnowledgePanel />}

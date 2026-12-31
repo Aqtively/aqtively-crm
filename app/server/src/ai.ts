@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { Db } from './db.js';
+import { PRODUCTS, type ProductKey } from './constants.js';
 import { DomainError } from './errors.js';
 import type {
   AiAssistantInput,
@@ -1380,6 +1381,7 @@ export async function coachProgress(client: Db, tenantId: string, userId: string
     drills,
     trend: rows.slice(0, 12).reverse().map(toSummary),
     recent: rows.slice(0, 10).map(toSummary),
+    week: await coachWeekStats(client, tenantId, userId),
   };
 }
 
@@ -1668,6 +1670,570 @@ export async function coachTeamMember(
     progress,
     certifications,
   };
+}
+
+// ---------- Team accountability: coaching tasks, weekly scorecards, certificate gate ----------
+export const COACH_TASK_STATUSES = ['open', 'done', 'dismissed'] as const;
+export type CoachTaskStatus = (typeof COACH_TASK_STATUSES)[number];
+
+export interface CoachTask {
+  id: string;
+  assigned_to: string;
+  assignee_name: string;
+  assignee_email: string;
+  assigned_by: string | null;
+  assigner_name: string | null;
+  title: string;
+  notes: string | null;
+  skill: string | null;
+  scenario: string | null;
+  due_at: string | null;
+  status: CoachTaskStatus;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+  overdue: boolean;
+}
+
+interface CoachTaskRow {
+  id: string;
+  assigned_to: string;
+  assignee_name: string | null;
+  assignee_email: string;
+  assigned_by: string | null;
+  assigner_name: string | null;
+  title: string;
+  notes: string | null;
+  skill: string | null;
+  scenario: string | null;
+  due_at: string | null;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+function toCoachTask(r: CoachTaskRow, nowIso = new Date().toISOString()): CoachTask {
+  const status = (COACH_TASK_STATUSES as readonly string[]).includes(r.status) ? (r.status as CoachTaskStatus) : 'open';
+  return {
+    id: r.id,
+    assigned_to: r.assigned_to,
+    assignee_name: r.assignee_name ?? '',
+    assignee_email: r.assignee_email,
+    assigned_by: r.assigned_by ?? null,
+    assigner_name: r.assigner_name ?? null,
+    title: r.title,
+    notes: r.notes ?? null,
+    skill: r.skill ?? null,
+    scenario: r.scenario ?? null,
+    due_at: r.due_at ?? null,
+    status,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+    completed_at: r.completed_at ?? null,
+    overdue: status === 'open' && Boolean(r.due_at) && String(r.due_at) < nowIso,
+  };
+}
+
+const COACH_TASK_SELECT = `
+  select t.id, t.assigned_to, au.full_name as assignee_name, au.email as assignee_email,
+         t.assigned_by, bu.full_name as assigner_name, t.title, t.notes, t.skill, t.scenario,
+         t.due_at, t.status, t.created_at, t.updated_at, t.completed_at
+    from coach_tasks t
+    join users au on au.id = t.assigned_to
+    left join users bu on bu.id = t.assigned_by`;
+
+function cleanTaskSkill(skill: string | null | undefined): string | null {
+  return skill && (SKILL_KEYS as readonly string[]).includes(skill) ? skill : null;
+}
+
+function cleanTaskScenario(scenario: string | null | undefined): string | null {
+  if (!scenario) return null;
+  const s = scenario.trim();
+  return s && s in SCENARIOS ? s : null;
+}
+
+/** Coaching tasks for one agent, or for the whole team when assignedTo is not set. */
+export async function listCoachTasks(
+  client: Db,
+  tenantId: string,
+  opts: { assignedTo?: string | null } = {},
+): Promise<{ tasks: CoachTask[] }> {
+  const params: unknown[] = [tenantId];
+  let where = 'where t.tenant_id = $1';
+  if (opts.assignedTo) {
+    params.push(opts.assignedTo);
+    where += ` and t.assigned_to = $${params.length}`;
+  }
+  const res = await client.query(
+    `${COACH_TASK_SELECT} ${where}
+      order by case t.status when 'open' then 0 else 1 end,
+               case when t.due_at is null then 1 else 0 end, t.due_at asc, t.created_at desc
+      limit 300`,
+    params,
+  );
+  return { tasks: (res.rows as unknown as CoachTaskRow[]).map((r) => toCoachTask(r)) };
+}
+
+export interface CoachTaskInput {
+  assigned_to: string;
+  title: string;
+  notes?: string | null;
+  skill?: string | null;
+  scenario?: string | null;
+  due_at?: string | null;
+}
+
+/** Manager assigns one coaching task to an active team member. */
+export async function createCoachTask(
+  client: Db,
+  tenantId: string,
+  actorId: string,
+  input: CoachTaskInput,
+  ip?: string | null,
+): Promise<CoachTask> {
+  const u = await client.query(
+    'select id from users where id = $1 and tenant_id = $2 and is_active = 1 limit 1',
+    [input.assigned_to, tenantId],
+  );
+  if (!u.rows[0]) throw new DomainError('not_found', 404, 'Team member not found.');
+  const id = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  const skill = cleanTaskSkill(input.skill);
+  const scenario = cleanTaskScenario(input.scenario);
+  await client.query(
+    `insert into coach_tasks (id, tenant_id, assigned_to, assigned_by, title, notes, skill, scenario, due_at, status, created_at, updated_at)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'open', $10, $10)`,
+    [id, tenantId, input.assigned_to, actorId, input.title.trim(), input.notes?.trim() || null, skill, scenario, input.due_at ?? null, nowIso],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'coach.task_assigned', 'user', $3, $4, $5)`,
+    [tenantId, actorId, input.assigned_to, JSON.stringify({ task_id: id, title: input.title.trim(), skill, scenario, due_at: input.due_at ?? null }), ip ?? null],
+  );
+  const res = await client.query(`${COACH_TASK_SELECT} where t.tenant_id = $1 and t.id = $2 limit 1`, [tenantId, id]);
+  return toCoachTask(res.rows[0] as unknown as CoachTaskRow, nowIso);
+}
+
+export interface CoachTaskUpdate {
+  status?: CoachTaskStatus;
+  title?: string;
+  notes?: string | null;
+  skill?: string | null;
+  scenario?: string | null;
+  due_at?: string | null;
+}
+
+/** The assignee can close or reopen their own task. A manager can also change the details. */
+export async function updateCoachTask(
+  client: Db,
+  tenantId: string,
+  actor: { id: string; role: string },
+  taskId: string,
+  input: CoachTaskUpdate,
+  ip?: string | null,
+): Promise<CoachTask> {
+  const cur = await client.query(
+    `select id, assigned_to, title, notes, skill, scenario, due_at, status, completed_at
+       from coach_tasks where id = $1 and tenant_id = $2 limit 1`,
+    [taskId, tenantId],
+  );
+  const row = cur.rows[0] as
+    | {
+        id: string;
+        assigned_to: string;
+        title: string;
+        notes: string | null;
+        skill: string | null;
+        scenario: string | null;
+        due_at: string | null;
+        status: string;
+        completed_at: string | null;
+      }
+    | undefined;
+  if (!row) throw new DomainError('not_found', 404, 'Task not found.');
+  const admin = actor.role === 'owner' || actor.role === 'admin';
+  if (!admin && row.assigned_to !== actor.id) {
+    throw new DomainError('forbidden', 403, 'You can only update your own tasks.');
+  }
+  if (
+    !admin &&
+    (input.title !== undefined || input.notes !== undefined || input.skill !== undefined || input.scenario !== undefined || input.due_at !== undefined)
+  ) {
+    throw new DomainError('forbidden', 403, 'Only a manager can change the task details.');
+  }
+  const nextStatus = input.status ?? (row.status as CoachTaskStatus);
+  const nowIso = new Date().toISOString();
+  const completedAt = nextStatus === 'done' ? (row.status === 'done' && row.completed_at ? row.completed_at : nowIso) : null;
+  const nextTitle = admin && input.title !== undefined ? input.title.trim() : row.title;
+  const nextNotes = admin && input.notes !== undefined ? input.notes?.trim() || null : row.notes;
+  const nextSkill = admin && input.skill !== undefined ? cleanTaskSkill(input.skill) : row.skill;
+  const nextScenario = admin && input.scenario !== undefined ? cleanTaskScenario(input.scenario) : row.scenario;
+  const nextDue = admin && input.due_at !== undefined ? input.due_at ?? null : row.due_at;
+  await client.query(
+    `update coach_tasks
+        set status = $3, title = $4, notes = $5, skill = $6, scenario = $7, due_at = $8, completed_at = $9, updated_at = $10
+      where id = $1 and tenant_id = $2`,
+    [taskId, tenantId, nextStatus, nextTitle, nextNotes, nextSkill, nextScenario, nextDue, completedAt, nowIso],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'coach.task_updated', 'user', $3, $4, $5)`,
+    [tenantId, actor.id, row.assigned_to, JSON.stringify({ task_id: taskId, status: nextStatus }), ip ?? null],
+  );
+  const res = await client.query(`${COACH_TASK_SELECT} where t.tenant_id = $1 and t.id = $2 limit 1`, [tenantId, taskId]);
+  return toCoachTask(res.rows[0] as unknown as CoachTaskRow, nowIso);
+}
+
+/** Manager removes one coaching task. */
+export async function deleteCoachTask(
+  client: Db,
+  tenantId: string,
+  actorId: string,
+  taskId: string,
+  ip?: string | null,
+): Promise<{ ok: true }> {
+  const cur = await client.query('select id, assigned_to, title from coach_tasks where id = $1 and tenant_id = $2 limit 1', [taskId, tenantId]);
+  const row = cur.rows[0] as { id: string; assigned_to: string; title: string } | undefined;
+  if (!row) throw new DomainError('not_found', 404, 'Task not found.');
+  await client.query('delete from coach_tasks where id = $1 and tenant_id = $2', [taskId, tenantId]);
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'coach.task_deleted', 'user', $3, $4, $5)`,
+    [tenantId, actorId, row.assigned_to, JSON.stringify({ task_id: taskId, title: row.title }), ip ?? null],
+  );
+  return { ok: true };
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export interface CoachWeekStats {
+  from: string;
+  to: string;
+  sessions: number;
+  avg_score: number | null;
+  roleplay_sessions: number;
+  high_flags: number;
+  prev_sessions: number;
+  prev_avg_score: number | null;
+  avg_delta: number | null;
+  certifications_earned: number;
+  tasks_done: number;
+  tasks_open: number;
+  tasks_overdue: number;
+}
+
+/** Last 7 days of practice, certificates and tasks, with the 7 days before for a trend. */
+export async function coachWeekStats(client: Db, tenantId: string, userId: string, now = new Date()): Promise<CoachWeekStats> {
+  const nowIso = now.toISOString();
+  const from = new Date(now.getTime() - 7 * DAY_MS).toISOString();
+  const prevFrom = new Date(now.getTime() - 14 * DAY_MS).toISOString();
+  const sess = await client.query(
+    `select score, source, compliance_flags, created_at from coach_sessions
+      where tenant_id = $1 and user_id = $2 and created_at >= $3 and created_at <= $4`,
+    [tenantId, userId, prevFrom, nowIso],
+  );
+  const cur: number[] = [];
+  const prev: number[] = [];
+  let roleplay = 0;
+  let highFlags = 0;
+  for (const row of sess.rows as { score: number; source: string; compliance_flags: string | null; created_at: string }[]) {
+    const score = Number(row.score);
+    if (!Number.isFinite(score)) continue;
+    if (row.created_at >= from) {
+      cur.push(score);
+      if (row.source === 'roleplay') roleplay += 1;
+      if (row.compliance_flags) {
+        try {
+          const flags = JSON.parse(row.compliance_flags) as { severity?: string }[];
+          if (Array.isArray(flags) && flags.some((f) => f?.severity === 'high')) highFlags += 1;
+        } catch {
+          // ignore a damaged row
+        }
+      }
+    } else {
+      prev.push(score);
+    }
+  }
+  const avg = (a: number[]): number | null => (a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : null);
+  const avgNow = avg(cur);
+  const avgPrev = avg(prev);
+  const certRes = await client.query(
+    'select count(*) as n from coach_certifications where tenant_id = $1 and user_id = $2 and created_at >= $3 and created_at <= $4',
+    [tenantId, userId, from, nowIso],
+  );
+  const taskRes = await client.query(
+    'select status, due_at, completed_at from coach_tasks where tenant_id = $1 and assigned_to = $2',
+    [tenantId, userId],
+  );
+  let tasksDone = 0;
+  let tasksOpen = 0;
+  let tasksOverdue = 0;
+  for (const t of taskRes.rows as { status: string; due_at: string | null; completed_at: string | null }[]) {
+    if (t.status === 'open') {
+      tasksOpen += 1;
+      if (t.due_at && t.due_at < nowIso) tasksOverdue += 1;
+    } else if (t.status === 'done' && t.completed_at && t.completed_at >= from) {
+      tasksDone += 1;
+    }
+  }
+  return {
+    from,
+    to: nowIso,
+    sessions: cur.length,
+    avg_score: avgNow,
+    roleplay_sessions: roleplay,
+    high_flags: highFlags,
+    prev_sessions: prev.length,
+    prev_avg_score: avgPrev,
+    avg_delta: avgNow !== null && avgPrev !== null ? avgNow - avgPrev : null,
+    certifications_earned: Number((certRes.rows[0] as { n?: number } | undefined)?.n ?? 0),
+    tasks_done: tasksDone,
+    tasks_open: tasksOpen,
+    tasks_overdue: tasksOverdue,
+  };
+}
+
+export interface CoachScorecardMember {
+  user_id: string;
+  full_name: string;
+  email: string;
+  role: string;
+  readiness: CoachReadiness;
+  certifications_total: number;
+  week: CoachWeekStats;
+}
+
+export interface CoachScorecards {
+  period: { from: string; to: string };
+  team: {
+    members: number;
+    sessions: number;
+    avg_score: number | null;
+    prev_avg_score: number | null;
+    avg_delta: number | null;
+    roleplay_sessions: number;
+    high_flags: number;
+    certifications_earned: number;
+    tasks_open: number;
+    tasks_overdue: number;
+    tasks_done: number;
+  };
+  members: CoachScorecardMember[];
+}
+
+/** Weekly scorecard for every active team member: practice, scores, certificates and tasks. */
+export async function coachScorecards(client: Db, tenantId: string, now = new Date()): Promise<CoachScorecards> {
+  const res = await client.query(
+    `select id, full_name, email, role from users
+      where tenant_id = $1 and is_active = 1
+      order by case role when 'owner' then 0 when 'admin' then 1 else 2 end, created_at asc`,
+    [tenantId],
+  );
+  const users = res.rows as { id: string; full_name: string; email: string; role: string }[];
+  const members: CoachScorecardMember[] = [];
+  let curSessions = 0;
+  let curWeighted = 0;
+  let prevSessions = 0;
+  let prevWeighted = 0;
+  const team = {
+    members: users.length,
+    sessions: 0,
+    avg_score: null as number | null,
+    prev_avg_score: null as number | null,
+    avg_delta: null as number | null,
+    roleplay_sessions: 0,
+    high_flags: 0,
+    certifications_earned: 0,
+    tasks_open: 0,
+    tasks_overdue: 0,
+    tasks_done: 0,
+  };
+  for (const u of users) {
+    const progress = await coachProgress(client, tenantId, u.id);
+    const week = progress.week;
+    const certRes = await client.query(
+      'select count(*) as n from coach_certifications where tenant_id = $1 and user_id = $2',
+      [tenantId, u.id],
+    );
+    members.push({
+      user_id: u.id,
+      full_name: u.full_name,
+      email: u.email,
+      role: u.role,
+      readiness: progress.readiness,
+      certifications_total: Number((certRes.rows[0] as { n?: number } | undefined)?.n ?? 0),
+      week,
+    });
+    team.sessions += week.sessions;
+    team.roleplay_sessions += week.roleplay_sessions;
+    team.high_flags += week.high_flags;
+    team.certifications_earned += week.certifications_earned;
+    team.tasks_open += week.tasks_open;
+    team.tasks_overdue += week.tasks_overdue;
+    team.tasks_done += week.tasks_done;
+    if (week.avg_score !== null) {
+      curSessions += week.sessions;
+      curWeighted += week.avg_score * week.sessions;
+    }
+    if (week.prev_avg_score !== null) {
+      prevSessions += week.prev_sessions;
+      prevWeighted += week.prev_avg_score * week.prev_sessions;
+    }
+  }
+  team.avg_score = curSessions > 0 ? Math.round(curWeighted / curSessions) : null;
+  team.prev_avg_score = prevSessions > 0 ? Math.round(prevWeighted / prevSessions) : null;
+  team.avg_delta = team.avg_score !== null && team.prev_avg_score !== null ? team.avg_score - team.prev_avg_score : null;
+  return {
+    period: { from: new Date(now.getTime() - 7 * DAY_MS).toISOString(), to: now.toISOString() },
+    team,
+    members,
+  };
+}
+
+export interface CoachGateSettings {
+  enabled: boolean;
+  products: string[];
+  skills: string[];
+  updated_at: string | null;
+}
+
+function parseStringList(raw: string | null | undefined, allowed?: readonly string[]): string[] {
+  if (!raw) return [];
+  try {
+    const v = JSON.parse(raw) as unknown;
+    if (!Array.isArray(v)) return [];
+    const seen = new Set<string>();
+    for (const item of v) {
+      if (typeof item !== 'string') continue;
+      if (allowed && !allowed.includes(item)) continue;
+      seen.add(item);
+    }
+    return [...seen];
+  } catch {
+    return [];
+  }
+}
+
+/** Certificate gate settings for a tenant. Off by default. */
+export async function getCoachGate(client: Db, tenantId: string): Promise<CoachGateSettings> {
+  const res = await client.query(
+    'select enabled, products, skills, updated_at from coach_gate_settings where tenant_id = $1 limit 1',
+    [tenantId],
+  );
+  const row = res.rows[0] as { enabled: number | boolean; products: string; skills: string; updated_at: string } | undefined;
+  if (!row) return { enabled: false, products: [], skills: [], updated_at: null };
+  return {
+    enabled: Boolean(row.enabled),
+    products: parseStringList(row.products, PRODUCTS),
+    skills: parseStringList(row.skills, SKILL_KEYS),
+    updated_at: row.updated_at ?? null,
+  };
+}
+
+export interface CoachGateStatus {
+  settings: CoachGateSettings;
+  /** Gate is on and has at least one product and one skill. */
+  active: boolean;
+  /** Gate applies to this user (an agent). */
+  applies_to_me: boolean;
+  /** Required skills this user does not hold yet. */
+  missing: string[];
+  /** Required skills this user holds. */
+  certified: string[];
+}
+
+/** Gate settings plus the signed-in user's certificate status. */
+export async function coachGateStatus(client: Db, tenantId: string, userId: string, role: string): Promise<CoachGateStatus> {
+  const settings = await getCoachGate(client, tenantId);
+  const active = settings.enabled && settings.products.length > 0 && settings.skills.length > 0;
+  const certRes = await client.query(
+    'select skill from coach_certifications where tenant_id = $1 and user_id = $2',
+    [tenantId, userId],
+  );
+  const have = new Set((certRes.rows as { skill: string }[]).map((r) => r.skill));
+  return {
+    settings,
+    active,
+    applies_to_me: role === 'agent' && active,
+    missing: settings.skills.filter((s) => !have.has(s)),
+    certified: settings.skills.filter((s) => have.has(s)),
+  };
+}
+
+// Closing out a lead is always allowed, so a gated lead can still be marked lost or nurture.
+const GATE_OPEN_STAGES = new Set(['lost', 'nurture']);
+
+/** For one lead and one user: does the gate block a stage change, and which skills are missing? */
+export async function coachGateForLead(
+  client: Db,
+  tenantId: string,
+  userId: string,
+  role: string,
+  product: string | null,
+): Promise<{ applies: boolean; missing: string[] }> {
+  if (role !== 'agent') return { applies: false, missing: [] };
+  const status = await coachGateStatus(client, tenantId, userId, role);
+  if (!status.active) return { applies: false, missing: [] };
+  if (!product || !status.settings.products.includes(product)) return { applies: false, missing: [] };
+  return { applies: status.missing.length > 0, missing: status.missing };
+}
+
+/** Manager turns the gate on or off and picks the lead types and required certificates. */
+export async function setCoachGate(
+  client: Db,
+  tenantId: string,
+  actorId: string,
+  input: { enabled: boolean; products: string[]; skills: string[] },
+  ip?: string | null,
+): Promise<CoachGateSettings> {
+  const products = Array.from(new Set(input.products.filter((p): p is ProductKey => (PRODUCTS as readonly string[]).includes(p))));
+  const skills = Array.from(new Set(input.skills.filter((s): s is SkillKey => (SKILL_KEYS as readonly string[]).includes(s))));
+  const nowIso = new Date().toISOString();
+  await client.query(
+    `insert into coach_gate_settings (tenant_id, enabled, products, skills, updated_by, updated_at)
+     values ($1, $2, $3, $4, $5, $6)
+     on conflict (tenant_id) do update set enabled = excluded.enabled, products = excluded.products,
+       skills = excluded.skills, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+    [tenantId, input.enabled ? 1 : 0, JSON.stringify(products), JSON.stringify(skills), actorId, nowIso],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'coach.gate_updated', 'tenant', $1, $3, $4)`,
+    [tenantId, actorId, JSON.stringify({ enabled: input.enabled, products, skills }), ip ?? null],
+  );
+  return { enabled: input.enabled, products, skills, updated_at: nowIso };
+}
+
+/** Block an agent's stage change on a gated lead when required certificates are missing. */
+export async function assertCertificateGate(
+  client: Db,
+  tenantId: string,
+  user: { id: string; role: string },
+  leadId: string,
+  nextStatus: string,
+): Promise<void> {
+  if (user.role !== 'agent') return;
+  if (GATE_OPEN_STAGES.has(nextStatus)) return;
+  const settings = await getCoachGate(client, tenantId);
+  if (!settings.enabled || settings.products.length === 0 || settings.skills.length === 0) return;
+  const lead = await client.query(
+    'select product_interest from leads where id = $1 and tenant_id = $2 and deleted_at is null limit 1',
+    [leadId, tenantId],
+  );
+  const product = (lead.rows[0] as { product_interest: string | null } | undefined)?.product_interest ?? null;
+  if (!product || !settings.products.includes(product)) return;
+  const certRes = await client.query(
+    'select skill from coach_certifications where tenant_id = $1 and user_id = $2',
+    [tenantId, user.id],
+  );
+  const have = new Set((certRes.rows as { skill: string }[]).map((r) => r.skill));
+  const missing = settings.skills.filter((s) => !have.has(s));
+  if (missing.length > 0) {
+    throw new DomainError('certification_required', 403, `Certification required first: ${missing.join(', ')}.`, {
+      missing_skills: missing,
+    });
+  }
 }
 
 // ---------- AI Coach Studio: scenario builder, saved scenarios, line coach and plan ----------

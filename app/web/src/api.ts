@@ -369,6 +369,7 @@ export interface Carrier {
 export type CarrierPayload = Omit<Carrier, 'id' | 'created_at' | 'updated_at'>;
 
 export interface LeadDetailResponse {
+  certificate_gate?: { applies: boolean; missing: string[] } | null;
   lead: {
     id: string;
     status: string;
@@ -682,6 +683,84 @@ export interface CoachTeamDetail {
   certifications: CoachCertification[];
 }
 
+export interface CoachWeekStats {
+  from: string;
+  to: string;
+  sessions: number;
+  avg_score: number | null;
+  roleplay_sessions: number;
+  high_flags: number;
+  prev_sessions: number;
+  prev_avg_score: number | null;
+  avg_delta: number | null;
+  certifications_earned: number;
+  tasks_done: number;
+  tasks_open: number;
+  tasks_overdue: number;
+}
+
+export interface CoachTask {
+  id: string;
+  assigned_to: string;
+  assignee_name: string;
+  assignee_email: string;
+  assigned_by: string | null;
+  assigner_name: string | null;
+  title: string;
+  notes: string | null;
+  skill: string | null;
+  scenario: string | null;
+  due_at: string | null;
+  status: 'open' | 'done' | 'dismissed';
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+  overdue: boolean;
+}
+
+export interface CoachScorecardMember {
+  user_id: string;
+  full_name: string;
+  email: string;
+  role: string;
+  readiness: CoachReadiness;
+  certifications_total: number;
+  week: CoachWeekStats;
+}
+
+export interface CoachScorecards {
+  period: { from: string; to: string };
+  team: {
+    members: number;
+    sessions: number;
+    avg_score: number | null;
+    prev_avg_score: number | null;
+    avg_delta: number | null;
+    roleplay_sessions: number;
+    high_flags: number;
+    certifications_earned: number;
+    tasks_open: number;
+    tasks_overdue: number;
+    tasks_done: number;
+  };
+  members: CoachScorecardMember[];
+}
+
+export interface CoachGateSettings {
+  enabled: boolean;
+  products: string[];
+  skills: string[];
+  updated_at: string | null;
+}
+
+export interface CoachGateStatus {
+  settings: CoachGateSettings;
+  active: boolean;
+  applies_to_me: boolean;
+  missing: string[];
+  certified: string[];
+}
+
 export type CoachReadiness = 'ready' | 'developing' | 'not_ready';
 
 export interface CoachSessionSummary {
@@ -722,6 +801,7 @@ export interface CoachProgress {
   drills: { scenario: string; skill: string; score: number | null }[];
   trend: CoachSessionSummary[];
   recent: CoachSessionSummary[];
+  week: CoachWeekStats;
 }
 
 export interface CoachPersona {
@@ -1840,6 +1920,39 @@ export const api = {
   coachCertifications: () => request<{ certifications: CoachCertification[] }>('/api/coach/certifications'),
   coachTeam: () => request<{ team: CoachTeamMember[] }>('/api/coach/team'),
   coachTeamMember: (userId: string) => request<CoachTeamDetail>(`/api/coach/team/${userId}`),
+  coachTasks: (all = false) => request<{ tasks: CoachTask[] }>(`/api/coach/tasks${all ? '?all=1' : ''}`),
+  createCoachTask: (payload: {
+    assigned_to: string;
+    title: string;
+    notes?: string | null;
+    skill?: string | null;
+    scenario?: string | null;
+    due_at?: string | null;
+  }) =>
+    request<{ task: CoachTask }>('/api/coach/tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateCoachTask: (id: string, payload: {
+    status?: 'open' | 'done' | 'dismissed';
+    title?: string;
+    notes?: string | null;
+    skill?: string | null;
+    scenario?: string | null;
+    due_at?: string | null;
+  }) =>
+    request<{ task: CoachTask }>(`/api/coach/tasks/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteCoachTask: (id: string) => request<{ ok: boolean }>(`/api/coach/tasks/${id}`, { method: 'DELETE' }),
+  coachScorecards: () => request<CoachScorecards>('/api/coach/scorecards'),
+  coachGate: () => request<CoachGateStatus>('/api/coach/gate'),
+  saveCoachGate: (payload: { enabled: boolean; products: string[]; skills: string[] }) =>
+    request<{ settings: CoachGateSettings }>('/api/coach/gate', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   aiCase: (payload: CaseReviewInput) =>
     request<CaseReview>('/api/ai/case', {
       method: 'POST',

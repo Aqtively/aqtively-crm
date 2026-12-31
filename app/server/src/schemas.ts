@@ -232,6 +232,36 @@ export const coachPlanSchema = z.object({
 });
 export type AiCoachPlanInput = z.infer<typeof coachPlanSchema>;
 
+// ---------- Team accountability: coaching tasks and the certificate gate ----------
+export const COACH_SKILL_KEYS = ['opening', 'discovery', 'accuracy', 'objections', 'compliance', 'next_step'] as const;
+
+export const coachTaskCreateSchema = z.object({
+  assigned_to: z.string().uuid(),
+  title: z.string().trim().min(2).max(160),
+  notes: optionalText(1000),
+  skill: z.enum(COACH_SKILL_KEYS).optional().nullable(),
+  scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  due_at: z.string().datetime().optional().nullable(),
+});
+export type CoachTaskCreateInput = z.infer<typeof coachTaskCreateSchema>;
+
+export const coachTaskUpdateSchema = z.object({
+  status: z.enum(['open', 'done', 'dismissed']).optional(),
+  title: z.string().trim().min(2).max(160).optional(),
+  notes: optionalText(1000),
+  skill: z.enum(COACH_SKILL_KEYS).optional().nullable(),
+  scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  due_at: z.string().datetime().optional().nullable(),
+});
+export type CoachTaskUpdateInput = z.infer<typeof coachTaskUpdateSchema>;
+
+export const coachGateSchema = z.object({
+  enabled: z.boolean(),
+  products: z.array(z.enum(PRODUCTS)).max(PRODUCTS.length),
+  skills: z.array(z.enum(COACH_SKILL_KEYS)).max(COACH_SKILL_KEYS.length),
+});
+export type CoachGateInputSchema = z.infer<typeof coachGateSchema>;
+
 // ---------- Phase 4: knowledge base and live call copilot ----------
 export const kbDocumentSchema = z.object({
   title: z.string().trim().min(1).max(160),

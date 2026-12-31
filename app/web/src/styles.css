@@ -1083,3 +1083,28 @@ html.dim .biz-cmrow.chosen,html.dim .biz-chosenbox{border-color:#2c5a43}
 .lead-tasks{margin-top:10px;padding-top:10px;border-top:1px solid rgba(15,30,61,.08);font-size:13px}
 html.dim .auto-pre{background:#111827;border-color:#2a3348}
 @media(max-width:640px){.auto-grid{grid-template-columns:1fr}}
+
+/* team accountability: coaching tasks, weekly scorecards, certificate gate */
+.coach-task{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--panel)}
+.coach-task.overdue{border-color:#f2c7c2}
+.coach-task.closed{opacity:.72}
+.coach-task-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.coach-task-head b{font-size:13px}
+.coach-task-actions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;flex:0 0 auto}
+.acct-form{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 10px}
+.acct-form .field{margin-bottom:8px}
+.coach-card .acct-form{grid-template-columns:repeat(3,minmax(0,1fr))}
+.acct-submit{grid-column:1/-1;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.acct-gate-cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:8px}
+.acct-checks{display:flex;flex-wrap:wrap;gap:4px 12px}
+.acct-check{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer}
+.acct-check input{width:auto;margin:0}
+.acct-table{min-width:620px;font-size:12.5px}
+.acct-table td,.acct-table th{padding:8px 10px}
+.delta{font-size:11px;font-weight:700}
+.delta.up{color:#1f7a4d}
+.delta.down{color:#b42318}
+.gate-note{display:flex;gap:8px;align-items:center;flex-wrap:wrap;border:1px solid #f3dcb6;background:#fffaf0;border-radius:10px;padding:8px 12px;margin-top:8px;font-size:12.5px;color:#7a4b00}
+.gate-note a{color:inherit;font-weight:700;text-decoration:underline}
+html.dim .gate-note{background:#332a1c;border-color:#5c4a2a;color:#f0d48f}
+@media (max-width:820px){.acct-form,.coach-card .acct-form,.acct-gate-cols{grid-template-columns:1fr}}
