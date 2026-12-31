@@ -744,6 +744,8 @@ body:has(.dialbar) .queuebar{bottom:140px}
 .coach-prov small{display:block;color:var(--muted);font-size:11px}
 .coach-dot{width:9px;height:9px;border-radius:50%;background:#b45309;flex:0 0 9px;box-shadow:0 0 0 3px rgba(180,83,9,.14)}
 .coach-prov.on .coach-dot{background:#059669;box-shadow:0 0 0 3px rgba(5,150,105,.15)}
+.coach-providers.compact{margin-bottom:12px}
+.coach-providers.compact .coach-prov{min-width:0;padding:5px 10px}
 .coach-provider-hint{margin:0 0 12px;color:var(--muted);font-size:11.5px;line-height:1.45}
 .coach-alert{margin:0 0 12px}
 .coach-studio-grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:12px;align-items:start}
@@ -759,6 +761,13 @@ body:has(.dialbar) .queuebar{bottom:140px}
 .coach-scenario.on{border-color:#2563eb;box-shadow:0 0 0 2px rgba(37,99,235,.16);background:rgba(37,99,235,.05)}
 .coach-card{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--panel);min-width:0}
 .coach-card h4{margin:0 0 4px;font-size:13px}
+.coach-delivery{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.coach-delivery>div{border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:var(--soft);display:flex;flex-direction:column;gap:2px}
+.coach-delivery b{font-size:16px;line-height:1.1}
+.coach-replay{margin-top:14px;border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--panel)}
+.coach-replay-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}
+.coach-replay-head h4{margin:0;font-size:13px}
+.coach-transcript{margin:0;padding:10px 12px;border-radius:10px;background:var(--soft);border:1px solid var(--line);font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto}
 .coach-persona{display:flex;flex-direction:column;gap:2px;margin:8px 0;font-size:12.5px}
 .coach-persona span{color:var(--muted);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;font-weight:700;margin-top:5px}
 .coach-persona p{margin:0}

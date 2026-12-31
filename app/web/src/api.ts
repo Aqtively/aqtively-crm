@@ -602,6 +602,20 @@ export interface CoachSessionSummary {
   source: string;
   summary: string | null;
   created_at: string;
+  has_transcript?: boolean;
+}
+
+export interface CoachSessionDetail extends Omit<CoachSessionSummary, 'has_transcript'> {
+  strengths: string[];
+  improvements: string[];
+  rubric: ScoreCriterion[];
+  compliance_flags: ComplianceFlag[];
+  missed_opportunities: string[];
+  better_response: string;
+  next_drill: string;
+  next_scenario: string | null;
+  transcript: string | null;
+  model_id: string | null;
 }
 
 export interface CoachProgress {
@@ -669,6 +683,7 @@ export interface CoachPlan {
   note: string;
   model: string;
   model_id: string;
+  created_at?: string;
 }
 
 export interface KbDocument {
@@ -1390,6 +1405,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  coachPlanLatest: () => request<{ plan: CoachPlan | null }>('/api/coach/plan'),
+  coachSession: (id: string) => request<{ session: CoachSessionDetail }>(`/api/coach/sessions/${id}`),
   aiCase: (payload: CaseReviewInput) =>
     request<CaseReview>('/api/ai/case', {
       method: 'POST',

@@ -10,6 +10,7 @@ import {
   type CoachPlan,
   type CoachProgress,
   type CoachScenarioPreset,
+  type CoachSessionDetail,
   type KbDocument,
   type KbSource,
   type LiveSuggestion,
@@ -143,7 +144,39 @@ function skillLabel(key: string, t: (k: string) => string): string {
   return (SKILL_KEYS as readonly string[]).includes(key) ? t(`coach.skill.${key}`) : key;
 }
 
-function ScorePanel({ score, onPractice }: { score: CallScore; onPractice?: (scenario: string) => void }) {
+interface DeliveryStats {
+  talkPct: number;
+  fillers: number;
+  avgWords: number;
+}
+
+const FILLER_RE = /\b(um+|uh+|like|you know|basically|actually|literally|sort of|kind of|i mean)\b/gi;
+
+/** Simple delivery numbers from the role-play transcript: talk share, filler words and turn length. */
+function deliveryStats(turns: Turn[]): DeliveryStats | null {
+  const words = (s: string) => (s.match(/\b[\w']+\b/g) ?? []).length;
+  const agentTurns = turns.filter((x) => x.role === 'user').map((x) => x.content.trim()).filter(Boolean);
+  if (agentTurns.length === 0) return null;
+  const agentWords = agentTurns.reduce((n, s) => n + words(s), 0);
+  const totalWords = turns.reduce((n, x) => n + words(x.content), 0);
+  if (agentWords === 0 || totalWords === 0) return null;
+  const fillers = (agentTurns.join(' ').match(FILLER_RE) ?? []).length;
+  return {
+    talkPct: Math.round((agentWords / totalWords) * 100),
+    fillers,
+    avgWords: Math.round(agentWords / agentTurns.length),
+  };
+}
+
+function ScorePanel({
+  score,
+  onPractice,
+  delivery,
+}: {
+  score: CallScore;
+  onPractice?: (scenario: string) => void;
+  delivery?: DeliveryStats | null;
+}) {
   const { t } = useI18n();
   const rubric = score.rubric ?? [];
   const flags = score.compliance_flags ?? [];
@@ -163,6 +196,17 @@ function ScorePanel({ score, onPractice }: { score: CallScore; onPractice?: (sce
           <p style={{ margin: '3px 0 0', fontSize: 13 }}>{score.summary}</p>
         </div>
       </div>
+
+      {delivery && (
+        <>
+          <div className="section-title">{t('coach.delivery')}</div>
+          <div className="coach-delivery">
+            <div><span className="helper">{t('coach.talkRatio')}</span><b>{delivery.talkPct}%</b></div>
+            <div><span className="helper">{t('coach.fillers')}</span><b>{delivery.fillers}</b></div>
+            <div><span className="helper">{t('coach.avgTurn')}</span><b>{delivery.avgWords}</b></div>
+          </div>
+        </>
+      )}
 
       {rubric.length > 0 && (
         <>
@@ -267,6 +311,11 @@ function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (sce
   const [planBusy, setPlanBusy] = useState(false);
   const [planError, setPlanError] = useState(false);
 
+  // Saved call review
+  const [session, setSession] = useState<CoachSessionDetail | null>(null);
+  const [sessionBusy, setSessionBusy] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState(false);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -277,7 +326,23 @@ function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (sce
     } finally {
       setLoading(false);
     }
+    // The latest saved coaching plan survives a reload or tab switch.
+    api.coachPlanLatest().then((r) => setPlan(r.plan)).catch(() => undefined);
   }, []);
+
+  async function openSession(id: string) {
+    if (sessionBusy) return;
+    setSessionError(false);
+    setSessionBusy(id);
+    try {
+      const res = await api.coachSession(id);
+      setSession(res.session);
+    } catch {
+      setSessionError(true);
+    } finally {
+      setSessionBusy(null);
+    }
+  }
 
   useEffect(() => {
     void load();
@@ -345,6 +410,11 @@ function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (sce
         </button>
         {plan && (
           <div style={{ marginTop: 12 }}>
+            {plan.created_at && (
+              <p className="helper" style={{ margin: '0 0 4px' }}>
+                {t('plan.saved')} · {String(plan.created_at).slice(0, 10)}
+              </p>
+            )}
             {plan.headline && <p className="coach-cue" style={{ marginBottom: 4 }}>{plan.headline}</p>}
             {plan.summary && <p style={{ margin: '0 0 8px', fontSize: 13 }}>{plan.summary}</p>}
             {plan.focus.length > 0 && (
@@ -457,6 +527,7 @@ function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (sce
           </div>
 
           <div className="section-title">{t('progress.recent')}</div>
+          {sessionError && <div className="form-error" style={{ marginBottom: 8 }}>{t('coach.sessionError')}</div>}
           <ul className="steps" style={{ listStyle: 'none', paddingLeft: 0 }}>
             {recent.map((s) => (
               <li key={s.id} style={{ display: 'flex', gap: 10, alignItems: 'baseline', marginBottom: 6 }}>
@@ -470,10 +541,45 @@ function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (sce
                   </div>
                   {s.summary && <div className="helper">{s.summary}</div>}
                 </div>
+                {s.has_transcript && (
+                  <button type="button" className="btn sm" onClick={() => void openSession(s.id)} disabled={sessionBusy === s.id}>
+                    {sessionBusy === s.id ? t('coach.loadingSession') : t('coach.review')}
+                  </button>
+                )}
                 <small className="muted">{String(s.created_at).slice(0, 10)}</small>
               </li>
             ))}
           </ul>
+
+          {session && (
+            <div className="coach-replay">
+              <div className="coach-replay-head">
+                <h4>{t('coach.replayTitle')} · {String(session.created_at).slice(0, 10)}</h4>
+                <button type="button" className="btn sm" onClick={() => setSession(null)}>{t('coach.close')}</button>
+              </div>
+              {session.transcript && (
+                <>
+                  <div className="section-title">{t('coach.transcript')}</div>
+                  <pre className="coach-transcript">{session.transcript}</pre>
+                </>
+              )}
+              <ScorePanel
+                score={{
+                  score: session.score,
+                  summary: session.summary ?? '',
+                  strengths: session.strengths,
+                  improvements: session.improvements,
+                  rubric: session.rubric,
+                  compliance_flags: session.compliance_flags,
+                  missed_opportunities: session.missed_opportunities,
+                  better_response: session.better_response,
+                  next_drill: session.next_drill,
+                  next_scenario: session.next_scenario,
+                }}
+                onPractice={onPractice}
+              />
+            </div>
+          )}
         </>
       )}
     </div>
@@ -1134,7 +1240,7 @@ export function CoachPage() {
   const [presetNotice, setPresetNotice] = useState<string | null>(null);
   const [presetError, setPresetError] = useState(false);
 
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const chatRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
   // Score a pasted transcript
@@ -1150,7 +1256,9 @@ export function CoachPage() {
   }, []);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ block: 'end' });
+    // Scroll only the chat box, so the page does not jump while the agent types.
+    const el = chatRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [turns.length, busy, hint]);
 
   useEffect(() => {
@@ -1165,7 +1273,7 @@ export function CoachPage() {
     };
   }, []);
 
-  const callActive = turns.length > 0;
+  const callActive = turns.length > 0 && !feedback;
   useEffect(() => {
     if (!callActive) {
       setElapsed(0);
@@ -1462,18 +1570,34 @@ export function CoachPage() {
         </div>
       </div>
 
-      <div className="coach-providers">
-        {(status.providers ?? []).map((p) => (
-          <div key={p.key} className={`coach-prov${p.configured ? ' on' : ''}`}>
-            <span className="coach-dot" />
-            <div>
-              <b>{p.label}</b>
-              <small>{p.configured ? t('coach.providerOn') : t('coach.providerOff')}</small>
+      {(status.providers ?? []).some((p) => p.configured) ? (
+        <div className="coach-providers compact">
+          {(status.providers ?? []).filter((p) => p.configured).map((p) => (
+            <div key={p.key} className="coach-prov on">
+              <span className="coach-dot" />
+              <div>
+                <b>{p.label}</b>
+                <small>{t('coach.providerOn')}</small>
+              </div>
             </div>
+          ))}
+        </div>
+      ) : (
+        <>
+          <div className="coach-providers">
+            {(status.providers ?? []).map((p) => (
+              <div key={p.key} className="coach-prov">
+                <span className="coach-dot" />
+                <div>
+                  <b>{p.label}</b>
+                  <small>{t('coach.providerOff')}</small>
+                </div>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
-      <p className="coach-provider-hint">{t('coach.providerHint')}</p>
+          <p className="coach-provider-hint">{t('coach.providerHint')}</p>
+        </>
+      )}
 
       {!status.configured && (
         <div className="panel panelpad coach-alert">
@@ -1486,25 +1610,28 @@ export function CoachPage() {
         <div className="panelpad" style={{ paddingBottom: 0 }}>
           <ModelSelect models={status.models} value={modelChoice} onChange={chooseModel} />
         </div>
-        <div className="tabs">
-          <button type="button" className={`tab${tab === 'roleplay' ? ' on' : ''}`} onClick={() => setTab('roleplay')}>
-            {t('coach.tab.roleplay')}
-          </button>
-          <button type="button" className={`tab${tab === 'score' ? ' on' : ''}`} onClick={() => setTab('score')}>
-            {t('coach.tab.score')}
-          </button>
-          <button type="button" className={`tab${tab === 'case' ? ' on' : ''}`} onClick={() => setTab('case')}>
-            {t('coach.tab.case')}
-          </button>
-          <button type="button" className={`tab${tab === 'progress' ? ' on' : ''}`} onClick={() => setTab('progress')}>
-            {t('coach.tab.progress')}
-          </button>
-          <button type="button" className={`tab${tab === 'study' ? ' on' : ''}`} onClick={() => setTab('study')}>
-            {t('coach.tab.study')}
-          </button>
-          <button type="button" className={`tab${tab === 'knowledge' ? ' on' : ''}`} onClick={() => setTab('knowledge')}>
-            {t('coach.tab.knowledge')}
-          </button>
+        <div className="tabs" role="tablist">
+          {(
+            [
+              ['roleplay', 'coach.tab.roleplay'],
+              ['score', 'coach.tab.score'],
+              ['case', 'coach.tab.case'],
+              ['progress', 'coach.tab.progress'],
+              ['study', 'coach.tab.study'],
+              ['knowledge', 'coach.tab.knowledge'],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={tab === key}
+              className={`tab${tab === key ? ' on' : ''}`}
+              onClick={() => setTab(key)}
+            >
+              {t(label)}
+            </button>
+          ))}
         </div>
 
         {tab === 'roleplay' && (
@@ -1593,7 +1720,7 @@ export function CoachPage() {
                   </div>
                 )}
 
-                <div className="chatlog" style={{ maxHeight: 400, marginTop: 14 }}>
+                <div className="chatlog" ref={chatRef} aria-live="polite" style={{ maxHeight: 400, marginTop: 14 }}>
                   {turns.length === 0 && (
                     <div className="chatmsg in"><div className="bubble">{t('coach.startHint')}</div></div>
                   )}
@@ -1610,7 +1737,6 @@ export function CoachPage() {
                     </div>
                   ))}
                   {busy && <div className="chatmsg in"><div className="bubble">{t('coach.thinking')}</div></div>}
-                  <div ref={endRef} />
                 </div>
 
                 {hintError && <div className="form-error" style={{ marginTop: 10 }}>{t('coach.hintError')}</div>}
@@ -1668,7 +1794,7 @@ export function CoachPage() {
 
                 {feedback && (
                   <div style={{ marginTop: 14 }}>
-                    <ScorePanel score={feedback} onPractice={practice} />
+                    <ScorePanel score={feedback} onPractice={practice} delivery={deliveryStats(turns)} />
                   </div>
                 )}
               </div>

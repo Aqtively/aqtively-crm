@@ -804,6 +804,153 @@ describe('coach studio: scenario builder, saved scenarios, line coach and plan',
     const audit = await db.query("select 1 from audit_events where action = 'ai.coach_plan'");
     expect(audit.rowCount).toBe(1);
 
+    // The plan is saved, so it survives a reload or tab switch.
+    const savedPlan = await app.inject({ method: 'GET', url: '/api/coach/plan', headers: { cookie } });
+    expect(savedPlan.statusCode).toBe(200);
+    expect(savedPlan.json().plan).toMatchObject({ headline: 'Sharpen discovery in three calls' });
+    expect(savedPlan.json().plan.created_at).toEqual(expect.any(String));
+    expect((await app.inject({ method: 'GET', url: '/api/coach/plan' })).statusCode).toBe(401);
+
     expect((await app.inject({ method: 'POST', url: '/api/coach/plan', payload: {} })).statusCode).toBe(401);
+  });
+
+  it('flags banned promises with a fixed phrase check, saves the transcript and keeps sessions private', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  score: 92,
+                  summary: 'Strong call.',
+                  strengths: ['Good tone'],
+                  improvements: [],
+                  rubric: [{ key: 'compliance', score: 10, note: 'Clean.' }],
+                  compliance_flags: [],
+                  missed_opportunities: [],
+                  better_response: '',
+                }),
+              },
+            },
+          ],
+        }),
+      ),
+    );
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/ai/score',
+      headers: { cookie },
+      payload: {
+        source: 'roleplay',
+        scenario: 'final_expense',
+        transcript: 'Agent: You are guaranteed approval today and the payout is tax-free.\nProspect: That sounds great.',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    // The model returned no flags, but the fixed phrase check still adds them.
+    expect(body.compliance_flags.length).toBeGreaterThanOrEqual(2);
+    expect(body.compliance_flags[0].severity).toBe('high');
+    const issues = body.compliance_flags.map((f: { issue: string }) => f.issue).join(' ');
+    expect(issues).toContain('approved');
+    expect(issues).toContain('tax');
+    expect(body.session_id).toEqual(expect.any(String));
+
+    const detail = await app.inject({ method: 'GET', url: `/api/coach/sessions/${body.session_id}`, headers: { cookie } });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json().session.transcript).toContain('guaranteed approval');
+    expect(detail.json().session.compliance_flags.length).toBeGreaterThanOrEqual(2);
+    expect(detail.json().session.summary).toBe('Strong call.');
+
+    const progress = await app.inject({ method: 'GET', url: '/api/coach/progress', headers: { cookie } });
+    expect(progress.json().recent[0].has_transcript).toBe(true);
+
+    const audit = await db.query("select 1 from audit_events where action = 'ai.coach_scored'");
+    expect(audit.rowCount).toBe(1);
+
+    // Another agent cannot open this session, and bad ids are 404.
+    const otherEmail = 'agent4@test.local';
+    await db.query(
+      `INSERT INTO users (id, tenant_id, email, email_normalized, password_hash, full_name, role)
+       VALUES ($1, $2, $3, $3, $4, 'Agent Four', 'agent')`,
+      [uuid(), TENANT_A, otherEmail, await hashPassword(OWNER_PASSWORD)],
+    );
+    const otherLogin = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: otherEmail, password: OWNER_PASSWORD } });
+    const raw = otherLogin.headers['set-cookie'];
+    const otherCookie = (Array.isArray(raw) ? raw[0] : String(raw)).split(';')[0];
+    const otherDetail = await app.inject({ method: 'GET', url: `/api/coach/sessions/${body.session_id}`, headers: { cookie: otherCookie } });
+    expect(otherDetail.statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: `/api/coach/sessions/${body.session_id}` })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'GET', url: '/api/coach/sessions/not-a-uuid', headers: { cookie } })).statusCode).toBe(404);
+  });
+
+  it('repairs a bad JSON answer and keeps a generated opening line out of the chat history', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    const bodies: { messages: { role: string; content: string }[] }[] = [];
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(async (_url: string, init?: { body?: string }) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse({ choices: [{ message: { content: 'Sure! Here is the feedback: score 7' } }] });
+      })
+      .mockImplementationOnce(async (_url: string, init?: { body?: string }) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  score: 7,
+                  verdict: 'Clear and warm.',
+                  strengths: ['Friendly opener'],
+                  fixes: [],
+                  stronger_lines: ['Can I ask a quick question about your family?'],
+                  why: 'It invites a reply.',
+                }),
+              },
+            },
+          ],
+        });
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/coach/line',
+      headers: { cookie },
+      payload: { line: 'Hi, do you have a minute?' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ score: 7, verdict: 'Clear and warm.' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bodies[1].messages[bodies[1].messages.length - 1].content).toContain('not valid JSON');
+
+    // A generated prospect opens the call; that opening line must not be an assistant-first chat turn.
+    let coachBody: { messages: { role: string; content: string }[] } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        coachBody = JSON.parse(String(init?.body));
+        return jsonResponse({ choices: [{ message: { content: 'Who is this? I am driving.' } }] });
+      }),
+    );
+    const coach = await app.inject({
+      method: 'POST',
+      url: '/api/ai/coach',
+      headers: { cookie },
+      payload: {
+        scenario: 'cold_call',
+        message: 'Hi, this is Walter with Aqtively.',
+        history: [{ role: 'assistant', content: 'Who is this? I am driving.' }],
+      },
+    });
+    expect(coach.statusCode).toBe(200);
+    expect(coachBody).not.toBeNull();
+    expect(coachBody!.messages[0].content).toContain('Who is this? I am driving.');
+    expect(coachBody!.messages.some((m, i) => i > 0 && m.role === 'assistant')).toBe(false);
   });
 });

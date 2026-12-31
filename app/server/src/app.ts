@@ -46,8 +46,8 @@ import { agentReply, getConversation, listConversations, startChat, visitorMessa
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
 import {
-  aiStatus, assistantAsk, caseReview, coachGenerateScenario, coachLineFeedback, coachPlan, coachProgress, coachReply, deleteCoachScenario,
-  listCoachScenarios, liveSuggest, saveCoachScenario, scoreCall, studioScript, studyAnswer, suggestReply,
+  aiStatus, assistantAsk, caseReview, coachGenerateScenario, coachLineFeedback, coachPlan, coachProgress, coachReply, coachSessionDetail, deleteCoachScenario,
+  latestCoachPlan, listCoachScenarios, liveSuggest, saveCoachScenario, scoreCall, studioScript, studyAnswer, suggestReply,
 } from './ai.js';
 import { addDocument, deleteDocument, listDocuments } from './knowledge.js';
 import {
@@ -1063,7 +1063,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = aiScoreSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await scoreCall(parsed.data, pool, config.tenantId, user.id);
+      return await scoreCall(parsed.data, pool, config.tenantId, user.id, req.ip);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1103,7 +1103,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = coachScenarioGenSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await coachGenerateScenario(parsed.data);
+      return await withTenant(config.tenantId, (c) => coachGenerateScenario(parsed.data, c, config.tenantId, user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1152,6 +1152,27 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
       return await coachLineFeedback(parsed.data);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.get('/api/coach/plan', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const plan = await withTenant(config.tenantId, (c) => latestCoachPlan(c, config.tenantId, user.id));
+    return { plan };
+  });
+
+  app.get('/api/coach/sessions/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const session = await withTenant(config.tenantId, (c) => coachSessionDetail(c, config.tenantId, user.id, id));
+      return { session };
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
