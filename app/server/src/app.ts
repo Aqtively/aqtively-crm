@@ -35,7 +35,10 @@ import {
 } from './business.js';
 import {
   businessSchema, businessPersonSchema, businessAdvisorSchema, businessCoverageSchema,
+  assessmentSchema, businessAssessmentIntakeSchema,
 } from './schemas.js';
+import { saveAssessment } from './businessAssessment.js';
+import { ingestBusinessAssessment } from './businessIntake.js';
 import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
   addNote, bulkUpdateLeadLanguage, createLead, createReferral, getDashboard, getLeadDetail, listLeads, softDeleteLeads, updateLead,
@@ -135,6 +138,14 @@ function setChatCors(reply: FastifyReply): void {
   reply.header('Access-Control-Allow-Origin', '*');
   reply.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   reply.header('Access-Control-Allow-Headers', 'content-type, x-chat-token');
+  reply.header('Access-Control-Max-Age', '600');
+}
+
+// Public website intake for the Business Protection assessment (x-api-key header).
+function setAssessmentCors(reply: FastifyReply): void {
+  reply.header('Access-Control-Allow-Origin', '*');
+  reply.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  reply.header('Access-Control-Allow-Headers', 'content-type, x-api-key, idempotency-key');
   reply.header('Access-Control-Max-Age', '600');
 }
 
@@ -479,6 +490,64 @@ export async function buildApp(): Promise<FastifyInstance> {
       possible_duplicate: result.possibleDuplicate,
       do_not_contact: result.doNotContact,
     });
+  });
+
+  // ---------- Business Protection assessment intake from a website (Prospectier) ----------
+  app.options('/api/v1/ingest/business-assessment', async (_req, reply) => {
+    setAssessmentCors(reply);
+    return reply.code(204).send();
+  });
+
+  app.post('/api/v1/ingest/business-assessment', async (req, reply) => {
+    setAssessmentCors(reply);
+    const apiKey = req.headers['x-api-key'];
+    if (typeof apiKey !== 'string' || apiKey.length < 10) {
+      return reply.code(401).send({ error: 'invalid_api_key' });
+    }
+    const parsed = businessAssessmentIntakeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(422).send({
+        error: 'validation_error',
+        issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+      });
+    }
+    const idemHeader = req.headers['idempotency-key'];
+    const idempotencyKey = typeof idemHeader === 'string' && idemHeader.trim() ? idemHeader.trim().slice(0, 200) : null;
+    try {
+      const result = await withTenant(config.tenantId, async (client) => {
+        const keyRow = await findApiKey(client, apiKey, config.tenantId);
+        if (!keyRow) return { authError: true as const };
+        const owner = await client.query(
+          "select id from users where role = 'owner' and is_active = 1 and tenant_id = $1 order by created_at asc limit 1",
+          [config.tenantId],
+        );
+        const r = await ingestBusinessAssessment(client, config.tenantId, parsed.data, {
+          sourceKey: keyRow.source_key,
+          assignedUserId: owner.rows[0]?.id ?? null,
+          idempotencyKey,
+          ip: req.ip,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        return { ...r, authError: false as const };
+      });
+      if (result.authError) return reply.code(401).send({ error: 'invalid_api_key' });
+      if (result.leadCreated || result.businessCreated) kickPushOutbox();
+      return reply.code(result.idempotent ? 200 : 201).send({
+        lead_id: result.leadId,
+        person_id: result.personId,
+        business_id: result.businessId,
+        readiness_score: result.readinessScore,
+        readiness_band: result.readinessBand,
+        lead_created: result.leadCreated,
+        business_created: result.businessCreated,
+        idempotent: result.idempotent,
+        possible_duplicate: result.possibleDuplicate,
+        do_not_contact: result.doNotContact,
+      });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
   });
 
   // ---------- universal calendar booking intake (any calendar tool, any key) ----------
@@ -2134,6 +2203,25 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
       const business = await withTenant(config.tenantId, (c) => deleteBusinessCoverage(c, config.tenantId, id, coverageId, user.id, req.ip));
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  // Business Protection step 3: save the 12-question assessment and get scores, estimates and strategies.
+  app.post('/api/businesses/:id/assessment', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = assessmentSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, async (c) => {
+        await saveAssessment(c, config.tenantId, id, parsed.data, { userId: user.id, ip: req.ip, source: 'crm' });
+        return getBusinessDetail(c, config.tenantId, id);
+      });
       return { business };
     } catch (e) {
       return businessFail(reply, e);

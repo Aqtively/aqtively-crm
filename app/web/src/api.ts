@@ -1078,6 +1078,83 @@ export interface BusinessDetail extends Business {
   people: BusinessPerson[];
   advisors: BusinessAdvisor[];
   coverage: BusinessCoverage[];
+  assessment: BusinessAssessment | null;
+}
+
+// ---------- Business Protection assessment ----------
+export type AssessmentQuestionKey =
+  | 'owner_dependence' | 'key_person_impact' | 'absence_runway' | 'buy_sell_status' | 'reserve_funding'
+  | 'key_person_coverage' | 'debt_coverage' | 'customer_concentration' | 'owner_age_band' | 'tenure'
+  | 'advisors' | 'succession';
+
+// The 12 required answers plus optional numbers that feed the estimates.
+export interface AssessmentAnswers {
+  owner_dependence: string;
+  key_person_impact: string;
+  absence_runway: string;
+  buy_sell_status: string;
+  reserve_funding: string;
+  key_person_coverage: string;
+  debt_coverage: string;
+  customer_concentration: string;
+  owner_age_band: string;
+  tenure: string;
+  advisors: string;
+  succession: string;
+  owners_count: number | null;
+  main_owner_share_pct: number | null;
+  key_person_name: string | null;
+  key_person_role: string | null;
+  key_person_salary: number | null;
+  key_person_revenue_pct: number | null;
+  recovery_months: number | null;
+  buy_sell_funding: number | null;
+  exec_bonus_pct: number | null;
+  split_dollar_premium: number | null;
+  split_dollar_employer_pct: number | null;
+  notes: string | null;
+}
+
+export interface AssessmentBreakdownItem {
+  key: AssessmentQuestionKey;
+  value: string;
+  points: number;
+  max: number;
+}
+
+export interface AssessmentEstimate {
+  id: 'key_person' | 'buy_sell' | 'loan' | 'lost_profit' | 'exec_bonus' | 'split_dollar';
+  amount: number | null;
+  inputs: Record<string, number | null>;
+  methods?: Record<string, number | null>;
+  missing: string[];
+}
+
+export interface AssessmentRecommendation {
+  key: string;
+  priority: 'high' | 'medium' | 'low';
+  reasons: string[];
+  products: string[];
+}
+
+export interface AssessmentResult {
+  score: number;
+  band: 'critical' | 'exposed' | 'developing' | 'strong';
+  breakdown: AssessmentBreakdownItem[];
+  estimates: AssessmentEstimate[];
+  recommendations: AssessmentRecommendation[];
+}
+
+export interface BusinessAssessment {
+  id: string;
+  business_id: string;
+  answers: AssessmentAnswers;
+  results: AssessmentResult;
+  readiness_score: number;
+  readiness_band: string;
+  source: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export type BusinessPayload = Omit<Business, 'id' | 'people_count' | 'key_people_count' | 'owners_count' | 'coverage_count' | 'created_at' | 'updated_at'>;
@@ -1553,6 +1630,11 @@ export const api = {
     }),
   deleteBusinessCoverage: (businessId: string, coverageId: string) =>
     request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/coverage/${coverageId}`, { method: 'DELETE' }),
+  saveBusinessAssessment: (businessId: string, answers: AssessmentAnswers) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/assessment`, {
+      method: 'POST',
+      body: JSON.stringify(answers),
+    }),
   messageStatus: () => request<MessageStatus>('/api/messages/status'),
   sendMessages: (payload: { channel: MessageChannel; body: string; lead_ids: string[] }) =>
     request<MessageCampaignResult>('/api/messages/campaigns', {

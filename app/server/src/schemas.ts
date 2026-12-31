@@ -891,3 +891,74 @@ export const businessCoverageSchema = z.object({
   notes: optionalText(1000),
 });
 export type BusinessCoverageInput = z.infer<typeof businessCoverageSchema>;
+
+// ---------- Business Protection step 3: 12-question dependency assessment ----------
+// Allowed answers per question. The scoring weights live in businessAssessment.ts.
+export const ASSESSMENT_QUESTION_KEYS = [
+  'owner_dependence', 'key_person_impact', 'absence_runway', 'buy_sell_status', 'reserve_funding',
+  'key_person_coverage', 'debt_coverage', 'customer_concentration', 'owner_age_band', 'tenure',
+  'advisors', 'succession',
+] as const;
+export type AssessmentQuestionKey = (typeof ASSESSMENT_QUESTION_KEYS)[number];
+
+const pctAmount = z.number().min(0).max(100).optional().nullable();
+const nonNeg = z.number().min(0).max(1_000_000_000_000).optional().nullable();
+const smallCount = z.number().int().min(1).max(10000).optional().nullable();
+
+// The 12 required answers plus optional numbers that feed the estimates.
+export const assessmentSchema = z.object({
+  owner_dependence: z.enum(['high', 'some', 'low']),
+  key_person_impact: z.enum(['critical', 'moderate', 'minimal']),
+  absence_runway: z.enum(['under_1m', '1_3m', 'over_3m']),
+  buy_sell_status: z.enum(['none', 'informal', 'review', 'funded']),
+  reserve_funding: z.enum(['none', 'some', 'full']),
+  key_person_coverage: z.enum(['none', 'unsure', 'partial', 'adequate']),
+  debt_coverage: z.enum(['none', 'some', 'full']),
+  customer_concentration: z.enum(['over_50', '25_50', 'under_25']),
+  owner_age_band: z.enum(['65_plus', '55_64', 'under_55']),
+  tenure: z.enum(['under_3', '3_10', 'over_10']),
+  advisors: z.enum(['none', 'one', 'both']),
+  succession: z.enum(['none', 'informal', 'written']),
+  owners_count: smallCount,
+  main_owner_share_pct: pctAmount,
+  key_person_name: optionalText(160),
+  key_person_role: optionalText(120),
+  key_person_salary: nonNeg,
+  key_person_revenue_pct: pctAmount,
+  recovery_months: z.number().int().min(0).max(120).optional().nullable(),
+  buy_sell_funding: nonNeg,
+  exec_bonus_pct: pctAmount,
+  split_dollar_premium: nonNeg,
+  split_dollar_employer_pct: pctAmount,
+  notes: optionalText(2000),
+});
+export type AssessmentInput = z.infer<typeof assessmentSchema>;
+
+// Business details a website form can send with the assessment answers. All optional.
+export const assessmentIntakeBusinessSchema = z.object({
+  name: z.string().trim().min(1).max(160).optional().nullable(),
+  dba: optionalText(160),
+  entity_type: z.enum(BUSINESS_ENTITY_TYPES).optional().nullable(),
+  industry: optionalText(120),
+  website: optionalText(300),
+  phone: optionalText(40),
+  email: optionalEmail,
+  address_line1: optionalText(200),
+  city: optionalText(120),
+  state: z.string().trim().regex(/^[A-Za-z]{2}$/, 'invalid_state').transform((s) => s.toUpperCase()).optional().nullable(),
+  zip: optionalText(20),
+  years_open: z.number().int().min(0).max(200).optional().nullable(),
+  employees: z.number().int().min(0).max(1_000_000).optional().nullable(),
+  annual_revenue: positiveAmount,
+  net_profit: moneyAmount,
+  total_debt: positiveAmount,
+  business_value: positiveAmount,
+});
+export type AssessmentIntakeBusiness = z.infer<typeof assessmentIntakeBusinessSchema>;
+
+// Public website intake: contact fields (same rules as a lead), optional business details and answers.
+export const businessAssessmentIntakeSchema = leadInputSchema.extend({
+  business: assessmentIntakeBusinessSchema.optional().nullable(),
+  answers: assessmentSchema,
+});
+export type BusinessAssessmentIntake = z.infer<typeof businessAssessmentIntakeSchema>;

@@ -4,6 +4,7 @@ import { DomainError } from './errors.js';
 import type {
   BusinessAdvisorInput, BusinessCoverageInput, BusinessInput, BusinessPersonInput, BusinessStage,
 } from './schemas.js';
+import { getAssessment, type BusinessAssessment } from './businessAssessment.js';
 
 /**
  * Business Protection workspace: business records, owners and key people, advisors
@@ -88,6 +89,7 @@ export interface BusinessDetail extends Business {
   people: BusinessPerson[];
   advisors: BusinessAdvisor[];
   coverage: BusinessCoverage[];
+  assessment: BusinessAssessment | null;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -339,6 +341,7 @@ export async function getBusinessDetail(client: Db, tenantId: string, id: string
     people: peopleRes.rows.map(publicPerson),
     advisors: advisorsRes.rows.map(publicAdvisor),
     coverage: coverageRes.rows.map(publicCoverage),
+    assessment: await getAssessment(client, tenantId, id),
   };
 }
 

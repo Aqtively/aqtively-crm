@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import {
   api,
+  type AssessmentAnswers,
+  type AssessmentEstimate,
+  type AssessmentQuestionKey,
   type Business,
   type BusinessAdvisor,
   type BusinessAdvisorPayload,
   type BusinessCoverage,
   type BusinessCoveragePayload,
+  type BusinessAssessment,
   type BusinessDetail,
   type BusinessPayload,
   type BusinessPerson,
@@ -30,10 +34,11 @@ const PRODUCTS = [
   'mortgage_protection', 'business_protection', 'key_person', 'buy_sell', 'annuity', 'will_trust', 'other',
 ] as const;
 
-type Tab = 'overview' | 'people' | 'advisors' | 'coverage';
+type Tab = 'overview' | 'assessment' | 'people' | 'advisors' | 'coverage';
 
 type ModalState =
   | { kind: 'business'; editing: BusinessDetail | null }
+  | { kind: 'assessment' }
   | { kind: 'person'; editing: BusinessPerson | null }
   | { kind: 'advisor'; editing: BusinessAdvisor | null }
   | { kind: 'coverage'; editing: BusinessCoverage | null };
@@ -266,6 +271,7 @@ export function BusinessPage() {
 
   const tabCount: Record<Tab, number | null> = {
     overview: null,
+    assessment: null,
     people: detail?.people.length ?? 0,
     advisors: detail?.advisors.length ?? 0,
     coverage: detail?.coverage.length ?? 0,
@@ -438,6 +444,9 @@ export function BusinessPage() {
               </div>
 
               {tab === 'overview' && <OverviewTab business={detail} />}
+              {tab === 'assessment' && (
+                <AssessmentTab business={detail} onEdit={() => setModal({ kind: 'assessment' })} />
+              )}
               {tab === 'people' && (
                 <PeopleTab
                   business={detail}
@@ -477,6 +486,16 @@ export function BusinessPage() {
             setDetail(b);
             setSelectedId(b.id);
             void load();
+          }}
+        />
+      )}
+      {modal?.kind === 'assessment' && detail && (
+        <AssessmentFormModal
+          business={detail}
+          onClose={() => setModal(null)}
+          onSaved={(b) => {
+            setModal(null);
+            applyDetail(b);
           }}
         />
       )}
@@ -1340,6 +1359,374 @@ function CoverageFormModal({
           <button type="button" className="btn" onClick={onClose} disabled={busy}>{t('biz.form.cancel')}</button>
           <button type="submit" className="btn primary" disabled={busy}>
             {busy ? t('biz.form.saving') : t('biz.coverage.save')}
+          </button>
+        </div>
+      </form>
+    </ModalShell>
+  );
+}
+
+// ---------- Business Dependency Assessment (Step 3) ----------
+
+const ASSESSMENT_QUESTIONS: { key: AssessmentQuestionKey; options: readonly string[] }[] = [
+  { key: 'owner_dependence', options: ['high', 'some', 'low'] },
+  { key: 'key_person_impact', options: ['critical', 'moderate', 'minimal'] },
+  { key: 'absence_runway', options: ['under_1m', '1_3m', 'over_3m'] },
+  { key: 'buy_sell_status', options: ['none', 'informal', 'review', 'funded'] },
+  { key: 'reserve_funding', options: ['none', 'some', 'full'] },
+  { key: 'key_person_coverage', options: ['none', 'unsure', 'partial', 'adequate'] },
+  { key: 'debt_coverage', options: ['none', 'some', 'full'] },
+  { key: 'customer_concentration', options: ['over_50', '25_50', 'under_25'] },
+  { key: 'owner_age_band', options: ['65_plus', '55_64', 'under_55'] },
+  { key: 'tenure', options: ['under_3', '3_10', 'over_10'] },
+  { key: 'advisors', options: ['none', 'one', 'both'] },
+  { key: 'succession', options: ['none', 'informal', 'written'] },
+];
+
+function estimateValueText(key: string, value: number | null, t: (k: string, v?: Record<string, string | number>) => string): string {
+  if (value === null || value === undefined) return '—';
+  if (key.endsWith('_pct')) return `${value}%`;
+  if (key === 'recovery_months') return t('biz.assess.monthsValue', { n: value });
+  return money(value);
+}
+
+function AssessmentTab({ business, onEdit }: { business: BusinessDetail; onEdit: () => void }) {
+  const { t } = useI18n();
+  const a: BusinessAssessment | null = business.assessment;
+
+  const webCard = (
+    <div className="biz-webcard">
+      <div className="biz-webcard-head">
+        <Icon name="file" size={15} />
+        <b>{t('biz.assess.webTitle')}</b>
+      </div>
+      <p className="helper">{t('biz.assess.webBody')}</p>
+      <div className="biz-weblink">
+        <span>{t('biz.assess.webExampleLabel')}:</span> <code>app/examples/prospectier-assessment.html</code>
+      </div>
+    </div>
+  );
+
+  if (!a) {
+    return (
+      <div className="biz-tabpane">
+        <div className="biz-emptyassess">
+          <div className="biz-emptyassess-body">
+            <h3>{t('biz.assess.introTitle')}</h3>
+            <p>{t('biz.assess.introBody')}</p>
+          </div>
+          <button type="button" className="btn primary" onClick={onEdit}>
+            {t('biz.assess.start')}
+          </button>
+        </div>
+        {webCard}
+      </div>
+    );
+  }
+
+  const res = a.results;
+  return (
+    <div className="biz-tabpane biz-assess">
+      <div className={`biz-scorecard band-${res.band}`}>
+        <div className="biz-scorenum">
+          {a.readiness_score}
+          <span>/100</span>
+        </div>
+        <div className="biz-scorebody">
+          <div className="biz-scorehead">
+            <b>{t('biz.assess.scoreTitle')}</b>
+            <span className={`biz-band biz-band-${res.band}`}>{t(`biz.assess.band.${res.band}`)}</span>
+          </div>
+          <div className="biz-scorebar" aria-hidden="true">
+            <span style={{ width: `${a.readiness_score}%` }} />
+          </div>
+          <small className="muted">{t('biz.assess.bandHint')}</small>
+          <div className="biz-scoremeta">
+            <span>{a.source === 'website' ? t('biz.assess.source.website') : t('biz.assess.source.crm')}</span>
+            <span>{t('biz.assess.updated', { date: new Date(a.updated_at).toLocaleDateString() })}</span>
+          </div>
+        </div>
+        <button type="button" className="btn sm biz-scoreedit" onClick={onEdit}>
+          {t('biz.assess.editAnswers')}
+        </button>
+      </div>
+
+      <div className="biz-formulanote">
+        <b>{t('biz.assess.formulaTitle')}.</b> {t('biz.assess.formulaBody')}
+      </div>
+
+      <div className="section-title">{t('biz.assess.estTitle')}</div>
+      <p className="helper biz-est-note">{t('biz.assess.estimateNote')}</p>
+      <div className="biz-estgrid">
+        {res.estimates.map((e: AssessmentEstimate) => {
+          const missingText = e.missing.map((k) => t(`biz.est.input.${k}`)).join(', ');
+          return (
+            <div key={e.id} className={`biz-est${e.amount === null ? ' missing' : ''}`}>
+              <div className="biz-est-name">{t(`biz.est.${e.id}.title`)}</div>
+              <div className="biz-est-amount">{e.amount === null ? '—' : money(e.amount)}</div>
+              {e.amount !== null && e.missing.length > 0 && (
+                <div className="biz-est-warn">{t('biz.assess.partialAdd', { fields: missingText })}</div>
+              )}
+              {e.amount === null && e.missing.length > 0 && (
+                <div className="biz-est-warn">{t('biz.assess.missingAll', { fields: missingText })}</div>
+              )}
+              {e.methods && (
+                <div className="biz-est-methods">
+                  {Object.entries(e.methods).map(([mk, mv]) => (
+                    <div key={mk}>
+                      <span>{t(`biz.est.${e.id}.${mk === 'revenue_method' ? 'revenueMethod' : 'salaryMethod'}`)}</span>
+                      <b>{mv === null ? '—' : money(mv)}</b>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="biz-est-formula">{t(`biz.est.${e.id}.formula`)}</div>
+              <div className="biz-est-inputs">
+                {Object.entries(e.inputs)
+                  .filter(([, v]) => v !== null && v !== undefined)
+                  .map(([k, v]) => (
+                    <span key={k} className="biz-chip">
+                      {t(`biz.est.input.${k}`)}: <b>{estimateValueText(k, v, t)}</b>
+                    </span>
+                  ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="section-title">{t('biz.assess.recTitle')}</div>
+      <p className="helper biz-est-note">{t('biz.assess.recHint')}</p>
+      <div className="biz-recs">
+        {res.recommendations.map((r) => (
+          <div key={r.key} className={`biz-rec prio-${r.priority}`}>
+            <div className="biz-rec-top">
+              <b>{t(`biz.strategy.${r.key}`)}</b>
+              <span className={`biz-prio biz-prio-${r.priority}`}>{t(`biz.assess.priority.${r.priority}`)}</span>
+            </div>
+            <ul className="biz-rec-why">
+              {r.reasons.map((code) => (
+                <li key={code}>{t(`biz.rec.reason.${code}`)}</li>
+              ))}
+            </ul>
+            <div className="biz-rec-products">
+              <span className="muted">{t('biz.assess.products')}:</span>
+              {r.products.map((p) => (
+                <span key={p} className="biz-chip">{t(`product.${p}`)}</span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="section-title">{t('biz.assess.breakdownTitle')}</div>
+      <div className="biz-breakdown">
+        {res.breakdown.map((item) => (
+          <div key={item.key} className="biz-brow">
+            <span className="biz-bq">{t(`biz.q.${item.key}`)}</span>
+            <span className="biz-ba">{t(`biz.q.${item.key}.${item.value}`)}</span>
+            <b className="biz-bp">{t('biz.assess.points', { points: item.points, max: item.max })}</b>
+          </div>
+        ))}
+      </div>
+
+      {webCard}
+    </div>
+  );
+}
+
+function AssessmentFormModal({
+  business,
+  onClose,
+  onSaved,
+}: {
+  business: BusinessDetail;
+  onClose: () => void;
+  onSaved: (b: BusinessDetail) => void;
+}) {
+  const { t } = useI18n();
+  const initial = business.assessment?.answers;
+  const [choices, setChoices] = useState<Record<AssessmentQuestionKey, string>>(() => {
+    const out = {} as Record<AssessmentQuestionKey, string>;
+    for (const q of ASSESSMENT_QUESTIONS) out[q.key] = initial ? String(initial[q.key] ?? '') : '';
+    return out;
+  });
+  const [ownersCount, setOwnersCount] = useState(numText(initial?.owners_count));
+  const [ownerShare, setOwnerShare] = useState(numText(initial?.main_owner_share_pct));
+  const [kpName, setKpName] = useState(initial?.key_person_name ?? '');
+  const [kpRole, setKpRole] = useState(initial?.key_person_role ?? '');
+  const [kpSalary, setKpSalary] = useState(numText(initial?.key_person_salary));
+  const [kpRevenuePct, setKpRevenuePct] = useState(numText(initial?.key_person_revenue_pct));
+  const [recoveryMonths, setRecoveryMonths] = useState(numText(initial?.recovery_months));
+  const [buySellFunding, setBuySellFunding] = useState(numText(initial?.buy_sell_funding));
+  const [execBonusPct, setExecBonusPct] = useState(numText(initial?.exec_bonus_pct));
+  const [splitPremium, setSplitPremium] = useState(numText(initial?.split_dollar_premium));
+  const [splitEmployerPct, setSplitEmployerPct] = useState(numText(initial?.split_dollar_employer_pct));
+  const [notes, setNotes] = useState(initial?.notes ?? '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (ASSESSMENT_QUESTIONS.some((q) => !choices[q.key])) {
+      setError(t('biz.assess.needAnswers'));
+      return;
+    }
+    const owners = parseNum(ownersCount);
+    const share = parseNum(ownerShare);
+    const salary = parseNum(kpSalary);
+    const revPct = parseNum(kpRevenuePct);
+    const months = parseNum(recoveryMonths);
+    const funding = parseNum(buySellFunding);
+    const bonusPct = parseNum(execBonusPct);
+    const premium = parseNum(splitPremium);
+    const employerPct = parseNum(splitEmployerPct);
+    const nums = [owners, share, salary, revPct, months, funding, bonusPct, premium, employerPct];
+    if (nums.some((n) => n === 'bad')) {
+      setError(t('biz.form.badNumber'));
+      return;
+    }
+    if (owners !== null && owners !== 'bad' && (!Number.isInteger(owners) || owners < 1)) {
+      setError(t('biz.form.badNumber'));
+      return;
+    }
+    if (months !== null && months !== 'bad' && (!Number.isInteger(months) || months < 0)) {
+      setError(t('biz.form.badNumber'));
+      return;
+    }
+    const pcts = [share, revPct, bonusPct, employerPct];
+    if (pcts.some((p) => p !== null && p !== 'bad' && (p < 0 || p > 100))) {
+      setError(t('biz.form.badNumber'));
+      return;
+    }
+    const payload: AssessmentAnswers = {
+      owner_dependence: choices.owner_dependence,
+      key_person_impact: choices.key_person_impact,
+      absence_runway: choices.absence_runway,
+      buy_sell_status: choices.buy_sell_status,
+      reserve_funding: choices.reserve_funding,
+      key_person_coverage: choices.key_person_coverage,
+      debt_coverage: choices.debt_coverage,
+      customer_concentration: choices.customer_concentration,
+      owner_age_band: choices.owner_age_band,
+      tenure: choices.tenure,
+      advisors: choices.advisors,
+      succession: choices.succession,
+      owners_count: owners === 'bad' ? null : owners,
+      main_owner_share_pct: share === 'bad' ? null : share,
+      key_person_name: kpName.trim() || null,
+      key_person_role: kpRole.trim() || null,
+      key_person_salary: salary === 'bad' ? null : salary,
+      key_person_revenue_pct: revPct === 'bad' ? null : revPct,
+      recovery_months: months === 'bad' ? null : months,
+      buy_sell_funding: funding === 'bad' ? null : funding,
+      exec_bonus_pct: bonusPct === 'bad' ? null : bonusPct,
+      split_dollar_premium: premium === 'bad' ? null : premium,
+      split_dollar_employer_pct: employerPct === 'bad' ? null : employerPct,
+      notes: notes.trim() || null,
+    };
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api.saveBusinessAssessment(business.id, payload);
+      onSaved(r.business);
+    } catch {
+      setError(t('biz.saveError'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <ModalShell title={initial ? t('biz.assess.formTitleEdit') : t('biz.assess.formTitleNew')} onClose={onClose} wide>
+      <form onSubmit={submit}>
+        <div className="modal-body">
+          {error && <div className="form-error" role="alert">{error}</div>}
+
+          <div className="section-title biz-formsection">{t('biz.assess.secQuestions')}</div>
+          <div className="biz-qgrid">
+            {ASSESSMENT_QUESTIONS.map((q) => (
+              <label key={q.key} className="field">
+                <span>{t(`biz.q.${q.key}`)}</span>
+                <select
+                  value={choices[q.key]}
+                  onChange={(e) => setChoices((c) => ({ ...c, [q.key]: e.target.value }))}
+                  required
+                >
+                  <option value="">{t('biz.assess.pick')}</option>
+                  {q.options.map((o) => (
+                    <option key={o} value={o}>{t(`biz.q.${q.key}.${o}`)}</option>
+                  ))}
+                </select>
+              </label>
+            ))}
+          </div>
+
+          <div className="section-title biz-formsection">{t('biz.assess.secInputs')}</div>
+          <p className="helper">{t('biz.assess.inputsHint')}</p>
+          <p className="helper biz-fromrecord">
+            {t('biz.assess.fromRecord', {
+              revenue: money(business.annual_revenue),
+              profit: money(business.net_profit),
+              debt: money(business.total_debt),
+              value: money(business.business_value),
+            })}
+          </p>
+          <div className="formgrid">
+            <label>
+              <span>{t('biz.in.owners_count')}</span>
+              <input type="number" min={1} step={1} value={ownersCount} onChange={(e) => setOwnersCount(e.target.value)} />
+            </label>
+            <label>
+              <span>{t('biz.in.main_owner_share_pct')}</span>
+              <input type="number" min={0} max={100} step="any" value={ownerShare} onChange={(e) => setOwnerShare(e.target.value)} />
+            </label>
+            <label>
+              <span>{t('biz.in.key_person_name')}</span>
+              <input value={kpName} onChange={(e) => setKpName(e.target.value)} maxLength={160} />
+            </label>
+            <label>
+              <span>{t('biz.in.key_person_role')}</span>
+              <input value={kpRole} onChange={(e) => setKpRole(e.target.value)} maxLength={120} />
+            </label>
+            <label>
+              <span>{t('biz.in.key_person_salary')}</span>
+              <input type="number" min={0} step="any" value={kpSalary} onChange={(e) => setKpSalary(e.target.value)} />
+            </label>
+            <label>
+              <span>{t('biz.in.key_person_revenue_pct')}</span>
+              <input type="number" min={0} max={100} step="any" value={kpRevenuePct} onChange={(e) => setKpRevenuePct(e.target.value)} />
+            </label>
+            <label>
+              <span>{t('biz.in.recovery_months')}</span>
+              <input type="number" min={0} step={1} value={recoveryMonths} onChange={(e) => setRecoveryMonths(e.target.value)} />
+            </label>
+            <label>
+              <span>{t('biz.in.buy_sell_funding')}</span>
+              <input type="number" min={0} step="any" value={buySellFunding} onChange={(e) => setBuySellFunding(e.target.value)} />
+            </label>
+            <label>
+              <span>{t('biz.in.exec_bonus_pct')}</span>
+              <input type="number" min={0} max={100} step="any" value={execBonusPct} onChange={(e) => setExecBonusPct(e.target.value)} />
+            </label>
+            <label>
+              <span>{t('biz.in.split_dollar_premium')}</span>
+              <input type="number" min={0} step="any" value={splitPremium} onChange={(e) => setSplitPremium(e.target.value)} />
+            </label>
+            <label>
+              <span>{t('biz.in.split_dollar_employer_pct')}</span>
+              <input type="number" min={0} max={100} step="any" value={splitEmployerPct} onChange={(e) => setSplitEmployerPct(e.target.value)} />
+            </label>
+          </div>
+          <label className="field">
+            <span>{t('biz.in.notes')}</span>
+            <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={2000} />
+          </label>
+        </div>
+        <div className="modal-foot">
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>{t('biz.assess.cancel')}</button>
+          <button type="submit" className="btn primary" disabled={busy}>
+            {busy ? t('biz.assess.saving') : t('biz.assess.save')}
           </button>
         </div>
       </form>
