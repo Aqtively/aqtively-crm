@@ -8,6 +8,7 @@ import type {
   AiLiveInput,
   AiScoreInput,
   AiStudyInput,
+  MediaScriptAssistInput,
   CoachDifficulty,
   CoachScenario,
 } from './schemas.js';
@@ -1304,4 +1305,38 @@ export async function caseReview(
     model: result.model,
     model_id: result.modelId,
   };
+}
+
+/** Rewrite or translate a Media Studio script with the configured AI models. */
+export async function studioScript(input: MediaScriptAssistInput): Promise<{ text: string; model: string; model_id: string }> {
+  const modeRules: Record<MediaScriptAssistInput['mode'], string> = {
+    polish: 'Rewrite the script so it sounds natural when spoken aloud. Keep the same meaning and length.',
+    shorten: 'Make the script shorter and sharper for spoken delivery. Keep the main point and call to action.',
+    expand: 'Add useful detail and a clear call to action. Keep it natural for spoken delivery.',
+    translate_es: 'Translate the script into natural, professional Spanish for a United States Hispanic audience.',
+    translate_en: 'Translate the script into clear, natural English.',
+    hook: 'Rewrite the opening line as a strong hook that earns attention in the first five seconds.',
+  };
+  const targetLang = input.mode === 'translate_es' ? 'Spanish' : input.mode === 'translate_en' ? 'English' : input.language === 'es' ? 'Spanish' : 'English';
+  const system =
+    'You are the script writer inside Aqtively Media Studio. Write short, natural spoken scripts for a licensed life insurance agent. ' +
+    'Never promise approval, returns or guaranteed rates. Never invent carrier names, numbers or policy terms. ' +
+    'Return only the finished script text. Do not add headings, notes, quotes or markdown. ' +
+    `Write in ${targetLang}.`;
+  const user =
+    `Mode: ${modeRules[input.mode]}\nFormat: ${input.format.replace(/_/g, ' ')}\nTone: ${input.tone || 'warm, confident'}\n` +
+    `Script:\n${input.text}`;
+  const result = await chat(
+    [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+    { temperature: 0.6, maxTokens: 900 },
+  );
+  const text = result.text
+    .replace(/^```[a-z]*\n?/i, '')
+    .replace(/```$/i, '')
+    .trim()
+    .slice(0, 5000);
+  return { text, model: result.model, model_id: result.modelId };
 }

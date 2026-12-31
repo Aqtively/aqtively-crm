@@ -393,19 +393,45 @@ export type EmailEventInput = z.infer<typeof emailEventSchema>;
 // ---------- Media Studio ----------
 export const mediaProviderChoice = z.string().trim().max(40).optional().nullable();
 
+export const mediaVoiceSettingsSchema = z.object({
+  stability: z.number().min(0).max(1).optional(),
+  similarity_boost: z.number().min(0).max(1).optional(),
+  style: z.number().min(0).max(1).optional(),
+  speed: z.number().min(0.7).max(1.2).optional(),
+  use_speaker_boost: z.boolean().optional(),
+}).optional().nullable();
+export type MediaVoiceSettings = z.infer<typeof mediaVoiceSettingsSchema>;
+
 export const mediaVoiceCloneSchema = z.object({
   name: z.string().trim().min(1).max(80),
   consent: z.literal(true),
   sample_mime: z.string().trim().min(3).max(60),
   sample_audio: z.string().min(10).max(12_000_000),
   provider: mediaProviderChoice,
+  description: z.string().trim().max(300).optional().nullable(),
+  language: z.enum(['en', 'es']).optional().nullable(),
 });
 export type MediaVoiceCloneInput = z.infer<typeof mediaVoiceCloneSchema>;
 
+export const mediaVoiceImportSchema = z.object({
+  provider: z.enum(['elevenlabs', 'heygen']),
+  model_voice_id: z.string().trim().min(1).max(200),
+  name: z.string().trim().min(1).max(80),
+  language: z.string().trim().max(20).optional().nullable(),
+  gender: z.string().trim().max(30).optional().nullable(),
+  preview_url: z.string().trim().max(500).optional().nullable(),
+});
+export type MediaVoiceImportInput = z.infer<typeof mediaVoiceImportSchema>;
+
 export const mediaSpeechSchema = z.object({
   voice_id: z.string().trim().min(1).max(64),
-  text: z.string().trim().min(1).max(2000),
+  text: z.string().trim().min(1).max(5000),
   provider: mediaProviderChoice,
+  title: z.string().trim().max(120).optional().nullable(),
+  model: z.string().trim().max(60).optional().nullable(),
+  tone: z.string().trim().max(30).optional().nullable(),
+  language: z.enum(['en', 'es']).optional().nullable(),
+  voice_settings: mediaVoiceSettingsSchema,
 });
 export type MediaSpeechInput = z.infer<typeof mediaSpeechSchema>;
 
@@ -421,12 +447,48 @@ export const mediaWorkerFailSchema = z.object({ error: z.string().trim().min(1).
 
 export const mediaAvatarSchema = z.object({
   voice_id: z.string().trim().min(1).max(64),
-  text: z.string().trim().min(1).max(1500),
-  avatar_mime: z.enum(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']),
-  avatar_image: z.string().min(10).max(12_000_000),
+  text: z.string().trim().min(1).max(5000),
+  avatar_mime: z.enum(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']).optional().nullable(),
+  avatar_image: z.string().min(10).max(12_000_000).optional().nullable(),
+  avatar_id: z.string().trim().min(1).max(200).optional().nullable(),
   provider: mediaProviderChoice,
+  title: z.string().trim().max(120).optional().nullable(),
+  tone: z.string().trim().max(30).optional().nullable(),
+  language: z.enum(['en', 'es']).optional().nullable(),
+  model: z.string().trim().max(60).optional().nullable(),
+  voice_settings: mediaVoiceSettingsSchema,
 });
 export type MediaAvatarInput = z.infer<typeof mediaAvatarSchema>;
+
+export const mediaPhotoAvatarSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  image_mime: z.enum(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']),
+  image_base64: z.string().min(10).max(12_000_000),
+});
+export type MediaPhotoAvatarInput = z.infer<typeof mediaPhotoAvatarSchema>;
+
+export const mediaProjectSchema = z.object({
+  title: z.string().trim().min(1).max(120),
+  format: z.enum(['voiceover', 'avatar_video']).default('voiceover'),
+  script: z.string().max(5000).default(''),
+  voice_id: z.string().trim().max(64).optional().nullable(),
+  avatar_id: z.string().trim().max(200).optional().nullable(),
+  language: z.enum(['en', 'es']).default('en'),
+  tone: z.string().trim().max(30).optional().nullable(),
+  options: z.record(z.string(), z.unknown()).optional().nullable(),
+});
+export type MediaProjectInput = z.infer<typeof mediaProjectSchema>;
+export const mediaProjectUpdateSchema = mediaProjectSchema.partial();
+export type MediaProjectUpdateInput = z.infer<typeof mediaProjectUpdateSchema>;
+
+export const mediaScriptAssistSchema = z.object({
+  mode: z.enum(['polish', 'shorten', 'expand', 'translate_es', 'translate_en', 'hook']),
+  format: z.enum(['voiceover', 'avatar_video', 'voicemail', 'follow_up', 'appointment', 'cold_intro']).default('voiceover'),
+  tone: z.string().trim().max(30).optional().nullable(),
+  language: z.enum(['en', 'es']).default('en'),
+  text: z.string().trim().min(1).max(5000),
+});
+export type MediaScriptAssistInput = z.infer<typeof mediaScriptAssistSchema>;
 
 // ---------- Phase 8: stage and next step, referrals, texts and voice drops ----------
 export const leadUpdateSchema = z.object({

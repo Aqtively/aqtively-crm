@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app.js';
 import { client, db, closeDb } from '../src/db.js';
@@ -62,12 +62,17 @@ afterAll(async () => {
 
 beforeEach(async () => {
   delete process.env.MEDIA_WORKER_TOKEN;
+  delete process.env.ELEVENLABS_API_KEY;
+  delete process.env.HEYGEN_API_KEY;
   await resetDb();
   cookie = await login();
 });
 
 afterEach(() => {
   delete process.env.MEDIA_WORKER_TOKEN;
+  delete process.env.ELEVENLABS_API_KEY;
+  delete process.env.HEYGEN_API_KEY;
+  vi.restoreAllMocks();
 });
 
 describe('Media Studio: job queue, provider router and self-hosted voice worker', () => {
@@ -79,7 +84,8 @@ describe('Media Studio: job queue, provider router and self-hosted voice worker'
     const status = await app.inject({ method: 'GET', url: '/api/media/status', headers: { cookie } });
     expect(status.statusCode).toBe(200);
     expect(status.json().providers[0]).toMatchObject({ key: 'self_hosted', configured: false });
-    expect(status.json().planned.map((p: { key: string }) => p.key)).toEqual(['elevenlabs', 'heygen']);
+    expect(status.json().planned).toEqual([]);
+    expect(status.json().providers.map((p: { key: string }) => p.key)).toEqual(['self_hosted', 'elevenlabs', 'heygen']);
 
     const post = await createVoice();
     expect(post.statusCode).toBe(503);
@@ -294,5 +300,161 @@ describe('Media Studio: job queue, provider router and self-hosted voice worker'
 
     const audit = await db.query("select 1 from audit_events where action = 'media.avatar_video_requested'");
     expect(audit.rowCount).toBe(1);
+  });
+
+  it('clones a voice and makes speech through ElevenLabs, lists the cloud catalog and imports a voice', async () => {
+    process.env.ELEVENLABS_API_KEY = 'test-eleven-key';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === 'https://api.elevenlabs.io/v1/voices/add' && method === 'POST') {
+        expect((init?.headers as Record<string, string>)['xi-api-key']).toBe('test-eleven-key');
+        expect(init?.body).toBeInstanceOf(FormData);
+        return new Response(JSON.stringify({ voice_id: 'el-voice-1' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/v1/text-to-speech/el-voice-1') && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as { model_id: string; voice_settings: { stability: number; speed: number } };
+        expect(body.model_id).toBe('eleven_v3');
+        expect(body.voice_settings.stability).toBe(0.3);
+        expect(body.voice_settings.speed).toBe(1.05);
+        return new Response(OUTPUT_BYTES, { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+      }
+      if (url.startsWith('https://api.elevenlabs.io/v2/voices')) {
+        return new Response(JSON.stringify({ voices: [{ voice_id: 'lib-1', name: 'Library voice', labels: { language: 'en', gender: 'female' }, preview_url: 'https://cdn.test/lib.mp3' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`Unexpected fetch ${method} ${url}`);
+    });
+
+    const created = await createVoice({ name: 'Cloud voice', provider: 'elevenlabs' });
+    expect(created.statusCode).toBe(201);
+    expect(created.json().voice).toMatchObject({ status: 'ready', provider: 'elevenlabs', model_voice_id: 'el-voice-1' });
+    expect(created.json().job).toMatchObject({ status: 'done', provider: 'elevenlabs' });
+
+    const speech = await app.inject({
+      method: 'POST',
+      url: '/api/media/jobs',
+      headers: { cookie },
+      payload: {
+        voice_id: created.json().voice.id,
+        text: 'Hello Maria, this is Walter from Aqtively.',
+        title: 'Maria follow-up',
+        model: 'eleven_v3',
+        voice_settings: { stability: 0.3, similarity_boost: 0.9, style: 0.2, speed: 1.05 },
+      },
+    });
+    expect(speech.statusCode).toBe(201);
+    expect(speech.json().job).toMatchObject({ status: 'done', provider: 'elevenlabs', title: 'Maria follow-up', has_output: true });
+    const audio = await app.inject({ method: 'GET', url: `/api/media/jobs/${speech.json().job.id}/media`, headers: { cookie } });
+    expect(audio.statusCode).toBe(200);
+    expect(audio.headers['content-type']).toContain('audio/mpeg');
+    expect(audio.rawPayload.equals(OUTPUT_BYTES)).toBe(true);
+
+    const catalog = await app.inject({ method: 'GET', url: '/api/media/catalog', headers: { cookie } });
+    expect(catalog.statusCode).toBe(200);
+    expect(catalog.json().elevenlabs.configured).toBe(true);
+    expect(catalog.json().elevenlabs.voices).toEqual([{ id: 'lib-1', name: 'Library voice', language: 'en', gender: 'female', preview_url: 'https://cdn.test/lib.mp3' }]);
+    expect(catalog.json().heygen.configured).toBe(false);
+
+    const imported = await app.inject({
+      method: 'POST',
+      url: '/api/media/voices/import',
+      headers: { cookie },
+      payload: { provider: 'elevenlabs', model_voice_id: 'lib-1', name: 'Library voice' },
+    });
+    expect(imported.statusCode).toBe(201);
+    expect(imported.json().voice).toMatchObject({ provider: 'elevenlabs', status: 'ready', model_voice_id: 'lib-1' });
+    const importedAgain = await app.inject({
+      method: 'POST',
+      url: '/api/media/voices/import',
+      headers: { cookie },
+      payload: { provider: 'elevenlabs', model_voice_id: 'lib-1', name: 'Library voice' },
+    });
+    expect(importedAgain.json().voice.id).toBe(imported.json().voice.id);
+    expect(fetchMock).toHaveBeenCalled();
+  });
+
+  it('makes a HeyGen avatar video from an ElevenLabs voice, polls status, serves the video and saves drafts', async () => {
+    process.env.ELEVENLABS_API_KEY = 'test-eleven-key';
+    process.env.HEYGEN_API_KEY = 'test-heygen-key';
+    const VIDEO_BYTES = Buffer.alloc(4096, 6);
+    let videoBody: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === 'https://api.elevenlabs.io/v1/voices/add') {
+        return new Response(JSON.stringify({ voice_id: 'el-voice-1' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/v1/text-to-speech/el-voice-1')) {
+        return new Response(OUTPUT_BYTES, { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+      }
+      if (url === 'https://api.heygen.com/v3/assets' && method === 'POST') {
+        expect((init?.headers as Record<string, string>)['x-api-key']).toBe('test-heygen-key');
+        expect(init?.body).toBeInstanceOf(FormData);
+        return new Response(JSON.stringify({ data: { asset_id: 'asset-1' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === 'https://api.heygen.com/v3/videos' && method === 'POST') {
+        videoBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(JSON.stringify({ data: { video_id: 'vid-1', status: 'waiting' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === 'https://api.heygen.com/v3/videos/vid-1') {
+        return new Response(JSON.stringify({ data: { status: 'completed', video_url: 'https://cdn.heygen.test/vid-1.mp4', thumbnail_url: 'https://cdn.heygen.test/vid-1.jpg' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === 'https://cdn.heygen.test/vid-1.mp4') {
+        return new Response(VIDEO_BYTES, { status: 200, headers: { 'content-type': 'video/mp4' } });
+      }
+      if (url.startsWith('https://api.heygen.com/v3/avatars')) {
+        return new Response(JSON.stringify({ data: { avatar_groups: [{ name: 'My group', looks: [{ id: 'av-1', name: 'Walter Avatar', preview_image_url: 'https://cdn.heygen.test/av1.jpg' }] }] } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.startsWith('https://api.heygen.com/v3/models/audio/voices')) {
+        return new Response(JSON.stringify({ data: { voices: [{ voice_id: 'hv-1', name: 'HeyGen voice', language: 'English', gender: 'male' }] } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`Unexpected fetch ${method} ${url}`);
+    });
+
+    const created = await createVoice({ name: 'Cloud voice', provider: 'elevenlabs' });
+    const voiceId = created.json().voice.id as string;
+
+    const jobRes = await app.inject({
+      method: 'POST',
+      url: '/api/media/jobs/avatar',
+      headers: { cookie },
+      payload: { voice_id: voiceId, text: 'Hello Maria, this is Walter.', avatar_id: 'av-1', title: 'Avatar test' },
+    });
+    expect(jobRes.statusCode).toBe(201);
+    expect(jobRes.json().job).toMatchObject({ kind: 'avatar_video', status: 'running', provider: 'heygen', title: 'Avatar test' });
+    expect(videoBody).toMatchObject({ type: 'avatar', avatar_id: 'av-1', audio_asset_id: 'asset-1' });
+    expect(videoBody).not.toHaveProperty('script');
+
+    // Listing jobs polls HeyGen, downloads the finished MP4 and stores the thumbnail.
+    const jobs = await app.inject({ method: 'GET', url: '/api/media/jobs', headers: { cookie } });
+    const row = (jobs.json().jobs as { id: string; status: string; has_output: boolean; output_thumb_url: string | null }[]).find((j) => j.id === jobRes.json().job.id);
+    expect(row).toMatchObject({ status: 'done', has_output: true, output_thumb_url: 'https://cdn.heygen.test/vid-1.jpg' });
+    const video = await app.inject({ method: 'GET', url: `/api/media/jobs/${jobRes.json().job.id}/media`, headers: { cookie } });
+    expect(video.statusCode).toBe(200);
+    expect(video.headers['content-type']).toContain('video/mp4');
+    expect(video.rawPayload.equals(VIDEO_BYTES)).toBe(true);
+
+    const catalog = await app.inject({ method: 'GET', url: '/api/media/catalog', headers: { cookie } });
+    expect(catalog.json().heygen.avatars).toEqual([{ id: 'av-1', name: 'Walter Avatar', preview_url: 'https://cdn.heygen.test/av1.jpg', gender: null }]);
+    expect(catalog.json().heygen.voices[0]).toMatchObject({ id: 'hv-1', name: 'HeyGen voice' });
+
+    // A self-hosted voice cannot drive a HeyGen avatar.
+    const projectRes = await app.inject({
+      method: 'POST',
+      url: '/api/media/projects',
+      headers: { cookie },
+      payload: { title: 'My draft', format: 'avatar_video', script: 'Hello there', voice_id: voiceId, avatar_id: 'av-1', language: 'en', tone: 'warm', options: { model: 'eleven_v3' } },
+    });
+    expect(projectRes.statusCode).toBe(201);
+    const projectId = projectRes.json().project.id as string;
+    const list = await app.inject({ method: 'GET', url: '/api/media/projects', headers: { cookie } });
+    expect(list.json().projects).toHaveLength(1);
+    const patched = await app.inject({ method: 'PATCH', url: `/api/media/projects/${projectId}`, headers: { cookie }, payload: { title: 'Renamed draft', script: 'New script' } });
+    expect(patched.statusCode).toBe(200);
+    expect(patched.json().project).toMatchObject({ title: 'Renamed draft', script: 'New script', avatar_id: 'av-1' });
+    const deleted = await app.inject({ method: 'DELETE', url: `/api/media/projects/${projectId}`, headers: { cookie } });
+    expect(deleted.statusCode).toBe(200);
+    const empty = await app.inject({ method: 'GET', url: '/api/media/projects', headers: { cookie } });
+    expect(empty.json().projects).toHaveLength(0);
   });
 });

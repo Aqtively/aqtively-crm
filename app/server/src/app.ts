@@ -12,7 +12,7 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaVoiceImportSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, mediaPhotoAvatarSchema, mediaProjectSchema, mediaProjectUpdateSchema, mediaScriptAssistSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
   dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema,
   contactUpdateSchema, leadEmailSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
@@ -45,11 +45,12 @@ import {
 import { agentReply, getConversation, listConversations, startChat, visitorMessages, visitorSend } from './inbox.js';
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
-import { aiStatus, assistantAsk, caseReview, coachProgress, coachReply, liveSuggest, scoreCall, studyAnswer, suggestReply } from './ai.js';
+import { aiStatus, assistantAsk, caseReview, coachProgress, coachReply, liveSuggest, scoreCall, studioScript, studyAnswer, suggestReply } from './ai.js';
 import { addDocument, deleteDocument, listDocuments } from './knowledge.js';
 import {
-  claimJob, completeJob, createAvatarVideoJob, createSpeechJob, createVoiceClone, failJob, getJob, getJobAudio, listJobs, listVoices,
-  mediaStatus, workerAuthorized,
+  claimJob, completeJob, createAvatarVideoJob, createPhotoAvatar, createProject, createSpeechJob, createVoiceClone, deleteProject,
+  failJob, getJob, getJobAudio, getMediaCatalog, importVoice, listJobs, listProjects, listVoices, mediaStatus, processCloudMediaJobs,
+  updateProject, workerAuthorized,
 } from './media.js';
 import { STAGES, PRODUCTS, US_STATES, CONSENT_CHANNELS, CONSENT_PURPOSES } from './constants.js';
 import { ingestVoiceEvent, listVoiceCalls, voiceAuthorized, voiceAvailability, voiceBook, voiceStatus } from './voice.js';
@@ -1193,7 +1194,104 @@ export async function buildApp(): Promise<FastifyInstance> {
       const result = await withTenant(config.tenantId, (c) => createVoiceClone(c, config.tenantId, parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
-      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.post('/api/media/voices/import', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = mediaVoiceImportSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => importVoice(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.get('/api/media/catalog', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => getMediaCatalog(c, config.tenantId));
+  });
+
+  app.post('/api/media/avatars/photo', { bodyLimit: 12 * 1024 * 1024 }, async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = mediaPhotoAvatarSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => createPhotoAvatar(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.post('/api/media/script-assist', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = mediaScriptAssistSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await studioScript(parsed.data);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.get('/api/media/projects', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const projects = await withTenant(config.tenantId, (c) => listProjects(c, config.tenantId));
+    return { projects };
+  });
+
+  app.post('/api/media/projects', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = mediaProjectSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => createProject(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.patch('/api/media/projects/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = mediaProjectUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => updateProject(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      return result;
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.delete('/api/media/projects/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteProject(c, config.tenantId, id, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
   });
@@ -1214,7 +1312,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       const result = await withTenant(config.tenantId, (c) => createSpeechJob(c, config.tenantId, parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
-      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
   });
@@ -1241,7 +1339,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       const result = await withTenant(config.tenantId, (c) => createAvatarVideoJob(c, config.tenantId, parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
-      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
   });
@@ -2032,6 +2130,7 @@ export async function buildApp(): Promise<FastifyInstance> {
           // JDI automation is best effort; appointment alerts must still run.
         }
       }).catch(() => {});
+      void processCloudMediaJobs().catch(() => {});
     }, 60_000);
     alertTimer.unref?.();
   });

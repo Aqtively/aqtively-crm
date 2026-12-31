@@ -687,6 +687,46 @@ export interface MediaStatus {
   planned: { key: string; label: string; kinds: string[] }[];
   jobs: Record<string, number>;
   voices: Record<string, number>;
+  eleven_models?: string[];
+}
+
+export interface MediaCatalogVoice {
+  id: string;
+  name: string;
+  language: string | null;
+  gender: string | null;
+  preview_url: string | null;
+}
+export interface MediaCatalogAvatar {
+  id: string;
+  name: string;
+  preview_url: string | null;
+  gender: string | null;
+}
+export interface MediaCatalog {
+  elevenlabs: { configured: boolean; voices: MediaCatalogVoice[]; error: string | null };
+  heygen: { configured: boolean; avatars: MediaCatalogAvatar[]; voices: MediaCatalogVoice[]; error: string | null };
+  saved_avatars: { id: string; name: string; avatar_id: string; preview_url: string | null; status: string; created_at: string }[];
+}
+export interface MediaProject {
+  id: string;
+  title: string;
+  format: 'voiceover' | 'avatar_video';
+  script: string;
+  voice_id: string | null;
+  avatar_id: string | null;
+  language: 'en' | 'es';
+  tone: string | null;
+  options: Record<string, unknown> | null;
+  created_at: string;
+  updated_at: string;
+}
+export interface MediaVoiceSettingsPayload {
+  stability?: number;
+  similarity_boost?: number;
+  style?: number;
+  speed?: number;
+  use_speaker_boost?: boolean;
 }
 
 export interface MediaVoice {
@@ -705,6 +745,7 @@ export interface MediaJob {
   kind: 'voice_clone' | 'speech' | 'avatar_video';
   status: 'queued' | 'running' | 'done' | 'failed' | 'canceled';
   provider: string;
+  title?: string | null;
   voice_id: string | null;
   voice_name: string | null;
   input_text: string | null;
@@ -713,6 +754,7 @@ export interface MediaJob {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+  output_thumb_url?: string | null;
   has_output: boolean;
 }
 
@@ -766,11 +808,13 @@ export interface ConversationDetail {
 export class ApiError extends Error {
   status: number;
   code: string;
+  detail?: string;
   issues?: { path: string; message: string }[];
-  constructor(status: number, code: string, issues?: { path: string; message: string }[]) {
-    super(code);
+  constructor(status: number, code: string, issues?: { path: string; message: string }[], detail?: string) {
+    super(detail || code);
     this.status = status;
     this.code = code;
+    this.detail = detail;
     this.issues = issues;
   }
 }
@@ -799,8 +843,8 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     }
   }
   if (!res.ok) {
-    const body = (data ?? {}) as { error?: string; issues?: { path: string; message: string }[] };
-    throw new ApiError(res.status, body.error ?? 'request_failed', body.issues);
+    const body = (data ?? {}) as { error?: string; message?: string; issues?: { path: string; message: string }[] };
+    throw new ApiError(res.status, body.error ?? 'request_failed', body.issues, body.message);
   }
   return data as T;
 }
@@ -1275,22 +1319,72 @@ export const api = {
     }),
   mediaStatus: () => request<MediaStatus>('/api/media/status'),
   mediaVoices: () => request<{ voices: MediaVoice[] }>('/api/media/voices'),
-  createVoiceClone: (payload: { name: string; consent: true; sample_mime: string; sample_audio: string }) =>
+  createVoiceClone: (payload: { name: string; consent: true; sample_mime: string; sample_audio: string; description?: string | null; language?: 'en' | 'es' | null; provider?: string | null }) =>
     request<{ voice: MediaVoice; job: MediaJob }>('/api/media/voices', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  importVoice: (payload: { provider: 'elevenlabs' | 'heygen'; model_voice_id: string; name: string; language?: string | null; gender?: string | null; preview_url?: string | null }) =>
+    request<{ voice: MediaVoice }>('/api/media/voices/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  mediaCatalog: () => request<MediaCatalog>('/api/media/catalog'),
+  createPhotoAvatar: (payload: { name: string; image_mime: string; image_base64: string }) =>
+    request<{ avatar: MediaCatalog['saved_avatars'][number] }>('/api/media/avatars/photo', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   mediaJobs: () => request<{ jobs: MediaJob[] }>('/api/media/jobs'),
-  createSpeech: (payload: { voice_id: string; text: string }) =>
+  createSpeech: (payload: {
+    voice_id: string;
+    text: string;
+    provider?: string | null;
+    title?: string | null;
+    model?: string | null;
+    tone?: string | null;
+    language?: 'en' | 'es' | null;
+    voice_settings?: MediaVoiceSettingsPayload | null;
+  }) =>
     request<{ job: MediaJob }>('/api/media/jobs', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  createAvatarVideo: (payload: { voice_id: string; text: string; avatar_mime: string; avatar_image: string }) =>
+  createAvatarVideo: (payload: {
+    voice_id: string;
+    text: string;
+    avatar_mime?: string | null;
+    avatar_image?: string | null;
+    avatar_id?: string | null;
+    provider?: string | null;
+    title?: string | null;
+    tone?: string | null;
+    language?: 'en' | 'es' | null;
+    model?: string | null;
+    voice_settings?: MediaVoiceSettingsPayload | null;
+  }) =>
     request<{ job: MediaJob }>('/api/media/jobs/avatar', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  mediaScriptAssist: (payload: {
+    mode: 'polish' | 'shorten' | 'expand' | 'translate_es' | 'translate_en' | 'hook';
+    format: 'voiceover' | 'avatar_video' | 'voicemail' | 'follow_up' | 'appointment' | 'cold_intro';
+    tone?: string | null;
+    language: 'en' | 'es';
+    text: string;
+  }) =>
+    request<{ text: string; model: string; model_id: string }>('/api/media/script-assist', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  mediaProjects: () => request<{ projects: MediaProject[] }>('/api/media/projects'),
+  createMediaProject: (payload: { title: string; format: 'voiceover' | 'avatar_video'; script: string; voice_id?: string | null; avatar_id?: string | null; language: 'en' | 'es'; tone?: string | null; options?: Record<string, unknown> | null }) =>
+    request<{ project: MediaProject }>('/api/media/projects', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteMediaProject: (id: string) => request<{ ok: boolean }>(`/api/media/projects/${id}`, { method: 'DELETE' }),
   mediaJobMediaUrl: (id: string) => `/api/media/jobs/${id}/media`,
   voiceStatus: () => request<VoiceStatus>('/api/voice/status'),
   voiceCalls: () => request<{ calls: VoiceCallItem[] }>('/api/voice/calls'),

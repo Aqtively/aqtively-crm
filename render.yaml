@@ -53,3 +53,8 @@ services:
       # Optional: Media Studio voice worker. Same value as CRM_WORKER_TOKEN on the worker machine.
       - key: MEDIA_WORKER_TOKEN
         sync: false
+      # Optional: Media Studio cloud voices and avatars.
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: HEYGEN_API_KEY
+        sync: false
