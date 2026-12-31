@@ -576,4 +576,11 @@ app/
 
 ## Next phase (not built)
 
-Email (Microsoft 365 Graph), two-way SMS inbox and WhatsApp adapters, browser softphone (WebRTC + Asterisk/FreeSWITCH), call recording and voicemail, services for applications/policies/commissions, tasks and reminders, full export, teams and permissions beyond owner/admin, multi-tenant login selector, two-way calendar sync, national Do Not Call screening, and the phone agent server that runs the inbound and outbound calls.
+Email (Microsoft 365 Graph), two-way SMS inbox and WhatsApp adapters, browser softphone (WebRTC + Asterisk/FreeSWITCH), call recording, services for applications/policies/commissions, a full task list, full export, multi-tenant login selector, two-way calendar sync, national Do Not Call screening, and the phone agent server that runs the inbound and outbound calls.
+
+Done since this list was written:
+
+- ~~voicemail~~: JDI ringless voicemail drops are built (JDI page, manual and scheduled sends, new-lead and stage-change triggers).
+- ~~teams and permissions beyond owner/admin~~: the Team page lets an owner or admin add agents and admins, grant or revoke lead delete permission, and deactivate accounts. The Coach team dashboard and skill certifications are also built.
+- Partly done: next-step follow-ups, calendar events and appointment alerts cover some of "tasks and reminders". A full task list is still not built.
+- Voice Calls stores a recording link and transcript sent by the external voice agent. The CRM does not record calls itself.
