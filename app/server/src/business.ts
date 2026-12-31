@@ -6,6 +6,7 @@ import type {
 } from './schemas.js';
 import { getAssessment, type BusinessAssessment } from './businessAssessment.js';
 import { getBusinessMatches, type BusinessMatch } from './businessMatch.js';
+import { listBusinessDocuments, type BusinessDocumentMeta } from './businessDocuments.js';
 
 /**
  * Business Protection workspace: business records, owners and key people, advisors
@@ -93,6 +94,7 @@ export interface BusinessDetail extends Business {
   coverage: BusinessCoverage[];
   assessment: BusinessAssessment | null;
   matches: BusinessMatch[];
+  documents: BusinessDocumentMeta[];
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -363,6 +365,7 @@ export async function getBusinessDetail(client: Db, tenantId: string, id: string
     coverage: coverageRes.rows.map(publicCoverage),
     assessment: await getAssessment(client, tenantId, id),
     matches: await getBusinessMatches(client, tenantId, id),
+    documents: await listBusinessDocuments(client, tenantId, id),
   };
 }
 
@@ -431,6 +434,8 @@ export async function deleteBusiness(
   ip?: string | null,
 ): Promise<{ ok: true }> {
   const cur = await ensureBusiness(client, tenantId, id);
+  await client.query('delete from business_documents where business_id = $1 and tenant_id = $2', [id, tenantId]);
+  await client.query('delete from business_coach_briefs where business_id = $1 and tenant_id = $2', [id, tenantId]);
   await client.query('delete from business_match_requirements where business_id = $1 and tenant_id = $2', [id, tenantId]);
   await client.query('delete from business_matches where business_id = $1 and tenant_id = $2', [id, tenantId]);
   await client.query('delete from business_coverage where business_id = $1 and tenant_id = $2', [id, tenantId]);

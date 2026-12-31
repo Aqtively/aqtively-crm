@@ -1022,3 +1022,26 @@ export const businessMatchRequirementCreateSchema = z.object({
   label: z.string().trim().min(1).max(160),
 });
 export type BusinessMatchRequirementCreateInput = z.infer<typeof businessMatchRequirementCreateSchema>;
+
+// ---------- Business Protection step 5: document vault and AI Coach business brief ----------
+export const BUSINESS_DOCUMENT_CATEGORIES = ['financial', 'legal', 'carrier', 'identity', 'other'] as const;
+export type BusinessDocumentCategory = (typeof BUSINESS_DOCUMENT_CATEGORIES)[number];
+
+export const businessDocumentSchema = z.object({
+  title: z.string().trim().min(1).max(160),
+  category: z.enum(BUSINESS_DOCUMENT_CATEGORIES).optional().default('other'),
+  file_name: z.string().trim().min(1).max(200),
+  mime_type: z.string().trim().min(1).max(100),
+  size_bytes: z.number().int().min(1).max(5 * 1024 * 1024).optional(),
+  data_base64: z.string().trim().min(4).max(7_000_000),
+  notes: optionalText(1000),
+});
+export type BusinessDocumentInput = z.infer<typeof businessDocumentSchema>;
+
+export const businessCoachSchema = z.object({
+  business_id: z.string().trim().min(1).max(64),
+  focus: optionalText(300),
+  language: coachLanguageSchema,
+  model: aiModelChoiceSchema,
+});
+export type BusinessCoachInput = z.infer<typeof businessCoachSchema>;

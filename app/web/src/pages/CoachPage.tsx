@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEv
 import {
   api,
   type AiStatus,
+  type Business,
+  type BusinessCoachBrief,
   type CallLeadItem,
   type CallScore,
   type CaseReview,
@@ -1969,7 +1971,241 @@ function TeamPanel() {
   );
 }
 
-const COACH_TABS = ['roleplay', 'score', 'case', 'progress', 'tasks', 'study', 'knowledge', 'team'] as const;
+function BusinessCoachPanel({
+  modelChoice,
+  language,
+  initialBusinessId,
+  onPractice,
+}: {
+  modelChoice: string;
+  language: 'en' | 'es';
+  initialBusinessId?: string | null;
+  onPractice: (prompt: string) => void;
+}) {
+  const { t } = useI18n();
+  const [businesses, setBusinesses] = useState<Business[]>([]);
+  const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState(false);
+  const [businessId, setBusinessId] = useState(initialBusinessId ?? '');
+  const [focus, setFocus] = useState('');
+  const [brief, setBrief] = useState<BusinessCoachBrief | null>(null);
+  const [briefLoading, setBriefLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadList = useCallback(async () => {
+    setListLoading(true);
+    setListError(false);
+    try {
+      const r = await api.businesses();
+      setBusinesses(r.businesses);
+      setBusinessId((prev) => {
+        if (prev && r.businesses.some((b) => b.id === prev)) return prev;
+        if (initialBusinessId && r.businesses.some((b) => b.id === initialBusinessId)) return initialBusinessId;
+        return r.businesses[0]?.id ?? '';
+      });
+    } catch {
+      setListError(true);
+    } finally {
+      setListLoading(false);
+    }
+  }, [initialBusinessId]);
+
+  useEffect(() => {
+    void loadList();
+  }, [loadList]);
+
+  useEffect(() => {
+    if (initialBusinessId) setBusinessId(initialBusinessId);
+  }, [initialBusinessId]);
+
+  useEffect(() => {
+    if (!businessId) {
+      setBrief(null);
+      return;
+    }
+    let alive = true;
+    setBriefLoading(true);
+    setError(null);
+    api
+      .businessCoachLatest(businessId)
+      .then((r) => {
+        if (alive) setBrief(r.brief);
+      })
+      .catch(() => {
+        if (alive) setBrief(null);
+      })
+      .finally(() => {
+        if (alive) setBriefLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [businessId]);
+
+  async function build(e: FormEvent) {
+    e.preventDefault();
+    if (!businessId || busy) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const res = await api.coachBusiness({
+        business_id: businessId,
+        focus: focus.trim() || null,
+        language,
+        model: modelChoice || null,
+      });
+      setBrief(res.brief);
+    } catch {
+      setError(t('coach.business.error'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="panelpad">
+      <p className="helper" style={{ marginBottom: 10 }}>{t('coach.business.hint')}</p>
+      {listLoading ? (
+        <div className="state-box">{t('biz.loading')}</div>
+      ) : listError ? (
+        <div className="form-error" role="alert">
+          {t('coach.business.loadError')}{' '}
+          <button type="button" className="btn sm" onClick={() => void loadList()}>{t('biz.refresh')}</button>
+        </div>
+      ) : businesses.length === 0 ? (
+        <div className="state-box">{t('coach.business.noBusinesses')}</div>
+      ) : (
+        <>
+          <form onSubmit={build} className="stack">
+            <div className="grid2">
+              <div className="field">
+                <label htmlFor="coach-business">{t('coach.business.pick')}</label>
+                <select id="coach-business" value={businessId} onChange={(e) => setBusinessId(e.target.value)} disabled={busy}>
+                  {businesses.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} · {t(`biz.stage.${b.stage}`)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="coach-business-focus">{t('coach.business.focus')}</label>
+                <input
+                  id="coach-business-focus"
+                  value={focus}
+                  onChange={(e) => setFocus(e.target.value)}
+                  placeholder={t('coach.business.focusPh')}
+                  maxLength={300}
+                  disabled={busy}
+                />
+              </div>
+            </div>
+            {error && <div className="form-error" role="alert">{error}</div>}
+            <div className="row">
+              <button type="submit" className="btn primary" disabled={busy || !businessId}>
+                {busy ? t('coach.business.building') : t('coach.business.build')}
+              </button>
+              <small className="muted">{t('coach.business.estimateNote')}</small>
+            </div>
+          </form>
+
+          {briefLoading ? (
+            <div className="state-box" style={{ marginTop: 12 }}>{t('biz.loading')}</div>
+          ) : brief ? (
+            <div className="scorepanel" style={{ marginTop: 16 }}>
+              <div className="section-title" style={{ marginTop: 0 }}>{t('coach.business.latest')}</div>
+              <h3 style={{ margin: '0 0 6px' }}>{brief.headline}</h3>
+              <p style={{ margin: '0 0 10px', fontSize: 14 }}>{brief.summary}</p>
+              <small className="muted">
+                {[brief.model, new Date(brief.created_at).toLocaleString()].filter(Boolean).join(' · ')}
+              </small>
+
+              {brief.priorities.length > 0 && (
+                <>
+                  <div className="section-title">{t('coach.business.priorities')}</div>
+                  <div className="stack" style={{ gap: 8 }}>
+                    {brief.priorities.map((p, i) => (
+                      <div key={i}>
+                        <b style={{ fontSize: 13 }}>{p.area}</b>
+                        {p.why && <p className="helper" style={{ margin: '2px 0 0' }}>{p.why}</p>}
+                        {p.action && <p style={{ margin: '2px 0 0', fontSize: 13 }}>{p.action}</p>}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {brief.missing_info.length > 0 && (
+                <>
+                  <div className="section-title">{t('coach.business.missing')}</div>
+                  <ul className="steps" style={{ margin: 0 }}>
+                    {brief.missing_info.map((m, i) => (
+                      <li key={i}>{m}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
+
+              {brief.meeting_plan.length > 0 && (
+                <>
+                  <div className="section-title">{t('coach.business.plan')}</div>
+                  <div className="stack" style={{ gap: 8 }}>
+                    {brief.meeting_plan.map((s, i) => (
+                      <div key={i}>
+                        <b style={{ fontSize: 13 }}>{s.section}</b>
+                        <ul className="steps" style={{ margin: '2px 0 0' }}>
+                          {s.points.map((p, j) => (
+                            <li key={j}>{p}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {brief.talking_points.length > 0 && (
+                <>
+                  <div className="section-title">{t('coach.business.talking')}</div>
+                  <ul className="steps" style={{ margin: 0 }}>
+                    {brief.talking_points.map((p, i) => (
+                      <li key={i}>{p}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
+
+              {brief.compliance_notes.length > 0 && (
+                <>
+                  <div className="section-title">{t('coach.business.compliance')}</div>
+                  <div className="stack" style={{ gap: 6 }}>
+                    {brief.compliance_notes.map((c, i) => (
+                      <div key={i} className="flagbox medium">{c}</div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {brief.practice_prompt && (
+                <div className="row" style={{ marginTop: 12 }}>
+                  <button type="button" className="btn primary sm" onClick={() => onPractice(brief.practice_prompt)}>
+                    {t('coach.business.practice')}
+                  </button>
+                  <small className="muted">{t('coach.business.practiceHint')}</small>
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="helper" style={{ marginTop: 12 }}>{t('coach.business.none')}</p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+const COACH_TABS = ['roleplay', 'score', 'case', 'business', 'progress', 'tasks', 'study', 'knowledge', 'team'] as const;
 type CoachTab = (typeof COACH_TABS)[number];
 
 export function CoachPage({
@@ -1977,11 +2213,13 @@ export function CoachPage({
   initialTab,
   onTabChange,
   initialLeadId,
+  initialBusinessId,
 }: {
   role: string;
   initialTab?: string | null;
   onTabChange?: (tab: string) => void;
   initialLeadId?: string | null;
+  initialBusinessId?: string | null;
 }) {
   const { t, lang } = useI18n();
   const isAdmin = role === 'owner' || role === 'admin';
@@ -2581,6 +2819,17 @@ export function CoachPage({
     changeTab('roleplay');
   }
 
+  function practiceBusiness(prompt: string) {
+    const text = prompt.trim().slice(0, 500);
+    if (text.length < 5) return;
+    setScenario('custom');
+    setCustomScenario(text);
+    setPersona(null);
+    setPracticeName(null);
+    reset();
+    changeTab('roleplay');
+  }
+
   async function buildScenario() {
     const text = idea.trim();
     if (text.length < 5 || building) return;
@@ -2743,6 +2992,7 @@ export function CoachPage({
               ['roleplay', 'coach.tab.roleplay'],
               ['score', 'coach.tab.score'],
               ['case', 'coach.tab.case'],
+              ['business', 'coach.tab.business'],
               ['progress', 'coach.tab.progress'],
               ['tasks', 'coach.tab.tasks'],
               ...(isAdmin ? ([['team', 'coach.tab.team']] as const) : []),
@@ -3208,6 +3458,14 @@ export function CoachPage({
         )}
 
         {tab === 'case' && <CasePanel modelChoice={modelChoice} />}
+        {tab === 'business' && (
+          <BusinessCoachPanel
+            modelChoice={modelChoice}
+            language={langCode}
+            initialBusinessId={initialBusinessId}
+            onPractice={practiceBusiness}
+          />
+        )}
         {tab === 'progress' && <ProgressPanel onPractice={practice} modelChoice={modelChoice} langCode={langCode} />}
         {tab === 'tasks' && <TasksPanel onPractice={practice} />}
         {tab === 'team' && isAdmin && <TeamPanel />}

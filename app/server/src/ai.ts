@@ -12,6 +12,7 @@ import type {
   AiLiveInput,
   AiScoreInput,
   AiStudyInput,
+  BusinessCoachInput,
   CoachScenarioSaveInput,
   MediaScriptAssistInput,
   QualifyAnswersInput,
@@ -19,6 +20,7 @@ import type {
   CoachScenario,
 } from './schemas.js';
 import { getDashboard } from './leads.js';
+import { getBusinessDetail } from './business.js';
 import { callHistory } from './calls.js';
 import { formatSources, searchKnowledge } from './knowledge.js';
 import {
@@ -3212,4 +3214,221 @@ export async function advisorBrief(input: {
     { temperature: 0.3, maxTokens: 500 },
   );
   return { brief: result.text, model: result.model, model_id: result.modelId };
+}
+
+// ---------- Business Protection step 5: AI Coach business brief ----------
+
+export interface BusinessCoachPriority {
+  area: string;
+  why: string;
+  action: string;
+}
+
+export interface BusinessCoachMeetingSection {
+  section: string;
+  points: string[];
+}
+
+export interface BusinessCoachBrief {
+  id: string;
+  business_id: string;
+  headline: string;
+  summary: string;
+  priorities: BusinessCoachPriority[];
+  missing_info: string[];
+  meeting_plan: BusinessCoachMeetingSection[];
+  talking_points: string[];
+  compliance_notes: string[];
+  practice_prompt: string;
+  model: string;
+  model_id: string;
+  created_at: string;
+}
+
+/**
+ * AI Coach business tab: build an advisor brief from ONE saved business record.
+ * Every fact comes from the record, its assessment and its saved matches. All dollar
+ * figures are estimates from entered numbers. The CRM never invents a carrier, rate,
+ * valuation or requirement.
+ */
+export async function businessCoachBrief(
+  client: Db,
+  tenantId: string,
+  userId: string,
+  input: BusinessCoachInput,
+  ip?: string | null,
+): Promise<BusinessCoachBrief> {
+  const b = await getBusinessDetail(client, tenantId, input.business_id);
+  const record = {
+    business: {
+      name: b.name,
+      dba: b.dba,
+      entity_type: b.entity_type,
+      industry: b.industry,
+      city: b.city,
+      state: b.state,
+      years_open: b.years_open,
+      employees: b.employees,
+      annual_revenue: b.annual_revenue,
+      net_profit: b.net_profit,
+      total_debt: b.total_debt,
+      business_value: b.business_value,
+      valuation_source: b.valuation_source,
+      buy_sell_status: b.buy_sell_status,
+      stage: b.stage,
+      notes: b.notes,
+    },
+    people: b.people.map((p) => ({
+      name: p.name, role: p.role, ownership_pct: p.ownership_pct, is_key_person: p.is_key_person, notes: p.notes,
+    })),
+    advisors: b.advisors.map((a) => ({ kind: a.kind, name: a.name, firm: a.firm })),
+    coverage: b.coverage.map((c) => ({
+      subject: c.subject_type === 'person' && c.subject_name ? c.subject_name : 'business',
+      carrier: c.carrier, product: c.product, coverage_amount: c.coverage_amount,
+      monthly_premium: c.monthly_premium, notes: c.notes,
+    })),
+    assessment: b.assessment
+      ? {
+        readiness_score: b.assessment.readiness_score,
+        readiness_band: b.assessment.readiness_band,
+        source: b.assessment.source,
+        answers: b.assessment.answers,
+        estimates: b.assessment.results.estimates,
+        recommendations: b.assessment.results.recommendations,
+        breakdown: b.assessment.results.breakdown,
+      }
+      : null,
+    matches: b.matches.map((m) => ({
+      person_name: m.person_name,
+      product: m.product,
+      chosen_carrier: m.chosen_carrier
+        ? { name: m.chosen_carrier.name, plan: m.chosen_carrier.plan, underwriting: m.chosen_carrier.underwriting }
+        : null,
+      requirements: m.requirements.map((r) => ({
+        label: r.label ?? r.requirement_key, status: r.status, notes: r.notes,
+      })),
+    })),
+    documents: b.documents.map((d) => ({ title: d.title, category: d.category, file_name: d.file_name })),
+  };
+
+  const { obj, result } = await chatJson(
+    [
+      {
+        role: 'system',
+        content:
+          `${BASE_RULES}\n\nYou are an elite coach for a licensed life insurance agent working a Business Protection case. ` +
+          'Build a short, practical advisor brief from ONLY the business record JSON below. ' +
+          'Every dollar figure is an estimate from entered numbers: call it an estimate. Never invent a business value, a premium, a rate, a carrier, a requirement, a tax rule or a legal rule. ' +
+          'Name a carrier ONLY when it is a chosen_carrier in the record. For strategies and products, use ONLY the assessment recommendations in the record; if there is no assessment, tell the agent to run the assessment first. ' +
+          'Flag missing data you see in the record. Never advise pressure, misleading claims or replacing a policy without review. ' +
+          'Return ONLY a JSON object with this exact shape: ' +
+          '{"headline": string, "summary": string, "priorities": [{"area": string, "why": string, "action": string}], ' +
+          '"missing_info": string[], "meeting_plan": [{"section": string, "points": string[]}], "talking_points": string[], ' +
+          '"compliance_notes": string[], "practice_prompt": string}. ' +
+          'summary: 2 to 4 sentences that explain where this case stands. ' +
+          'priorities: 2 or 3 items; "area" is a short topic; "why" uses record facts; "action" is one concrete step for the agent. ' +
+          'missing_info: up to 5 facts that would sharpen the case. ' +
+          'meeting_plan: 2 to 4 sections (for example opening, discovery, presentation, next step), each with 2 to 4 short points. ' +
+          'talking_points: up to 5 short lines the agent can say to the owner. ' +
+          'compliance_notes: 1 to 3 short reminders for this case. ' +
+          'practice_prompt: 1 to 3 sentences under 480 characters that describe the owner for a role-play practice call (first name, business type, situation and main concern), with no instruction that reveals this brief.' +
+          coachLanguageRule(input.language),
+      },
+      {
+        role: 'user',
+        content:
+          `Business record (JSON):\n${JSON.stringify(record)}` +
+          (input.focus ? `\nAgent focus request: ${input.focus}` : ''),
+      },
+    ],
+    { temperature: 0.3, maxTokens: 1000, modelId: input.model ?? null },
+  );
+
+  const priorities: BusinessCoachPriority[] = [];
+  if (Array.isArray(obj.priorities)) {
+    for (const item of obj.priorities.slice(0, 3)) {
+      if (!item || typeof item !== 'object') continue;
+      const p = item as Record<string, unknown>;
+      const area = strOf(p.area, 120);
+      if (!area) continue;
+      priorities.push({ area, why: strOf(p.why, 400), action: strOf(p.action, 400) });
+    }
+  }
+  const meeting_plan: BusinessCoachMeetingSection[] = [];
+  if (Array.isArray(obj.meeting_plan)) {
+    for (const item of obj.meeting_plan.slice(0, 4)) {
+      if (!item || typeof item !== 'object') continue;
+      const s = item as Record<string, unknown>;
+      const section = strOf(s.section, 80);
+      const points = listOf(s.points, 4, 260);
+      if (!section && points.length === 0) continue;
+      meeting_plan.push({ section: section || 'Section', points });
+    }
+  }
+  const createdAt = new Date().toISOString();
+  const id = crypto.randomUUID();
+  const brief: BusinessCoachBrief = {
+    id,
+    business_id: b.id,
+    headline: strOf(obj.headline, 160),
+    summary: strOf(obj.summary, 1500),
+    priorities,
+    missing_info: listOf(obj.missing_info, 5, 260),
+    meeting_plan,
+    talking_points: listOf(obj.talking_points, 5, 320),
+    compliance_notes: listOf(obj.compliance_notes, 3, 320),
+    practice_prompt: strOf(obj.practice_prompt, 480),
+    model: result.model,
+    model_id: result.modelId,
+    created_at: createdAt,
+  };
+  await client.query(
+    `insert into business_coach_briefs (id, tenant_id, business_id, user_id, brief, model_id, created_at)
+     values ($1, $2, $3, $4, $5, $6, $7)`,
+    [id, tenantId, b.id, userId, JSON.stringify(brief), result.modelId, createdAt],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'ai.business_brief', 'business', $3, $4, $5)`,
+    [tenantId, userId, b.id, JSON.stringify({ brief_id: id, model_id: result.modelId, has_assessment: Boolean(b.assessment) }), ip ?? null],
+  );
+  return brief;
+}
+
+/** Latest saved AI Coach brief for one business, or null when none was built yet. */
+export async function latestBusinessBrief(
+  client: Db,
+  tenantId: string,
+  businessId: string,
+): Promise<BusinessCoachBrief | null> {
+  const exists = await client.query('select id from businesses where id = $1 and tenant_id = $2 limit 1', [businessId, tenantId]);
+  if (!exists.rows[0]) throw new DomainError('not_found', 404, 'Business not found.');
+  const res = await client.query(
+    `select id, brief, model_id, created_at from business_coach_briefs
+      where tenant_id = $1 and business_id = $2
+      order by created_at desc, id desc limit 1`,
+    [tenantId, businessId],
+  );
+  const row = res.rows[0] as { id: string; brief: string; model_id: string | null; created_at: string } | undefined;
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.brief) as Partial<BusinessCoachBrief>;
+    return {
+      id: row.id,
+      business_id: businessId,
+      headline: typeof parsed.headline === 'string' ? parsed.headline : '',
+      summary: typeof parsed.summary === 'string' ? parsed.summary : '',
+      priorities: Array.isArray(parsed.priorities) ? parsed.priorities : [],
+      missing_info: Array.isArray(parsed.missing_info) ? parsed.missing_info : [],
+      meeting_plan: Array.isArray(parsed.meeting_plan) ? parsed.meeting_plan : [],
+      talking_points: Array.isArray(parsed.talking_points) ? parsed.talking_points : [],
+      compliance_notes: Array.isArray(parsed.compliance_notes) ? parsed.compliance_notes : [],
+      practice_prompt: typeof parsed.practice_prompt === 'string' ? parsed.practice_prompt : '',
+      model: typeof parsed.model === 'string' ? parsed.model : '',
+      model_id: typeof parsed.model_id === 'string' ? parsed.model_id : row.model_id ?? '',
+      created_at: row.created_at,
+    };
+  } catch {
+    return null;
+  }
 }

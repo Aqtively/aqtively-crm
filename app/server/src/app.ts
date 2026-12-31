@@ -38,7 +38,10 @@ import {
   businessSchema, businessPersonSchema, businessAdvisorSchema, businessCoverageSchema,
   assessmentSchema, businessAssessmentIntakeSchema,
   businessMatchSchema, businessMatchCarrierSchema, businessMatchRequirementUpdateSchema, businessMatchRequirementCreateSchema,
+  businessDocumentSchema, businessCoachSchema,
 } from './schemas.js';
+import { addBusinessDocument, deleteBusinessDocument, getBusinessDocumentData } from './businessDocuments.js';
+import { getBusinessCaseFile } from './businessCaseFile.js';
 import { saveAssessment } from './businessAssessment.js';
 import {
   addBusinessMatchRequirement, chooseBusinessMatchCarrier, deleteBusinessMatch, saveBusinessMatch, updateBusinessMatchRequirement,
@@ -61,8 +64,8 @@ import { agentReply, getConversation, listConversations, startChat, visitorMessa
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
 import {
-  aiStatus, assistantAsk, assertCertificateGate, caseReview, coachGateForLead, coachGateStatus, coachGenerateScenario, coachLineFeedback, coachPlan, coachProgress, coachReply, coachScorecards, coachSessionDetail, coachTeam, coachTeamMember, createCoachTask, deleteCoachScenario, deleteCoachTask,
-  latestCoachPlan, listCoachCertifications, listCoachScenarios, listCoachTasks, liveSuggest, saveCoachScenario, scoreCall, setCoachGate, studioScript, studyAnswer, suggestReply, updateCoachTask,
+  aiStatus, assistantAsk, assertCertificateGate, businessCoachBrief, caseReview, coachGateForLead, coachGateStatus, coachGenerateScenario, coachLineFeedback, coachPlan, coachProgress, coachReply, coachScorecards, coachSessionDetail, coachTeam, coachTeamMember, createCoachTask, deleteCoachScenario, deleteCoachTask,
+  latestBusinessBrief, latestCoachPlan, listCoachCertifications, listCoachScenarios, listCoachTasks, liveSuggest, saveCoachScenario, scoreCall, setCoachGate, studioScript, studyAnswer, suggestReply, updateCoachTask,
 } from './ai.js';
 import { addDocument, deleteDocument, listDocuments } from './knowledge.js';
 import {
@@ -1300,6 +1303,22 @@ export async function buildApp(): Promise<FastifyInstance> {
     return { settings };
   });
 
+  // ---------- Business Protection AI Coach: brief from one saved business record ----------
+  app.post('/api/coach/business', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = businessCoachSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const brief = await withTenant(config.tenantId, (c) => businessCoachBrief(c, config.tenantId, user.id, parsed.data, req.ip));
+      return { brief };
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
   // ---------- AI Coach Studio: scenario builder, saved scenarios, line coach and plan ----------
   app.post('/api/coach/scenarios/generate', async (req, reply) => {
     const user = await requireUser(req, reply);
@@ -2412,6 +2431,80 @@ export async function buildApp(): Promise<FastifyInstance> {
         return getBusinessDetail(c, config.tenantId, id);
       });
       return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  // Business Protection step 5: case file, document vault and saved AI coach brief.
+  app.get('/api/businesses/:id/case-file', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const caseFile = await withTenant(config.tenantId, (c) => getBusinessCaseFile(c, config.tenantId, id));
+      return { case_file: caseFile };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.post('/api/businesses/:id/documents', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessDocumentSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, async (c) => {
+        await addBusinessDocument(c, config.tenantId, id, parsed.data, user.id, req.ip);
+        return getBusinessDetail(c, config.tenantId, id);
+      });
+      return reply.code(201).send({ business });
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.get('/api/businesses/:id/documents/:docId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, docId } = req.params as { id: string; docId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const document = await withTenant(config.tenantId, (c) => getBusinessDocumentData(c, config.tenantId, id, docId, user.id, req.ip));
+      return { document };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.delete('/api/businesses/:id/documents/:docId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, docId } = req.params as { id: string; docId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const business = await withTenant(config.tenantId, async (c) => {
+        await deleteBusinessDocument(c, config.tenantId, id, docId, user.id, req.ip);
+        return getBusinessDetail(c, config.tenantId, id);
+      });
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.get('/api/businesses/:id/coach-brief', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const brief = await withTenant(config.tenantId, (c) => latestBusinessBrief(c, config.tenantId, id));
+      return { brief };
     } catch (e) {
       return businessFail(reply, e);
     }

@@ -22,8 +22,9 @@ import { useI18n } from '../i18nContext';
 import { Icon } from '../components/Icon';
 import { EmptyState } from '../components/EmptyState';
 import { CarrierMatchTab, MatchFormModal } from '../components/BusinessMatch';
+import { AdvisorPackTab, CaseFileTab, DocumentsTab } from '../components/BusinessCaseFile';
 
-// Business Protection workspace (Steps 2–4).
+// Business Protection workspace (Steps 2–5).
 // Left: business records with a pipeline filter. Right: one record with overview,
 // assessment, carrier match and checklist, owners and key people, advisors, and
 // existing coverage. Every value is entered by the agent. The CRM never invents
@@ -38,7 +39,7 @@ const PRODUCTS = [
   'mortgage_protection', 'business_protection', 'key_person', 'buy_sell', 'annuity', 'will_trust', 'other',
 ] as const;
 
-type Tab = 'overview' | 'assessment' | 'match' | 'people' | 'advisors' | 'coverage';
+type Tab = 'overview' | 'assessment' | 'match' | 'people' | 'advisors' | 'coverage' | 'documents' | 'casefile' | 'pack';
 
 type ModalState =
   | { kind: 'business'; editing: BusinessDetail | null }
@@ -282,6 +283,9 @@ export function BusinessPage() {
     people: detail?.people.length ?? 0,
     advisors: detail?.advisors.length ?? 0,
     coverage: detail?.coverage.length ?? 0,
+    documents: detail?.documents.length ?? 0,
+    casefile: null,
+    pack: null,
   };
 
   return (
@@ -433,6 +437,15 @@ export function BusinessPage() {
                       ))}
                     </select>
                   </label>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => {
+                      window.location.hash = `#/coach?tab=business&business=${encodeURIComponent(detail.id)}`;
+                    }}
+                  >
+                    {t('biz.openCoach')}
+                  </button>
                   <button type="button" className="btn sm" onClick={() => setModal({ kind: 'business', editing: detail })}>
                     {t('biz.edit')}
                   </button>
@@ -489,6 +502,11 @@ export function BusinessPage() {
                   onRemove={(c) => void removeCoverage(c)}
                 />
               )}
+              {tab === 'documents' && (
+                <DocumentsTab business={detail} onSaved={(b) => applyDetail(b)} onError={(msg) => setActionError(msg)} />
+              )}
+              {tab === 'casefile' && <CaseFileTab business={detail} />}
+              {tab === 'pack' && <AdvisorPackTab business={detail} />}
             </>
           )}
         </div>

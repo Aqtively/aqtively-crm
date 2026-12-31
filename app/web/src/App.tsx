@@ -686,7 +686,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           {view === 'email' && <EmailPage />}
           {view === 'assistant' && <AssistantPage />}
           {view === 'coach' && (
-            <CoachPage role={user.role} initialTab={params.get('tab')} onTabChange={coachTabChange} initialLeadId={params.get('lead')} />
+            <CoachPage role={user.role} initialTab={params.get('tab')} onTabChange={coachTabChange} initialLeadId={params.get('lead')} initialBusinessId={params.get('business')} />
           )}
           {view === 'media' && <MediaStudioPage />}
           {view === 'reports' && <ReportsPage />}

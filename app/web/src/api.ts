@@ -1162,6 +1162,113 @@ export interface BusinessDetail extends Business {
   coverage: BusinessCoverage[];
   assessment: BusinessAssessment | null;
   matches: BusinessMatch[];
+  documents: BusinessDocumentMeta[];
+}
+
+// ---------- Business Protection document vault, case file and AI coach brief ----------
+export type BusinessDocumentCategory = 'financial' | 'legal' | 'carrier' | 'identity' | 'other';
+
+export interface BusinessDocumentMeta {
+  id: string;
+  business_id: string;
+  title: string;
+  category: BusinessDocumentCategory;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  notes: string | null;
+  uploaded_by: string | null;
+  uploader_name: string | null;
+  created_at: string;
+}
+
+export interface BusinessDocumentData extends BusinessDocumentMeta {
+  data_base64: string;
+}
+
+export interface BusinessDocumentPayload {
+  title: string;
+  category: BusinessDocumentCategory;
+  file_name: string;
+  mime_type: string;
+  data_base64: string;
+  notes?: string | null;
+}
+
+export interface BusinessCaseFileCheck {
+  key: string;
+  done: boolean;
+}
+
+export interface BusinessCaseFileTimelineItem {
+  id: string;
+  action: string;
+  created_at: string;
+  actor_name: string | null;
+  meta: Record<string, unknown> | null;
+}
+
+export interface BusinessCaseFile {
+  business_id: string;
+  business_name: string;
+  generated_at: string;
+  completeness: BusinessCaseFileCheck[];
+  missing: string[];
+  percent_complete: number;
+  stats: {
+    people: number;
+    owners: number;
+    key_people: number;
+    advisors: number;
+    coverage: number;
+    matches: number;
+    chosen_matches: number;
+    requirements: { pending: number; requested: number; received: number; not_needed: number };
+    documents: number;
+    document_bytes: number;
+    has_assessment: boolean;
+    readiness_score: number | null;
+    readiness_band: string | null;
+  };
+  linked_lead: {
+    id: string;
+    first_name: string;
+    last_name: string;
+    status: string;
+    phone: string | null;
+    email: string | null;
+    next_step_label: string | null;
+    next_step_at: string | null;
+    source_label: string | null;
+  } | null;
+  timeline: BusinessCaseFileTimelineItem[];
+}
+
+export interface BusinessCoachPriority {
+  area: string;
+  why: string;
+  action: string;
+}
+
+export interface BusinessCoachMeetingSection {
+  section: string;
+  points: string[];
+}
+
+export interface BusinessCoachBrief {
+  id: string;
+  business_id: string;
+  headline: string;
+  summary: string;
+  priorities: BusinessCoachPriority[];
+  missing_info: string[];
+  meeting_plan: BusinessCoachMeetingSection[];
+  talking_points: string[];
+  compliance_notes: string[];
+  practice_prompt: string;
+  model: string;
+  model_id: string;
+  created_at: string;
 }
 
 // ---------- Business Protection carrier match and requirement checklist ----------
@@ -1788,6 +1895,24 @@ export const api = {
   ) =>
     request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/matches/${matchId}/requirements/${requirementId}`, {
       method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  addBusinessDocument: (businessId: string, payload: BusinessDocumentPayload) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/documents`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getBusinessDocument: (businessId: string, documentId: string) =>
+    request<{ document: BusinessDocumentData }>(`/api/businesses/${businessId}/documents/${documentId}`),
+  deleteBusinessDocument: (businessId: string, documentId: string) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/documents/${documentId}`, { method: 'DELETE' }),
+  businessCaseFile: (businessId: string) =>
+    request<{ case_file: BusinessCaseFile }>(`/api/businesses/${businessId}/case-file`),
+  businessCoachLatest: (businessId: string) =>
+    request<{ brief: BusinessCoachBrief | null }>(`/api/businesses/${businessId}/coach-brief`),
+  coachBusiness: (payload: { business_id: string; focus?: string | null; language?: 'en' | 'es'; model?: string | null }) =>
+    request<{ brief: BusinessCoachBrief }>('/api/coach/business', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
   messageStatus: () => request<MessageStatus>('/api/messages/status'),
