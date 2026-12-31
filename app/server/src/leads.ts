@@ -474,6 +474,8 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     `select l.id, l.status, l.score, l.score_reasons, l.product_interest, l.language, l.not_interested, l.next_step_label,
             l.next_step_at, l.first_seen_at, l.last_contacted_at, l.do_not_contact, l.source_detail,
             l.person_id, l.referred_by_lead_id,
+            l.chosen_carrier_id, l.chosen_carrier_name, l.chosen_carrier_plan, l.chosen_carrier_underwriting,
+            l.chosen_carrier_eapp_url, l.chosen_carrier_at,
             p.first_name, p.last_name, p.email, p.email_normalized, p.phone_e164, p.phone_normalized,
             p.city, p.state, p.zip,
             p.contact_type, p.job_title, p.phone_type, p.dnc, p.household_id, p.company_id,
@@ -493,6 +495,19 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     not_interested: Boolean(lead.rows[0].not_interested),
     ...callWindowForState(lead.rows[0].state),
   };
+  const chosenCarrier = leadRow.chosen_carrier_name
+    ? {
+        id: (leadRow.chosen_carrier_id as string | null) ?? null,
+        name: String(leadRow.chosen_carrier_name),
+        plan: (leadRow.chosen_carrier_plan as string | null) ?? null,
+        underwriting: (leadRow.chosen_carrier_underwriting as string | null) ?? null,
+        eapp_url: (leadRow.chosen_carrier_eapp_url as string | null) ?? null,
+        chosen_at: String(leadRow.chosen_carrier_at ?? ''),
+      }
+    : null;
+  for (const key of Object.keys(leadRow)) {
+    if (key.startsWith('chosen_carrier_')) delete leadRow[key];
+  }
   const company = leadRow.company_id
     ? (
         await client.query(
@@ -603,6 +618,7 @@ export async function getLeadDetail(client: Db, leadId: string, tenantId: string
     activities: activities.rows,
     scripts: await listLeadScripts(client, tenantId, leadId),
     qualification: await getQualification(client, tenantId, leadId),
+    chosen_carrier: chosenCarrier,
     bookings: await getLeadBookings(client, leadId, tenantId),
   };
 }

@@ -59,6 +59,7 @@ function carrier(over: Partial<Carrier>): Carrier {
   return {
     id: uuid(), name: 'Test Carrier', plan: 'Plan', underwriting: 'simplified', products: ['final_expense'],
     min_age: 45, max_age: 85, min_coverage: 2000, max_coverage: 50000, senior_age: null, senior_max_coverage: null,
+    age_bands: [], build_chart: [], source_checked_at: null, eapp_url: null,
     tobacco: 'accepted', excluded_states: [], max_bmi: null, rules: {}, notes: null,
     created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z', ...over,
   };
@@ -133,6 +134,48 @@ describe('carrier match logic', () => {
     const r3 = matchCarriers([build], { ...BASE_ANSWERS, height_ft: 5, height_in: 6, weight: 320 });
     expect(r3.matches[0]).toMatchObject({ fit: 'possible', watch_outs: [{ code: 'build', value: bmi, max: 40 }] });
   });
+
+  it('applies age-band coverage limits and the height and weight chart', () => {
+    const banded = carrier({
+      name: 'Band Co', max_coverage: 50000,
+      age_bands: [
+        { min_age: 66, max_age: 75, max_coverage: 30000 },
+        { min_age: 76, max_age: 85, max_coverage: 25000 },
+      ],
+    });
+    // Age 70: top coverage is $30,000, so $35,000 is declined and $25,000 fits.
+    const r1 = matchCarriers([banded], { ...BASE_ANSWERS, age: 70, coverage: 35000 });
+    expect(r1.matches).toHaveLength(0);
+    expect(r1.declined[0].reasons).toEqual([{ code: 'coverage_max', max: 30000 }]);
+    const r2 = matchCarriers([banded], { ...BASE_ANSWERS, age: 70, coverage: 25000 });
+    expect(r2.matches.map((m) => m.name)).toEqual(['Band Co']);
+    expect(r2.matches[0]).toMatchObject({ fit: 'strong', eapp_url: null, source_checked_at: null });
+    // Age 80: the second band lowers the top coverage to $25,000.
+    const r3 = matchCarriers([banded], { ...BASE_ANSWERS, age: 80, coverage: 30000 });
+    expect(r3.declined[0].reasons).toEqual([{ code: 'coverage_max', max: 25000 }]);
+
+    // Chart: at 5'10" the top weight is 200 lb. 210 lb is a watch-out; 190 lb is a strong match.
+    const charted = carrier({ name: 'Chart Co', max_bmi: 60, build_chart: [{ height_in: 70, max_weight: 200 }] });
+    const over = matchCarriers([charted], { ...BASE_ANSWERS, height_ft: 5, height_in: 10, weight: 210 });
+    expect(over.matches[0]).toMatchObject({
+      fit: 'possible',
+      watch_outs: [{ code: 'build', value: 210, max: 200, unit: 'lb' }],
+    });
+    const fits = matchCarriers([charted], { ...BASE_ANSWERS, height_ft: 5, height_in: 10, weight: 190 });
+    expect(fits.matches[0]).toMatchObject({ fit: 'strong', watch_outs: [] });
+
+    // A height that is not in the chart falls back to the max BMI rule.
+    const chartedWithBmi = carrier({ name: 'Bmi Co', max_bmi: 30, build_chart: [{ height_in: 70, max_weight: 200 }] });
+    const tall = matchCarriers([chartedWithBmi], { ...BASE_ANSWERS, height_ft: 6, height_in: 4, weight: 260 });
+    const tallBmi = bmiFor(6, 4, 260)!;
+    expect(tallBmi).toBeGreaterThan(30);
+    expect(tall.matches[0]).toMatchObject({ fit: 'possible', watch_outs: [{ code: 'build', value: tallBmi, max: 30 }] });
+
+    // Guaranteed issue carriers ignore the chart and the BMI rule.
+    const gi = carrier({ name: 'GI Chart Co', underwriting: 'guaranteed', max_bmi: 30, build_chart: [{ height_in: 70, max_weight: 100 }] });
+    const giResult = matchCarriers([gi], { ...BASE_ANSWERS, height_ft: 5, height_in: 10, weight: 400 });
+    expect(giResult.matches[0]).toMatchObject({ fit: 'strong', watch_outs: [] });
+  });
 });
 
 describe('carrier guide API and saved qualification', () => {
@@ -152,6 +195,9 @@ describe('carrier guide API and saved qualification', () => {
       name: 'My Term Carrier', plan: 'Term 20', underwriting: 'simplified', products: ['term_life'],
       min_age: 18, max_age: 60, min_coverage: 50000, max_coverage: 500000, tobacco: 'accepted',
       excluded_states: ['ny'], max_bmi: 40, rules: { cancer: 'decline', diabetes: 'review' }, notes: 'Test plan',
+      age_bands: [{ min_age: 50, max_age: 60, max_coverage: 250000 }, { min_age: 18, max_age: 49, max_coverage: 500000 }],
+      build_chart: [{ height_in: 70, max_weight: 210 }, { height_in: 66, max_weight: 180 }],
+      source_checked_at: '2026-12-31', eapp_url: 'https://example.com/apply',
     };
     // Agent cannot add, edit or delete.
     expect((await app.inject({ method: 'POST', url: '/api/carriers', headers: { cookie: agentCookie }, payload })).statusCode).toBe(403);
@@ -160,7 +206,23 @@ describe('carrier guide API and saved qualification', () => {
     const added = (await app.inject({ method: 'POST', url: '/api/carriers', headers: { cookie: ownerCookie }, payload: { ...payload, name: 'Second Carrier' } }));
     expect(added.statusCode).toBe(201);
     const id = added.json().carrier.id as string;
-    expect(added.json().carrier).toMatchObject({ name: 'Second Carrier', excluded_states: ['NY'], products: ['term_life'], rules: { cancer: 'decline', diabetes: 'review' } });
+    expect(added.json().carrier).toMatchObject({
+      name: 'Second Carrier', excluded_states: ['NY'], products: ['term_life'], rules: { cancer: 'decline', diabetes: 'review' },
+      source_checked_at: '2026-12-31', eapp_url: 'https://example.com/apply',
+      age_bands: [{ min_age: 18, max_age: 49, max_coverage: 500000 }, { min_age: 50, max_age: 60, max_coverage: 250000 }],
+      build_chart: [{ height_in: 66, max_weight: 180 }, { height_in: 70, max_weight: 210 }],
+    });
+
+    // Step 1 validation: bad e-App link, bad date, age band that ends before it starts.
+    for (const bad of [
+      { eapp_url: 'javascript:alert(1)' },
+      { source_checked_at: '12/31/2026' },
+      { age_bands: [{ min_age: 70, max_age: 60, max_coverage: 10000 }] },
+      { build_chart: [{ height_in: 20, max_weight: 180 }] },
+    ]) {
+      const res = await app.inject({ method: 'POST', url: '/api/carriers', headers: { cookie: ownerCookie }, payload: { ...payload, ...bad } });
+      expect(res.statusCode, JSON.stringify(bad)).toBe(422);
+    }
 
     const patch = { ...payload, name: 'Renamed Carrier', max_age: 55, rules: {} };
     expect((await app.inject({ method: 'PATCH', url: `/api/carriers/${id}`, headers: { cookie: agentCookie }, payload: patch })).statusCode).toBe(403);
@@ -244,5 +306,68 @@ describe('carrier guide API and saved qualification', () => {
     expect((await app.inject({ method: 'PUT', url: `/api/leads/${uuid()}/qualification`, headers: { cookie: agentCookie }, payload: answers })).statusCode).toBe(404);
     await app.inject({ method: 'DELETE', url: `/api/leads/${leadId}`, headers: { cookie: ownerCookie } });
     expect((await app.inject({ method: 'PUT', url: `/api/leads/${leadId}/qualification`, headers: { cookie: agentCookie }, payload: answers })).statusCode).toBe(404);
+  });
+
+  it('chooses a carrier on the lead, keeps the snapshot and clears it', async () => {
+    const leadId = await createLead({ first_name: 'Ben', last_name: 'Two', phone: '+18135550402' });
+    const list = await app.inject({ method: 'GET', url: '/api/carriers', headers: { cookie: ownerCookie } });
+    const carriers = list.json().carriers as { id: string; name: string; plan: string | null }[];
+    const target = carriers[0];
+
+    // An agent can choose a carrier for the lead.
+    const choose = await app.inject({
+      method: 'PUT', url: `/api/leads/${leadId}/chosen-carrier`, headers: { cookie: agentCookie },
+      payload: { carrier_id: target.id },
+    });
+    expect(choose.statusCode, JSON.stringify(choose.json())).toBe(200);
+    expect(choose.json().chosen_carrier).toMatchObject({ id: target.id, name: target.name, plan: target.plan });
+
+    const detail = await app.inject({ method: 'GET', url: `/api/leads/${leadId}`, headers: { cookie: agentCookie } });
+    expect(detail.json().chosen_carrier).toMatchObject({ id: target.id, name: target.name });
+    expect(detail.json().chosen_carrier.eapp_url).toBeNull();
+    expect(detail.json().lead.chosen_carrier_name).toBeUndefined();
+
+    // The timeline and the audit log record the choice.
+    const activity = await db.query(
+      "select body from lead_activities where lead_id = $1 and type = 'system' and body like 'Chosen carrier:%'",
+      [leadId],
+    );
+    expect(activity.rows).toHaveLength(1);
+    const audit = await db.query(
+      "select count(*) as n from audit_events where entity_id = $1 and action = 'lead.carrier_chosen'",
+      [leadId],
+    );
+    expect(Number(audit.rows[0].n)).toBe(1);
+
+    // Bad carrier, bad body, no login.
+    expect((await app.inject({ method: 'PUT', url: `/api/leads/${leadId}/chosen-carrier`, headers: { cookie: agentCookie }, payload: { carrier_id: uuid() } })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'PUT', url: `/api/leads/${leadId}/chosen-carrier`, headers: { cookie: agentCookie }, payload: {} })).statusCode).toBe(422);
+    expect((await app.inject({ method: 'PUT', url: `/api/leads/${leadId}/chosen-carrier`, payload: { carrier_id: target.id } })).statusCode).toBe(401);
+
+    // Clearing removes the choice and writes an audit row.
+    const clear = await app.inject({
+      method: 'PUT', url: `/api/leads/${leadId}/chosen-carrier`, headers: { cookie: agentCookie }, payload: { carrier_id: null },
+    });
+    expect(clear.statusCode).toBe(200);
+    expect(clear.json().chosen_carrier).toBeNull();
+    const cleared = await app.inject({ method: 'GET', url: `/api/leads/${leadId}`, headers: { cookie: agentCookie } });
+    expect(cleared.json().chosen_carrier).toBeNull();
+    const clearedAudit = await db.query(
+      "select count(*) as n from audit_events where entity_id = $1 and action = 'lead.carrier_cleared'",
+      [leadId],
+    );
+    expect(Number(clearedAudit.rows[0].n)).toBe(1);
+
+    // Choose again, then delete the carrier: the snapshot stays, the guide link clears.
+    await app.inject({
+      method: 'PUT', url: `/api/leads/${leadId}/chosen-carrier`, headers: { cookie: agentCookie }, payload: { carrier_id: target.id },
+    });
+    expect((await app.inject({ method: 'DELETE', url: `/api/carriers/${target.id}`, headers: { cookie: ownerCookie } })).statusCode).toBe(200);
+    const afterDelete = await app.inject({ method: 'GET', url: `/api/leads/${leadId}`, headers: { cookie: agentCookie } });
+    expect(afterDelete.json().chosen_carrier).toMatchObject({ id: null, name: target.name });
+
+    // Deleted lead returns 404.
+    await app.inject({ method: 'DELETE', url: `/api/leads/${leadId}`, headers: { cookie: ownerCookie } });
+    expect((await app.inject({ method: 'PUT', url: `/api/leads/${leadId}/chosen-carrier`, headers: { cookie: agentCookie }, payload: { carrier_id: null } })).statusCode).toBe(404);
   });
 });

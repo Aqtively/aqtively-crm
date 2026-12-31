@@ -969,6 +969,23 @@ function LeadRecord({
 
   // Carrier Match mini app overlay
   const [qualifyOpen, setQualifyOpen] = useState(false);
+  const [chosenBusy, setChosenBusy] = useState(false);
+  const [chosenError, setChosenError] = useState(false);
+
+  async function clearChosenCarrier() {
+    if (chosenBusy) return;
+    setChosenError(false);
+    setChosenBusy(true);
+    try {
+      await api.chooseCarrier(leadId, null);
+      setLocalRefresh((r) => r + 1);
+      onChanged();
+    } catch {
+      setChosenError(true);
+    } finally {
+      setChosenBusy(false);
+    }
+  }
 
   useEffect(() => {
     api
@@ -1460,6 +1477,37 @@ function LeadRecord({
                   ) : (
                     <div className="muted" style={{ fontSize: 12.5 }}>{t('qualify.cardEmpty')}</div>
                   )}
+                  {detail.chosen_carrier && (
+                    <div className="chosen-carrier">
+                      <span className="badge good">{t('qualify.chosen')}</span>
+                      <b>{detail.chosen_carrier.name}</b>
+                      {detail.chosen_carrier.plan && <span className="muted">{detail.chosen_carrier.plan}</span>}
+                      <small className="muted">
+                        {t('qualify.chosenOn', { date: fmtDateTime(detail.chosen_carrier.chosen_at) })}
+                      </small>
+                      <div className="chosen-carrier-actions">
+                        {detail.chosen_carrier.eapp_url && /^https?:\/\//i.test(detail.chosen_carrier.eapp_url) && (
+                          <a
+                            className="linkbtn"
+                            href={detail.chosen_carrier.eapp_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {t('qualify.openApp')}
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          className="linkbtn dangerlink"
+                          onClick={() => void clearChosenCarrier()}
+                          disabled={chosenBusy}
+                        >
+                          {t('qualify.clearChoice')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {chosenError && <div className="form-error" role="alert">{t('qualify.chooseError')}</div>}
                   <button type="button" className="btn amber sm" style={{ marginTop: 10 }} onClick={() => setQualifyOpen(true)}>
                     {t('qualify.openBtn')}
                   </button>
@@ -1741,6 +1789,7 @@ function LeadRecord({
                 timezone_label: lead.timezone_label,
               }}
               saved={detail.qualification ?? null}
+              chosen={detail.chosen_carrier ?? null}
               canManageCarriers={canDelete}
               onClose={() => setQualifyOpen(false)}
               onSaved={() => {

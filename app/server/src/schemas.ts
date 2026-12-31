@@ -650,6 +650,17 @@ export const jdiSendActionSchema = z.object({
 });
 
 // ---------- Phase 12: carrier match mini app on the lead record ----------
+const ageBandSchema = z.object({
+  min_age: z.number().int().min(0).max(120),
+  max_age: z.number().int().min(0).max(120),
+  max_coverage: z.number().int().min(0).max(10000000),
+});
+const buildPointSchema = z.object({
+  height_in: z.number().int().min(36).max(96),
+  max_weight: z.number().int().min(50).max(1000),
+});
+const eappUrlText = z.string().trim().max(500).regex(/^https?:\/\//i, 'invalid_eapp_url');
+
 export const carrierSchema = z.object({
   name: z.string().trim().min(1).max(120),
   plan: optionalText(160),
@@ -668,10 +679,19 @@ export const carrierSchema = z.object({
     .optional()
     .default([]),
   max_bmi: z.number().min(0).max(100).optional().nullable(),
+  age_bands: z.array(ageBandSchema).max(20).optional().default([]),
+  build_chart: z.array(buildPointSchema).max(120).optional().default([]),
+  source_checked_at: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'invalid_date').optional().nullable(),
+  eapp_url: eappUrlText.optional().nullable(),
   rules: z.record(z.string(), z.enum(['review', 'decline'])).optional().default({}),
   notes: optionalText(500),
 });
 export type CarrierInput = z.infer<typeof carrierSchema>;
+
+export const chosenCarrierSchema = z.object({
+  carrier_id: z.string().trim().min(1).max(64).nullable(),
+});
+export type ChosenCarrierInput = z.infer<typeof chosenCarrierSchema>;
 
 export const qualifyAnswersSchema = z.object({
   age: z.number().int().min(18).max(100),

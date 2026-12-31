@@ -17,7 +17,7 @@ import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchem
   contactUpdateSchema, leadEmailSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
   leadUpdateSchema, referralCreateSchema, messageCampaignSchema, messageWorkerClaimSchema, messageWorkerCompleteSchema,
-  leadIdsSchema, leadLanguageBulkSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, dialPhoneSchema, dialCallSchema,
+  leadIdsSchema, leadLanguageBulkSchema, scriptCreateSchema, scriptRenameSchema, leadScriptsSetSchema, carrierSchema, qualifyAnswersSchema, chosenCarrierSchema, dialPhoneSchema, dialCallSchema,
   teamCreateSchema, teamUpdateSchema, calendarEventCreateSchema, calendarEventUpdateSchema,
   jdiSettingsSchema, jdiSendSchema, jdiAudioUploadSchema, jdiTtsSchema, jdiSendActionSchema } from './schemas.js';
 import {
@@ -27,7 +27,7 @@ import {
 import { createScript, deleteScript, listScripts, renameScript, setLeadScripts } from './scripts.js';
 import { bridgeTwiml, getDialSettings, setDialPhone, startBridgeCall } from './bridgeDial.js';
 import {
-  createCarrier, deleteCarrier, listCarriers, matchForTenant, saveQualification, updateCarrier,
+  createCarrier, deleteCarrier, listCarriers, matchForTenant, saveQualification, setChosenCarrier, updateCarrier,
 } from './carrierMatch.js';
 import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
@@ -1890,6 +1890,25 @@ export async function buildApp(): Promise<FastifyInstance> {
         return saveQualification(c, config.tenantId, id, parsed.data, result, user.id, req.ip);
       });
       return { qualification: saved };
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Choose one carrier for a lead, or clear the choice with carrier_id: null.
+  app.put('/api/leads/:id/chosen-carrier', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = chosenCarrierSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const result = await withTenant(config.tenantId, (c) =>
+        setChosenCarrier(c, config.tenantId, id, parsed.data.carrier_id, user.id, req.ip),
+      );
+      return result;
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;

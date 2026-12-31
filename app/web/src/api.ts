@@ -264,6 +264,7 @@ export interface MatchReason {
   min?: number;
   max?: number;
   value?: number;
+  unit?: 'bmi' | 'lb';
 }
 
 export interface CarrierMatch {
@@ -274,6 +275,8 @@ export interface CarrierMatch {
   fit: 'strong' | 'possible';
   watch_outs: MatchReason[];
   notes: string | null;
+  eapp_url: string | null;
+  source_checked_at: string | null;
 }
 
 export interface CarrierDecline {
@@ -297,6 +300,26 @@ export interface SavedQualification {
   saved_at: string;
 }
 
+export interface AgeBand {
+  min_age: number;
+  max_age: number;
+  max_coverage: number;
+}
+
+export interface BuildPoint {
+  height_in: number;
+  max_weight: number;
+}
+
+export interface ChosenCarrier {
+  id: string | null;
+  name: string;
+  plan: string | null;
+  underwriting: 'simplified' | 'guaranteed' | null;
+  eapp_url: string | null;
+  chosen_at: string;
+}
+
 export interface Carrier {
   id: string;
   name: string;
@@ -309,6 +332,10 @@ export interface Carrier {
   max_coverage: number;
   senior_age: number | null;
   senior_max_coverage: number | null;
+  age_bands: AgeBand[];
+  build_chart: BuildPoint[];
+  source_checked_at: string | null;
+  eapp_url: string | null;
   tobacco: 'accepted' | 'declined';
   excluded_states: string[];
   max_bmi: number | null;
@@ -366,6 +393,7 @@ export interface LeadDetailResponse {
   email_history?: LeadEmailHistory[];
   scripts?: LeadScript[];
   qualification?: SavedQualification | null;
+  chosen_carrier?: ChosenCarrier | null;
   attributions: {
     id: string;
     source_key: string;
@@ -1320,6 +1348,11 @@ export const api = {
     request<{ qualification: SavedQualification }>(`/api/leads/${leadId}/qualification`, {
       method: 'PUT',
       body: JSON.stringify(answers),
+    }),
+  chooseCarrier: (leadId: string, carrierId: string | null) =>
+    request<{ chosen_carrier: ChosenCarrier | null }>(`/api/leads/${leadId}/chosen-carrier`, {
+      method: 'PUT',
+      body: JSON.stringify({ carrier_id: carrierId }),
     }),
   messageStatus: () => request<MessageStatus>('/api/messages/status'),
   sendMessages: (payload: { channel: MessageChannel; body: string; lead_ids: string[] }) =>

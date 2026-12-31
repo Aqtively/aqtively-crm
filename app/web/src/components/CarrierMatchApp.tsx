@@ -3,6 +3,7 @@ import {
   api,
   type Carrier,
   type CarrierPayload,
+  type ChosenCarrier,
   type MatchReason,
   type MatchResult,
   type QualifyAnswers,
@@ -39,7 +40,10 @@ function reasonLabel(r: MatchReason, t: T): string {
   if (r.code === 'tobacco') return t('qualify.reason.tobacco');
   if (r.code === 'coverage_min') return t('qualify.reason.coverage_min', { min: (r.min ?? 0).toLocaleString() });
   if (r.code === 'coverage_max') return t('qualify.reason.coverage_max', { max: (r.max ?? 0).toLocaleString() });
-  if (r.code === 'build') return t('qualify.reason.build', { value: r.value ?? 0, max: r.max ?? 0 });
+  if (r.code === 'build') {
+    if (r.unit === 'lb') return t('qualify.reason.buildWeight', { value: r.value ?? 0, max: r.max ?? 0 });
+    return t('qualify.reason.build', { value: r.value ?? 0, max: r.max ?? 0 });
+  }
   return r.code;
 }
 
@@ -59,12 +63,14 @@ export interface CarrierMatchLead extends CallWindowFields {
 export function CarrierMatchApp({
   lead,
   saved,
+  chosen,
   canManageCarriers,
   onClose,
   onSaved,
 }: {
   lead: CarrierMatchLead;
   saved: SavedQualification | null;
+  chosen: ChosenCarrier | null;
   canManageCarriers: boolean;
   onClose: () => void;
   onSaved: () => void;
@@ -103,6 +109,15 @@ export function CarrierMatchApp({
   const [saveBusy, setSaveBusy] = useState(false);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  // Chosen carrier for this lead
+  const [chosenId, setChosenId] = useState<string | null>(chosen?.id ?? null);
+  const [chooseBusy, setChooseBusy] = useState<string | null>(null);
+  const [chooseError, setChooseError] = useState(false);
+
+  useEffect(() => {
+    setChosenId(chosen?.id ?? null);
+  }, [chosen?.id]);
 
   // Escape closes the mini app.
   useEffect(() => {
@@ -216,6 +231,21 @@ export function CarrierMatchApp({
       setSaveError(t('qualify.saveError'));
     } finally {
       setSaveBusy(false);
+    }
+  }
+
+  async function choose(carrierId: string | null) {
+    if (chooseBusy !== null) return;
+    setChooseError(false);
+    setChooseBusy(carrierId ?? 'clear');
+    try {
+      const r = await api.chooseCarrier(lead.id, carrierId);
+      setChosenId(r.chosen_carrier?.id ?? null);
+      onSaved();
+    } catch {
+      setChooseError(true);
+    } finally {
+      setChooseBusy(null);
     }
   }
 
@@ -474,6 +504,7 @@ export function CarrierMatchApp({
               {saveMsg && <p className="savedmsg">{saveMsg}</p>}
               {saveError && <div className="form-error" role="alert">{saveError}</div>}
               {matchError && <div className="form-error" role="alert">{t('qualify.liveError')}</div>}
+              {chooseError && <div className="form-error" role="alert">{t('qualify.chooseError')}</div>}
 
               {!ageValid ? (
                 <div className="state-box">
@@ -509,6 +540,40 @@ export function CarrierMatchApp({
                             </ul>
                           )}
                           {m.notes && <p className="qnote">{m.notes}</p>}
+                          <div className="qmatch-actions">
+                            {m.eapp_url && /^https?:\/\//i.test(m.eapp_url) && (
+                              <a className="linkbtn" href={m.eapp_url} target="_blank" rel="noopener noreferrer">
+                                {t('qualify.openApp')}
+                              </a>
+                            )}
+                            {chosenId === m.carrier_id ? (
+                              <>
+                                <span className="badge good">{t('qualify.chosen')}</span>
+                                <button
+                                  type="button"
+                                  className="linkbtn"
+                                  onClick={() => void choose(null)}
+                                  disabled={chooseBusy !== null}
+                                >
+                                  {t('qualify.clearChoice')}
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn sm"
+                                onClick={() => void choose(m.carrier_id)}
+                                disabled={chooseBusy !== null}
+                              >
+                                {chooseBusy === m.carrier_id ? t('qualify.saving') : t('qualify.choose')}
+                              </button>
+                            )}
+                            <small className="muted">
+                              {m.source_checked_at
+                                ? t('qualify.guideChecked', { date: m.source_checked_at })
+                                : t('qualify.guideNotChecked')}
+                            </small>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -625,11 +690,32 @@ function CarrierGuide({ canManage, onRulesChanged }: { canManage: boolean; onRul
                   <small className="muted">
                     {c.products.map((p) => t(`product.${p}`)).join(', ')}
                   </small>
+                  {c.age_bands.length > 0 && (
+                    <small className="muted">
+                      {t('carriers.ageBandsShort')}:{' '}
+                      {c.age_bands
+                        .map((b) => t('carriers.ageBandShort', { min: b.min_age, max: b.max_age, maxCov: money(b.max_coverage) }))
+                        .join(' · ')}
+                    </small>
+                  )}
+                  {c.build_chart.length > 0 && (
+                    <small className="muted">{t('carriers.buildChartShort', { n: c.build_chart.length })}</small>
+                  )}
+                  <small className="muted">
+                    {c.source_checked_at
+                      ? t('qualify.guideChecked', { date: c.source_checked_at })
+                      : t('qualify.guideNotChecked')}
+                  </small>
                 </div>
                 <div className="carrieritem-side">
                   <span className={`badge ${c.underwriting === 'guaranteed' ? 'b-contact' : 'b-nurture'}`}>
                     {t(`carriers.underwriting.${c.underwriting}`)}
                   </span>
+                  {c.eapp_url && /^https?:\/\//i.test(c.eapp_url) && (
+                    <a className="linkbtn" href={c.eapp_url} target="_blank" rel="noopener noreferrer">
+                      {t('qualify.openApp')}
+                    </a>
+                  )}
                   {canManage && (
                     <div className="carrieritem-actions">
                       <button type="button" className="linkbtn" onClick={() => setEditing(c)}>{t('carriers.edit')}</button>
@@ -654,6 +740,13 @@ function CarrierGuide({ canManage, onRulesChanged }: { canManage: boolean; onRul
 }
 
 function carrierToForm(c: Carrier | null) {
+  // Older guides used one senior limit. Show it as an age band so an edit keeps it.
+  const seededBands =
+    (c?.age_bands?.length ?? 0) > 0
+      ? c!.age_bands
+      : c?.senior_age != null && c.senior_max_coverage != null
+        ? [{ min_age: c.senior_age, max_age: c.max_age, max_coverage: c.senior_max_coverage }]
+        : [];
   return {
     name: c?.name ?? '',
     plan: c?.plan ?? '',
@@ -663,13 +756,19 @@ function carrierToForm(c: Carrier | null) {
     maxAge: String(c?.max_age ?? 85),
     minCov: String(c?.min_coverage ?? 5000),
     maxCov: String(c?.max_coverage ?? 25000),
-    seniorAge: c?.senior_age != null ? String(c.senior_age) : '',
-    seniorMax: c?.senior_max_coverage != null ? String(c.senior_max_coverage) : '',
     tobacco: c?.tobacco ?? ('accepted' as 'accepted' | 'declined'),
     excluded: (c?.excluded_states ?? []).join(', '),
     maxBmi: c?.max_bmi != null ? String(c.max_bmi) : '',
     notes: c?.notes ?? '',
     rules: { ...(c?.rules ?? {}) } as Record<string, 'review' | 'decline'>,
+    sourceDate: c?.source_checked_at ?? '',
+    eappUrl: c?.eapp_url ?? '',
+    ageBands: seededBands.map((b) => ({ minAge: String(b.min_age), maxAge: String(b.max_age), maxCov: String(b.max_coverage) })),
+    buildChart: (c?.build_chart ?? []).map((p) => ({
+      ft: String(Math.floor(p.height_in / 12)),
+      inch: String(p.height_in % 12),
+      maxWeight: String(p.max_weight),
+    })),
   };
 }
 
@@ -692,8 +791,10 @@ function CarrierForm({
   const [maxAge, setMaxAge] = useState(init.maxAge);
   const [minCov, setMinCov] = useState(init.minCov);
   const [maxCov, setMaxCov] = useState(init.maxCov);
-  const [seniorAge, setSeniorAge] = useState(init.seniorAge);
-  const [seniorMax, setSeniorMax] = useState(init.seniorMax);
+  const [sourceDate, setSourceDate] = useState(init.sourceDate);
+  const [eappUrl, setEappUrl] = useState(init.eappUrl);
+  const [ageBands, setAgeBands] = useState(init.ageBands);
+  const [buildChart, setBuildChart] = useState(init.buildChart);
   const [tobacco, setTobacco] = useState<'accepted' | 'declined'>(init.tobacco);
   const [excluded, setExcluded] = useState(init.excluded);
   const [maxBmi, setMaxBmi] = useState(init.maxBmi);
@@ -727,6 +828,40 @@ function CarrierForm({
       setError(t('carriers.error'));
       return;
     }
+    // Age bands: skip fully blank rows; each filled row needs a valid range and a top coverage.
+    const bands: { min_age: number; max_age: number; max_coverage: number }[] = [];
+    for (const b of ageBands) {
+      if (!b.minAge.trim() && !b.maxAge.trim() && !b.maxCov.trim()) continue;
+      const bMin = Number(b.minAge);
+      const bMax = Number(b.maxAge);
+      const bCov = Number(b.maxCov);
+      if (
+        b.minAge.trim() === '' || b.maxAge.trim() === '' || b.maxCov.trim() === ''
+        || !Number.isInteger(bMin) || !Number.isInteger(bMax) || bMin < 0 || bMax > 120 || bMax < bMin
+        || !Number.isFinite(bCov) || bCov < 0
+      ) {
+        setError(t('carriers.error'));
+        return;
+      }
+      bands.push({ min_age: bMin, max_age: bMax, max_coverage: Math.round(bCov) });
+    }
+    // Height and weight chart: skip fully blank rows; each filled row needs a height and a top weight.
+    const chart: { height_in: number; max_weight: number }[] = [];
+    for (const p of buildChart) {
+      if (!p.ft.trim() && !p.inch.trim() && !p.maxWeight.trim()) continue;
+      const ft = Number(p.ft);
+      const inch = p.inch.trim() === '' ? 0 : Number(p.inch);
+      const wt = Number(p.maxWeight);
+      if (
+        p.ft.trim() === '' || p.maxWeight.trim() === ''
+        || !Number.isInteger(ft) || ft < 3 || ft > 8 || !Number.isInteger(inch) || inch < 0 || inch > 11
+        || !Number.isFinite(wt) || wt < 50 || wt > 1000
+      ) {
+        setError(t('carriers.error'));
+        return;
+      }
+      chart.push({ height_in: ft * 12 + inch, max_weight: Math.round(wt) });
+    }
     const payload: CarrierPayload = {
       name: name.trim(),
       plan: plan.trim() || null,
@@ -736,8 +871,12 @@ function CarrierForm({
       max_age: maxA,
       min_coverage: Math.max(0, Math.round(Number(minCov) || 0)),
       max_coverage: Math.max(0, Math.round(Number(maxCov) || 0)),
-      senior_age: numOrNull(seniorAge),
-      senior_max_coverage: numOrNull(seniorMax),
+      senior_age: null,
+      senior_max_coverage: null,
+      age_bands: bands,
+      build_chart: chart,
+      source_checked_at: sourceDate.trim() || null,
+      eapp_url: eappUrl.trim() || null,
       tobacco,
       excluded_states: excluded
         .split(/[,\s]+/)
@@ -797,12 +936,24 @@ function CarrierForm({
           <input id="c-max-cov" type="number" min={0} value={maxCov} onChange={(e) => setMaxCov(e.target.value)} />
         </div>
         <div className="field">
-          <label htmlFor="c-senior-age">{t('carriers.seniorAge')}</label>
-          <input id="c-senior-age" type="number" min={0} max={120} value={seniorAge} onChange={(e) => setSeniorAge(e.target.value)} placeholder="—" />
+          <label htmlFor="c-source-date">{t('carriers.sourceDate')}</label>
+          <input
+            id="c-source-date"
+            type="date"
+            value={sourceDate}
+            onChange={(e) => setSourceDate(e.target.value)}
+          />
         </div>
         <div className="field">
-          <label htmlFor="c-senior-max">{t('carriers.seniorMax')}</label>
-          <input id="c-senior-max" type="number" min={0} value={seniorMax} onChange={(e) => setSeniorMax(e.target.value)} placeholder="—" />
+          <label htmlFor="c-eapp">{t('carriers.eappUrl')}</label>
+          <input
+            id="c-eapp"
+            type="url"
+            maxLength={500}
+            value={eappUrl}
+            onChange={(e) => setEappUrl(e.target.value)}
+            placeholder={t('carriers.eappUrlPh')}
+          />
         </div>
         <div className="field">
           <label htmlFor="c-tobacco">{t('carriers.tobacco')}</label>
@@ -819,6 +970,87 @@ function CarrierForm({
           <label htmlFor="c-excluded">{t('carriers.excluded')}</label>
           <input id="c-excluded" value={excluded} onChange={(e) => setExcluded(e.target.value)} placeholder={t('carriers.excludedPh')} />
         </div>
+      </div>
+      <div className="field">
+        <span>{t('carriers.ageBands')}</span>
+        <p className="helper">{t('carriers.ageBandsHint')}</p>
+        {ageBands.map((b, i) => (
+          <div key={i} className="qband-row">
+            <input
+              type="number"
+              min={0}
+              max={120}
+              aria-label={t('carriers.ageBandFrom')}
+              placeholder={t('carriers.ageBandFrom')}
+              value={b.minAge}
+              onChange={(e) => setAgeBands((prev) => prev.map((row, idx) => (idx === i ? { ...row, minAge: e.target.value } : row)))}
+            />
+            <input
+              type="number"
+              min={0}
+              max={120}
+              aria-label={t('carriers.ageBandTo')}
+              placeholder={t('carriers.ageBandTo')}
+              value={b.maxAge}
+              onChange={(e) => setAgeBands((prev) => prev.map((row, idx) => (idx === i ? { ...row, maxAge: e.target.value } : row)))}
+            />
+            <input
+              type="number"
+              min={0}
+              aria-label={t('carriers.ageBandMax')}
+              placeholder={t('carriers.ageBandMax')}
+              value={b.maxCov}
+              onChange={(e) => setAgeBands((prev) => prev.map((row, idx) => (idx === i ? { ...row, maxCov: e.target.value } : row)))}
+            />
+            <button type="button" className="linkbtn dangerlink" onClick={() => setAgeBands((prev) => prev.filter((_, idx) => idx !== i))}>
+              {t('carriers.remove')}
+            </button>
+          </div>
+        ))}
+        <button type="button" className="btn sm" onClick={() => setAgeBands((prev) => [...prev, { minAge: '', maxAge: '', maxCov: '' }])}>
+          {t('carriers.ageBandAdd')}
+        </button>
+      </div>
+      <div className="field">
+        <span>{t('carriers.buildChart')}</span>
+        <p className="helper">{t('carriers.buildChartHint')}</p>
+        {buildChart.map((p, i) => (
+          <div key={i} className="qband-row">
+            <input
+              type="number"
+              min={3}
+              max={8}
+              aria-label={t('carriers.buildFt')}
+              placeholder={t('carriers.buildFt')}
+              value={p.ft}
+              onChange={(e) => setBuildChart((prev) => prev.map((row, idx) => (idx === i ? { ...row, ft: e.target.value } : row)))}
+            />
+            <input
+              type="number"
+              min={0}
+              max={11}
+              aria-label={t('carriers.buildIn')}
+              placeholder={t('carriers.buildIn')}
+              value={p.inch}
+              onChange={(e) => setBuildChart((prev) => prev.map((row, idx) => (idx === i ? { ...row, inch: e.target.value } : row)))}
+            />
+            <input
+              type="number"
+              min={50}
+              max={1000}
+              aria-label={t('carriers.buildMaxWeight')}
+              placeholder={t('carriers.buildMaxWeight')}
+              value={p.maxWeight}
+              onChange={(e) => setBuildChart((prev) => prev.map((row, idx) => (idx === i ? { ...row, maxWeight: e.target.value } : row)))}
+            />
+            <button type="button" className="linkbtn dangerlink" onClick={() => setBuildChart((prev) => prev.filter((_, idx) => idx !== i))}>
+              {t('carriers.remove')}
+            </button>
+          </div>
+        ))}
+        <button type="button" className="btn sm" onClick={() => setBuildChart((prev) => [...prev, { ft: '', inch: '', maxWeight: '' }])}>
+          {t('carriers.buildChartAdd')}
+        </button>
       </div>
       <div className="field">
         <span>{t('carriers.products')} *</span>

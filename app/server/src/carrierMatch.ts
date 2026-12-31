@@ -30,6 +30,19 @@ const CONDITION_SET = new Set<string>(CONDITION_IDS);
 export type Underwriting = 'simplified' | 'guaranteed';
 export type CarrierRule = 'review' | 'decline';
 
+/** Lower top coverage for one age range. */
+export interface AgeBand {
+  min_age: number;
+  max_age: number;
+  max_coverage: number;
+}
+
+/** Top weight in pounds for one height (total inches). */
+export interface BuildPoint {
+  height_in: number;
+  max_weight: number;
+}
+
 export interface Carrier {
   id: string;
   name: string;
@@ -42,6 +55,10 @@ export interface Carrier {
   max_coverage: number;
   senior_age: number | null;
   senior_max_coverage: number | null;
+  age_bands: AgeBand[];
+  build_chart: BuildPoint[];
+  source_checked_at: string | null;
+  eapp_url: string | null;
   tobacco: 'accepted' | 'declined';
   excluded_states: string[];
   max_bmi: number | null;
@@ -60,6 +77,8 @@ export interface MatchReason {
   min?: number;
   max?: number;
   value?: number;
+  /** For build watch-outs: 'lb' means value/max are pounds; 'bmi' (default) means BMI. */
+  unit?: 'bmi' | 'lb';
 }
 
 export interface CarrierMatch {
@@ -70,6 +89,8 @@ export interface CarrierMatch {
   fit: 'strong' | 'possible';
   watch_outs: MatchReason[];
   notes: string | null;
+  eapp_url: string | null;
+  source_checked_at: string | null;
 }
 
 export interface CarrierDecline {
@@ -87,7 +108,12 @@ export interface MatchResult {
   total: number;
 }
 
-type StarterCarrier = Omit<Carrier, 'id' | 'created_at' | 'updated_at'>;
+type StarterCarrier = Omit<Carrier, 'id' | 'created_at' | 'updated_at' | 'age_bands' | 'build_chart' | 'source_checked_at' | 'eapp_url'> & {
+  age_bands?: AgeBand[];
+  build_chart?: BuildPoint[];
+  source_checked_at?: string | null;
+  eapp_url?: string | null;
+};
 
 const DECLINE = 'decline' as const;
 const REVIEW = 'review' as const;
@@ -135,7 +161,11 @@ export const STARTER_CARRIERS: StarterCarrier[] = [
     underwriting: 'simplified',
     products: ['final_expense'],
     min_age: 18, max_age: 85, min_coverage: 1000, max_coverage: 50000,
-    senior_age: 76, senior_max_coverage: 25000,
+    senior_age: null, senior_max_coverage: null,
+    age_bands: [
+      { min_age: 66, max_age: 75, max_coverage: 30000 },
+      { min_age: 76, max_age: 85, max_coverage: 25000 },
+    ],
     tobacco: 'accepted', excluded_states: [], max_bmi: 47,
     rules: {
       hospice: DECLINE, oxygen: DECLINE, transplant: DECLINE, hiv: DECLINE, alzheimers: DECLINE,
@@ -188,8 +218,10 @@ export const STARTER_CARRIERS: StarterCarrier[] = [
 ];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const uuid = () => crypto.randomUUID();
 const CARRIER_COLS = `id, name, plan, underwriting, products, min_age, max_age, min_coverage, max_coverage,
-  senior_age, senior_max_coverage, tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at`;
+  senior_age, senior_max_coverage, age_bands, build_chart, source_checked_at, eapp_url,
+  tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at`;
 
 function parseJsonArray(raw: unknown): string[] {
   if (typeof raw !== 'string') return Array.isArray(raw) ? raw.map(String) : [];
@@ -216,6 +248,55 @@ function parseRules(raw: unknown): Record<string, CarrierRule> {
   }
 }
 
+function parseAgeBands(raw: unknown): AgeBand[] {
+  if (typeof raw !== 'string') return [];
+  try {
+    const v = JSON.parse(raw);
+    if (!Array.isArray(v)) return [];
+    const out: AgeBand[] = [];
+    for (const item of v) {
+      if (!item || typeof item !== 'object') continue;
+      const min = Number((item as Record<string, unknown>).min_age);
+      const max = Number((item as Record<string, unknown>).max_age);
+      const cov = Number((item as Record<string, unknown>).max_coverage);
+      if (!Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(cov)) continue;
+      if (min < 0 || max > 120 || max < min || cov < 0) continue;
+      out.push({ min_age: Math.round(min), max_age: Math.round(max), max_coverage: Math.round(cov) });
+    }
+    return out.sort((a, b) => a.min_age - b.min_age || a.max_age - b.max_age);
+  } catch {
+    return [];
+  }
+}
+
+function parseBuildChart(raw: unknown): BuildPoint[] {
+  if (typeof raw !== 'string') return [];
+  try {
+    const v = JSON.parse(raw);
+    if (!Array.isArray(v)) return [];
+    const byHeight = new Map<number, number>();
+    for (const item of v) {
+      if (!item || typeof item !== 'object') continue;
+      const h = Number((item as Record<string, unknown>).height_in);
+      const w = Number((item as Record<string, unknown>).max_weight);
+      if (!Number.isFinite(h) || !Number.isFinite(w)) continue;
+      if (h < 36 || h > 96 || w < 50 || w > 1000) continue;
+      byHeight.set(Math.round(h), Math.round(w));
+    }
+    return Array.from(byHeight.entries())
+      .map(([height_in, max_weight]) => ({ height_in, max_weight }))
+      .sort((a, b) => a.height_in - b.height_in);
+  } catch {
+    return [];
+  }
+}
+
+function cleanEappUrl(raw: string | null | undefined): string | null {
+  const v = (raw ?? '').trim();
+  if (!v || v.length > 500) return null;
+  return /^https?:\/\//i.test(v) ? v : null;
+}
+
 function publicCarrier(row: Record<string, any>): Carrier {
   return {
     id: String(row.id),
@@ -229,6 +310,12 @@ function publicCarrier(row: Record<string, any>): Carrier {
     max_coverage: Number(row.max_coverage),
     senior_age: row.senior_age == null ? null : Number(row.senior_age),
     senior_max_coverage: row.senior_max_coverage == null ? null : Number(row.senior_max_coverage),
+    age_bands: parseAgeBands(row.age_bands),
+    build_chart: parseBuildChart(row.build_chart),
+    source_checked_at: typeof row.source_checked_at === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(row.source_checked_at)
+      ? row.source_checked_at
+      : null,
+    eapp_url: cleanEappUrl(row.eapp_url as string | null),
     tobacco: row.tobacco === 'declined' ? 'declined' : 'accepted',
     excluded_states: parseJsonArray(row.excluded_states).map((s) => s.toUpperCase()),
     max_bmi: row.max_bmi == null ? null : Number(row.max_bmi),
@@ -254,6 +341,19 @@ function cleanCarrierInput(input: CarrierInput) {
   }
   const seniorAge = input.senior_age ?? null;
   const seniorMax = input.senior_max_coverage ?? null;
+  const ageBands: AgeBand[] = [];
+  for (const b of input.age_bands ?? []) {
+    if (b.max_age < b.min_age) throw new DomainError('validation_error', 422, 'An age band ends before it starts.');
+    ageBands.push({ min_age: b.min_age, max_age: b.max_age, max_coverage: b.max_coverage });
+  }
+  ageBands.sort((a, b) => a.min_age - b.min_age || a.max_age - b.max_age);
+  const buildByHeight = new Map<number, number>();
+  for (const p of input.build_chart ?? []) buildByHeight.set(p.height_in, p.max_weight);
+  const buildChart: BuildPoint[] = Array.from(buildByHeight.entries())
+    .map(([height_in, max_weight]) => ({ height_in, max_weight }))
+    .sort((a, b) => a.height_in - b.height_in);
+  const eappUrl = input.eapp_url ? input.eapp_url.trim() : null;
+  if (eappUrl && !/^https?:\/\//i.test(eappUrl)) throw new DomainError('validation_error', 422, 'e-App link must start with http:// or https://.');
   return {
     name: input.name.trim(),
     plan: (input.plan ?? '')?.trim() || null,
@@ -265,6 +365,10 @@ function cleanCarrierInput(input: CarrierInput) {
     max_coverage: input.max_coverage,
     senior_age: seniorAge,
     senior_max_coverage: seniorAge != null ? seniorMax : null,
+    age_bands: JSON.stringify(ageBands),
+    build_chart: JSON.stringify(buildChart),
+    source_checked_at: input.source_checked_at ?? null,
+    eapp_url: eappUrl,
     tobacco: input.tobacco,
     excluded_states: JSON.stringify(Array.from(new Set(input.excluded_states.map((s) => s.toUpperCase())))),
     max_bmi: input.max_bmi ?? null,
@@ -282,11 +386,14 @@ export async function ensureStarterCarriers(client: Db, tenantId: string): Promi
   for (const c of STARTER_CARRIERS) {
     await client.query(
       `insert into carriers (id, tenant_id, name, plan, underwriting, products, min_age, max_age, min_coverage, max_coverage,
-                             senior_age, senior_max_coverage, tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18)`,
+                             senior_age, senior_max_coverage, age_bands, build_chart, source_checked_at, eapp_url,
+                             tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22)`,
       [
         crypto.randomUUID(), tenantId, c.name, c.plan, c.underwriting, JSON.stringify(c.products), c.min_age, c.max_age,
-        c.min_coverage, c.max_coverage, c.senior_age, c.senior_max_coverage, c.tobacco,
+        c.min_coverage, c.max_coverage, c.senior_age, c.senior_max_coverage,
+        JSON.stringify(c.age_bands ?? []), JSON.stringify(c.build_chart ?? []),
+        c.source_checked_at ?? null, c.eapp_url ?? null, c.tobacco,
         JSON.stringify(c.excluded_states), c.max_bmi, JSON.stringify(c.rules), c.notes, now,
       ],
     );
@@ -315,11 +422,13 @@ export async function createCarrier(
   const now = new Date().toISOString();
   await client.query(
     `insert into carriers (id, tenant_id, name, plan, underwriting, products, min_age, max_age, min_coverage, max_coverage,
-                           senior_age, senior_max_coverage, tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18)`,
+                           senior_age, senior_max_coverage, age_bands, build_chart, source_checked_at, eapp_url,
+                           tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22)`,
     [
       id, tenantId, c.name, c.plan, c.underwriting, c.products, c.min_age, c.max_age, c.min_coverage, c.max_coverage,
-      c.senior_age, c.senior_max_coverage, c.tobacco, c.excluded_states, c.max_bmi, c.rules, c.notes, now,
+      c.senior_age, c.senior_max_coverage, c.age_bands, c.build_chart, c.source_checked_at, c.eapp_url,
+      c.tobacco, c.excluded_states, c.max_bmi, c.rules, c.notes, now,
     ],
   );
   await client.query(
@@ -347,11 +456,13 @@ export async function updateCarrier(
     `update carriers
         set name = $2, plan = $3, underwriting = $4, products = $5, min_age = $6, max_age = $7,
             min_coverage = $8, max_coverage = $9, senior_age = $10, senior_max_coverage = $11,
-            tobacco = $12, excluded_states = $13, max_bmi = $14, rules = $15, notes = $16, updated_at = $17
-      where id = $1 and tenant_id = $18`,
+            age_bands = $12, build_chart = $13, source_checked_at = $14, eapp_url = $15,
+            tobacco = $16, excluded_states = $17, max_bmi = $18, rules = $19, notes = $20, updated_at = $21
+      where id = $1 and tenant_id = $22`,
     [
       id, c.name, c.plan, c.underwriting, c.products, c.min_age, c.max_age, c.min_coverage, c.max_coverage,
-      c.senior_age, c.senior_max_coverage, c.tobacco, c.excluded_states, c.max_bmi, c.rules, c.notes,
+      c.senior_age, c.senior_max_coverage, c.age_bands, c.build_chart, c.source_checked_at, c.eapp_url,
+      c.tobacco, c.excluded_states, c.max_bmi, c.rules, c.notes,
       new Date().toISOString(), tenantId,
     ],
   );
@@ -375,6 +486,8 @@ export async function deleteCarrier(
   const cur = await client.query('select id, name from carriers where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
   if (!cur.rows[0]) throw new DomainError('not_found', 404, 'Carrier not found.');
   await client.query('delete from carriers where id = $1 and tenant_id = $2', [id, tenantId]);
+  // Keep the chosen-carrier snapshot on leads, but drop the link to the removed guide entry.
+  await client.query('update leads set chosen_carrier_id = null where tenant_id = $1 and chosen_carrier_id = $2', [tenantId, id]);
   await client.query(
     `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
      values ($1, 'user', $2, 'carrier.deleted', 'carrier', $3, $4, $5)`,
@@ -432,6 +545,12 @@ export function matchCarriers(carriers: Carrier[], answers: QualifyAnswersInput)
       if (c.senior_age != null && c.senior_max_coverage != null && answers.age >= c.senior_age) {
         maxCoverage = maxCoverage > 0 ? Math.min(maxCoverage, c.senior_max_coverage) : c.senior_max_coverage;
       }
+      // Age-band limits: every band that covers this age can lower the top coverage.
+      for (const band of c.age_bands ?? []) {
+        if (answers.age >= band.min_age && answers.age <= band.max_age && band.max_coverage > 0) {
+          maxCoverage = maxCoverage > 0 ? Math.min(maxCoverage, band.max_coverage) : band.max_coverage;
+        }
+      }
       if (maxCoverage > 0 && answers.coverage > maxCoverage) {
         reasons.push({ code: 'coverage_max', max: maxCoverage });
       }
@@ -439,7 +558,19 @@ export function matchCarriers(carriers: Carrier[], answers: QualifyAnswersInput)
 
     const guaranteed = c.underwriting === 'guaranteed';
     if (!guaranteed) {
-      if (bmi != null && c.max_bmi != null && bmi > c.max_bmi) {
+      // Height and weight chart: when the height is listed, the top weight replaces the BMI limit.
+      let chartChecked = false;
+      if (answers.height_ft != null && answers.weight != null && (c.build_chart ?? []).length > 0) {
+        const totalIn = answers.height_ft * 12 + (answers.height_in ?? 0);
+        const point = c.build_chart.find((p) => p.height_in === totalIn);
+        if (point) {
+          chartChecked = true;
+          if (answers.weight > point.max_weight) {
+            watch.push({ code: 'build', value: answers.weight, max: point.max_weight, unit: 'lb' });
+          }
+        }
+      }
+      if (!chartChecked && bmi != null && c.max_bmi != null && bmi > c.max_bmi) {
         watch.push({ code: 'build', value: bmi, max: c.max_bmi });
       }
       for (const cond of selected) {
@@ -465,6 +596,8 @@ export function matchCarriers(carriers: Carrier[], answers: QualifyAnswersInput)
         fit: watch.length > 0 ? 'possible' : 'strong',
         watch_outs: watch,
         notes: c.notes,
+        eapp_url: c.eapp_url,
+        source_checked_at: c.source_checked_at,
       },
       score,
       guaranteed,
@@ -553,4 +686,103 @@ export async function saveQualification(
     ],
   );
   return { answers, result, saved_at: now };
+}
+
+export interface ChosenCarrier {
+  id: string | null;
+  name: string;
+  plan: string | null;
+  underwriting: Underwriting | null;
+  eapp_url: string | null;
+  chosen_at: string;
+}
+
+/**
+ * Choose one carrier for a lead (a snapshot of the carrier at choice time), or clear the choice.
+ * The snapshot stays on the lead if the guide entry is deleted later.
+ */
+export async function setChosenCarrier(
+  client: Db,
+  tenantId: string,
+  leadId: string,
+  carrierId: string | null,
+  userId: string | null,
+  ip?: string | null,
+): Promise<{ chosen_carrier: ChosenCarrier | null }> {
+  if (!UUID_RE.test(leadId)) throw new DomainError('not_found', 404, 'Lead not found.');
+  const leadRes = await client.query(
+    'select id, person_id, chosen_carrier_id, chosen_carrier_name, chosen_carrier_plan, chosen_carrier_underwriting, chosen_carrier_eapp_url, chosen_carrier_at from leads where id = $1 and tenant_id = $2 and deleted_at is null limit 1',
+    [leadId, tenantId],
+  );
+  const lead = leadRes.rows[0];
+  if (!lead) throw new DomainError('not_found', 404, 'Lead not found.');
+  const before = lead.chosen_carrier_name
+    ? { carrier_id: lead.chosen_carrier_id ?? null, name: String(lead.chosen_carrier_name), plan: (lead.chosen_carrier_plan as string | null) ?? null }
+    : null;
+  const now = new Date().toISOString();
+
+  if (carrierId === null) {
+    await client.query(
+      `update leads
+          set chosen_carrier_id = null, chosen_carrier_name = null, chosen_carrier_plan = null,
+              chosen_carrier_underwriting = null, chosen_carrier_eapp_url = null, chosen_carrier_at = null,
+              chosen_carrier_by = null, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        where id = $1 and tenant_id = $2`,
+      [leadId, tenantId],
+    );
+    if (before) {
+      await client.query(
+        `insert into lead_activities (id, tenant_id, lead_id, person_id, type, body, metadata, actor_user_id)
+         values ($1, $2, $3, $4, 'system', $5, $6, $7)`,
+        [uuid(), tenantId, leadId, lead.person_id, `Chosen carrier cleared: ${before.name}`, JSON.stringify({ carrier_id: before.carrier_id }), userId],
+      );
+    }
+    await client.query(
+      `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, before, after, ip)
+       values ($1, 'user', $2, 'lead.carrier_cleared', 'lead', $3, $4, $5, $6)`,
+      [tenantId, userId, leadId, before ? JSON.stringify(before) : null, JSON.stringify({ chosen_carrier: null }), ip ?? null],
+    );
+    return { chosen_carrier: null };
+  }
+
+  if (!UUID_RE.test(carrierId)) throw new DomainError('carrier_not_found', 404, 'Carrier not found.');
+  const carrierRes = await client.query(
+    `select ${CARRIER_COLS} from carriers where id = $1 and tenant_id = $2 limit 1`,
+    [carrierId, tenantId],
+  );
+  if (!carrierRes.rows[0]) throw new DomainError('carrier_not_found', 404, 'Carrier not found.');
+  const carrier = publicCarrier(carrierRes.rows[0]);
+  await client.query(
+    `update leads
+        set chosen_carrier_id = $2, chosen_carrier_name = $3, chosen_carrier_plan = $4,
+            chosen_carrier_underwriting = $5, chosen_carrier_eapp_url = $6, chosen_carrier_at = $7,
+            chosen_carrier_by = $8, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      where id = $1 and tenant_id = $9`,
+    [leadId, carrier.id, carrier.name, carrier.plan, carrier.underwriting, carrier.eapp_url, now, userId, tenantId],
+  );
+  await client.query(
+    `insert into lead_activities (id, tenant_id, lead_id, person_id, type, body, metadata, actor_user_id)
+     values ($1, $2, $3, $4, 'system', $5, $6, $7)`,
+    [
+      uuid(), tenantId, leadId, lead.person_id,
+      `Chosen carrier: ${carrier.name}${carrier.plan ? ` — ${carrier.plan}` : ''}`,
+      JSON.stringify({ carrier_id: carrier.id, name: carrier.name, plan: carrier.plan }),
+      userId,
+    ],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, before, after, ip)
+     values ($1, 'user', $2, 'lead.carrier_chosen', 'lead', $3, $4, $5, $6)`,
+    [tenantId, userId, leadId, before ? JSON.stringify(before) : null, JSON.stringify({ carrier_id: carrier.id, name: carrier.name, plan: carrier.plan }), ip ?? null],
+  );
+  return {
+    chosen_carrier: {
+      id: carrier.id,
+      name: carrier.name,
+      plan: carrier.plan,
+      underwriting: carrier.underwriting,
+      eapp_url: carrier.eapp_url,
+      chosen_at: now,
+    },
+  };
 }
