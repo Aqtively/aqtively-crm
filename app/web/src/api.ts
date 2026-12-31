@@ -1023,6 +1023,7 @@ export interface Business {
   valuation_source: string | null;
   buy_sell_status: string;
   stage: string;
+  language: 'en' | 'es';
   lead_id: string | null;
   notes: string | null;
   people_count: number;
@@ -1516,12 +1517,13 @@ export const api = {
     }),
   pushTest: () => request<{ sent: number; failed: number }>('/api/push/test', { method: 'POST' }),
   meta: () => request<MetaResponse>('/api/meta'),
-  leads: (params: { tab?: string; q?: string; sort?: string; language?: string } = {}) => {
+  leads: (params: { tab?: string; q?: string; sort?: string; language?: string; business?: boolean } = {}) => {
     const qs = new URLSearchParams();
     if (params.tab && params.tab !== 'all') qs.set('tab', params.tab);
     if (params.q && params.q.trim()) qs.set('q', params.q.trim());
     if (params.sort && params.sort !== 'score') qs.set('sort', params.sort);
     if (params.language === 'en' || params.language === 'es') qs.set('language', params.language);
+    if (params.business) qs.set('business', '1');
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<{ leads: LeadListItem[] }>(`/api/leads${suffix}`);
   },

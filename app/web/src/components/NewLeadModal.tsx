@@ -35,6 +35,7 @@ export function NewLeadModal({
   const [zip, setZip] = useState('');
   const [dnc, setDnc] = useState(false);
   const [product, setProduct] = useState('');
+  const [leadLanguage, setLeadLanguage] = useState<'en' | 'es'>('en');
   const [source, setSource] = useState('manual');
   const [consent, setConsent] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -83,6 +84,7 @@ export function NewLeadModal({
         phone_type: phoneType,
         dnc,
         product_interest: product || null,
+        language: leadLanguage,
         source_key: source,
         attribution: { campaign_key: 'manual-entry' },
         metadata: { entered_by: 'owner', entry_language: lang },
@@ -108,6 +110,7 @@ export function NewLeadModal({
       setZip('');
       setDnc(false);
       setProduct('');
+      setLeadLanguage('en');
       setSource('manual');
       setConsent(false);
       onCreated(res.lead_id);
@@ -221,6 +224,17 @@ export function NewLeadModal({
                       {t(`source.${k}`)}
                     </option>
                   ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="nl-language">{t('detail.callLanguage')}</label>
+                <select
+                  id="nl-language"
+                  value={leadLanguage}
+                  onChange={(e) => setLeadLanguage(e.target.value as 'en' | 'es')}
+                >
+                  <option value="en">{t('language.en')}</option>
+                  <option value="es">{t('language.es')}</option>
                 </select>
               </div>
             </div>

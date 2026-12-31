@@ -35,6 +35,7 @@ export interface Business {
   valuation_source: string | null;
   buy_sell_status: string;
   stage: BusinessStage;
+  language: 'en' | 'es';
   lead_id: string | null;
   notes: string | null;
   people_count: number;
@@ -99,7 +100,7 @@ const uuid = () => crypto.randomUUID();
 
 const BUSINESS_COLS = `id, name, dba, entity_type, industry, website, phone, email, address_line1, city, state, zip,
   years_open, employees, annual_revenue, net_profit, total_debt, business_value, valuation_source,
-  buy_sell_status, stage, lead_id, notes, created_at, updated_at`;
+  buy_sell_status, stage, language, lead_id, notes, created_at, updated_at`;
 
 const BUSINESS_SELECT = `select b.${BUSINESS_COLS.replace(/, /g, ', b.')},
   (select count(*) from business_people p where p.business_id = b.id and p.tenant_id = b.tenant_id) as people_count,
@@ -153,6 +154,7 @@ function publicBusiness(row: Record<string, any>): Business {
     valuation_source: (row.valuation_source as string | null) ?? null,
     buy_sell_status: String(row.buy_sell_status ?? 'none'),
     stage: stageOf(row.stage),
+    language: row.language === 'es' ? 'es' : 'en',
     lead_id: (row.lead_id as string | null) ?? null,
     notes: (row.notes as string | null) ?? null,
     people_count: Number(row.people_count ?? 0),
@@ -235,6 +237,7 @@ function cleanBusinessInput(input: BusinessInput) {
     valuation_source: text(input.valuation_source),
     buy_sell_status: input.buy_sell_status ?? 'none',
     stage: input.stage ?? 'lead',
+    language: input.language === 'es' ? 'es' : 'en',
     lead_id: leadId,
     notes: text(input.notes),
   };
@@ -251,6 +254,21 @@ async function ensureLead(client: Db, tenantId: string, leadId: string | null): 
   if (!leadId) return;
   const res = await client.query('select id from leads where id = $1 and tenant_id = $2 and deleted_at is null limit 1', [leadId, tenantId]);
   if (!res.rows[0]) throw new DomainError('validation_error', 422, 'Lead not found.');
+}
+
+// The linked lead uses the same call language as the business record.
+async function syncLeadLanguage(
+  client: Db,
+  tenantId: string,
+  leadId: string | null,
+  language: string,
+  now: string,
+): Promise<void> {
+  if (!leadId) return;
+  await client.query(
+    'update leads set language = $1, updated_at = $2 where id = $3 and tenant_id = $4 and language <> $1',
+    [language, now, leadId, tenantId],
+  );
 }
 
 async function cleanPersonLink(client: Db, tenantId: string, personId: string | null): Promise<string | null> {
@@ -362,15 +380,16 @@ export async function createBusiness(
   await client.query(
     `insert into businesses (id, tenant_id, name, dba, entity_type, industry, website, phone, email, address_line1, city, state, zip,
                              years_open, employees, annual_revenue, net_profit, total_debt, business_value, valuation_source,
-                             buy_sell_status, stage, lead_id, notes, created_at, updated_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $25)`,
+                             buy_sell_status, stage, language, lead_id, notes, created_at, updated_at)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $26)`,
     [
       id, tenantId, c.name, c.dba, c.entity_type, c.industry, c.website, c.phone, c.email, c.address_line1, c.city, c.state, c.zip,
       c.years_open, c.employees, c.annual_revenue, c.net_profit, c.total_debt, c.business_value, c.valuation_source,
-      c.buy_sell_status, c.stage, c.lead_id, c.notes, now,
+      c.buy_sell_status, c.stage, c.language, c.lead_id, c.notes, now,
     ],
   );
-  await audit(client, tenantId, userId, 'business.added', id, { name: c.name, stage: c.stage }, ip);
+  await syncLeadLanguage(client, tenantId, c.lead_id, c.language, now);
+  await audit(client, tenantId, userId, 'business.added', id, { name: c.name, stage: c.stage, language: c.language }, ip);
   return getBusinessDetail(client, tenantId, id);
 }
 
@@ -385,20 +404,22 @@ export async function updateBusiness(
   const cur = await ensureBusiness(client, tenantId, id);
   const c = cleanBusinessInput(input);
   await ensureLead(client, tenantId, c.lead_id);
+  const now = new Date().toISOString();
   await client.query(
     `update businesses
         set name = $2, dba = $3, entity_type = $4, industry = $5, website = $6, phone = $7, email = $8,
             address_line1 = $9, city = $10, state = $11, zip = $12, years_open = $13, employees = $14,
             annual_revenue = $15, net_profit = $16, total_debt = $17, business_value = $18, valuation_source = $19,
-            buy_sell_status = $20, stage = $21, lead_id = $22, notes = $23, updated_at = $24
-      where id = $1 and tenant_id = $25`,
+            buy_sell_status = $20, stage = $21, language = $22, lead_id = $23, notes = $24, updated_at = $25
+      where id = $1 and tenant_id = $26`,
     [
       id, c.name, c.dba, c.entity_type, c.industry, c.website, c.phone, c.email, c.address_line1, c.city, c.state, c.zip,
       c.years_open, c.employees, c.annual_revenue, c.net_profit, c.total_debt, c.business_value, c.valuation_source,
-      c.buy_sell_status, c.stage, c.lead_id, c.notes, new Date().toISOString(), tenantId,
+      c.buy_sell_status, c.stage, c.language, c.lead_id, c.notes, now, tenantId,
     ],
   );
-  await audit(client, tenantId, userId, 'business.updated', id, { name: c.name, stage: c.stage }, ip, { name: String(cur.name) });
+  await syncLeadLanguage(client, tenantId, c.lead_id, c.language, now);
+  await audit(client, tenantId, userId, 'business.updated', id, { name: c.name, stage: c.stage, language: c.language }, ip, { name: String(cur.name) });
   return getBusinessDetail(client, tenantId, id);
 }
 

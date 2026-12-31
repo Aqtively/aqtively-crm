@@ -257,4 +257,50 @@ describe('Business Protection workspace API', () => {
     );
     expect(rows.rows.map((r) => r.action)).toEqual(['business.added']);
   });
+
+  it('sets English or Spanish on a business record and keeps the linked lead in sync', async () => {
+    const { leadId } = await createLeadAndPerson();
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/businesses',
+      headers: { cookie: ownerCookie },
+      payload: { ...businessPayload, lead_id: leadId, language: 'es' },
+    });
+    expect(created.statusCode).toBe(201);
+    expect(created.json().business.language).toBe('es');
+    const id = created.json().business.id as string;
+
+    // The linked lead gets the same call language.
+    const leadRow = await db.query('select language from leads where id = $1', [leadId]);
+    expect(leadRow.rows[0].language).toBe('es');
+
+    // Business filter returns the linked lead; English filter does not.
+    const biz = await app.inject({ method: 'GET', url: '/api/leads?business=1', headers: { cookie: ownerCookie } });
+    expect(biz.statusCode).toBe(200);
+    expect(biz.json().leads.map((l: { id: string }) => l.id)).toContain(leadId);
+    const en = await app.inject({ method: 'GET', url: '/api/leads?language=en', headers: { cookie: ownerCookie } });
+    expect(en.json().leads.map((l: { id: string }) => l.id)).not.toContain(leadId);
+    const es = await app.inject({ method: 'GET', url: '/api/leads?language=es', headers: { cookie: ownerCookie } });
+    expect(es.json().leads.map((l: { id: string }) => l.id)).toContain(leadId);
+
+    // Switching the business to English also switches the lead.
+    const updated = await app.inject({
+      method: 'PATCH',
+      url: `/api/businesses/${id}`,
+      headers: { cookie: ownerCookie },
+      payload: { ...businessPayload, lead_id: leadId, language: 'en' },
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json().business.language).toBe('en');
+    const leadAfter = await db.query('select language from leads where id = $1', [leadId]);
+    expect(leadAfter.rows[0].language).toBe('en');
+
+    // A bad language value is rejected; a new record defaults to English.
+    expect((await app.inject({
+      method: 'POST', url: '/api/businesses', headers: { cookie: ownerCookie }, payload: { ...businessPayload, language: 'fr' },
+    })).statusCode).toBe(422);
+    const plain = await app.inject({ method: 'POST', url: '/api/businesses', headers: { cookie: ownerCookie }, payload: businessPayload });
+    expect(plain.statusCode).toBe(201);
+    expect(plain.json().business.language).toBe('en');
+  });
 });

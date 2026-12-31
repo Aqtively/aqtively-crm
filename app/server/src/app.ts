@@ -1626,9 +1626,9 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/leads', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const q = req.query as { tab?: string; q?: string; sort?: string; language?: string };
+    const q = req.query as { tab?: string; q?: string; sort?: string; language?: string; business?: string };
     const rows = await withTenant(config.tenantId, (c) =>
-      listLeads(c, { tab: q.tab, q: q.q, sort: q.sort, language: q.language }, config.tenantId),
+      listLeads(c, { tab: q.tab, q: q.q, sort: q.sort, language: q.language, business: q.business }, config.tenantId),
     );
     return { leads: rows };
   });

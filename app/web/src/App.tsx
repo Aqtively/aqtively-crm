@@ -95,7 +95,43 @@ function AppointmentAlertHost() {
 
 const SIDE_KEY = 'aqtively_side_open';
 const DIM_KEY = 'aqtively_dim';
+const NAV_ORDER_KEY = 'aqtively_nav_order_v2';
 const LATER_ICON: Record<string, IconName> = { applications: 'file', policies: 'shield', commissions: 'dollar' };
+
+type NavOrder = Record<string, string[]>;
+
+function defaultNavOrder(): NavOrder {
+  const out: NavOrder = {};
+  for (const g of NAV_GROUPS) out[g.key] = g.items.map((i) => i.id);
+  return out;
+}
+
+// Saved sidebar order. Each group keeps its own list, and an item can move to another group.
+function loadNavOrder(): NavOrder {
+  const base = defaultNavOrder();
+  const known = new Set(NAV_GROUPS.flatMap((g) => g.items).map((i) => i.id));
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(NAV_ORDER_KEY) ?? 'null');
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const saved = raw as Record<string, unknown>;
+      const seen = new Set<string>();
+      const out: NavOrder = {};
+      for (const g of NAV_GROUPS) {
+        const rawList = saved[g.key];
+        const list: unknown[] = Array.isArray(rawList) ? rawList : [];
+        out[g.key] = list.filter((id): id is string => typeof id === 'string' && known.has(id) && !seen.has(id));
+        for (const id of out[g.key]) seen.add(id);
+      }
+      for (const g of NAV_GROUPS) {
+        for (const item of g.items) if (!seen.has(item.id)) out[g.key].push(item.id);
+      }
+      return out;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return base;
+}
 
 function loadDim(): boolean {
   try {
@@ -288,6 +324,9 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [alertCount, setAlertCount] = useState(0);
+  const [navOrder, setNavOrder] = useState<NavOrder>(loadNavOrder);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [overId, setOverId] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const { view, params } = route;
@@ -414,22 +453,80 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
   const isActive = (item: NavItem) =>
     item.later ? view === 'soon' && params.get('feature') === item.id : view === item.view;
 
+  const navById = new Map(NAV_GROUPS.flatMap((g) => g.items).map((i) => [i.id, i]));
+
+  function moveNavItem(id: string, targetId: string) {
+    if (id === targetId) return;
+    setNavOrder((prev) => {
+      let fromKey: string | null = null;
+      let toKey: string | null = null;
+      for (const key of Object.keys(prev)) {
+        if (prev[key].includes(id)) fromKey = key;
+        if (prev[key].includes(targetId)) toKey = key;
+      }
+      if (!fromKey || !toKey) return prev;
+      const next: NavOrder = {};
+      for (const key of Object.keys(prev)) next[key] = [...prev[key]];
+      next[fromKey] = next[fromKey].filter((x) => x !== id);
+      const at = next[toKey].indexOf(targetId);
+      next[toKey].splice(at < 0 ? next[toKey].length : at, 0, id);
+      try {
+        localStorage.setItem(NAV_ORDER_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }
+
   const renderNavItem = (item: NavItem) => {
     const active = isActive(item);
     return (
-      <button
+      <div
         key={item.id}
-        type="button"
-        className={`navbtn${active ? ' on' : ''}`}
-        aria-current={active ? 'page' : undefined}
-        onClick={() => go(item.view, item.later ? { feature: item.id } : undefined)}
+        className={`navitem${dragId === item.id ? ' dragging' : ''}${overId === item.id && dragId !== item.id ? ' dragover' : ''}`}
+        draggable
+        onDragStart={(e) => {
+          setDragId(item.id);
+          e.dataTransfer.effectAllowed = 'move';
+          try {
+            e.dataTransfer.setData('text/plain', item.id);
+          } catch {
+            // ignore
+          }
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          if (dragId && overId !== item.id) setOverId(item.id);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          const id = dragId || e.dataTransfer.getData('text/plain');
+          if (id && id !== item.id) moveNavItem(id, item.id);
+          setDragId(null);
+          setOverId(null);
+        }}
+        onDragEnd={() => {
+          setDragId(null);
+          setOverId(null);
+        }}
       >
-        <span className="navico">
-          <Icon name={item.icon} size={17} />
-        </span>
-        <span className="navtxt">{t(item.key)}</span>
-        {item.later && <span className="pill soft">{t('nav.later')}</span>}
-      </button>
+        <button
+          type="button"
+          className={`navbtn${active ? ' on' : ''}`}
+          aria-current={active ? 'page' : undefined}
+          title={t('nav.dragHint')}
+          onClick={() => go(item.view, item.later ? { feature: item.id } : undefined)}
+        >
+          <span className="grip" aria-hidden="true">⋮⋮</span>
+          <span className="navico">
+            <Icon name={item.icon} size={17} />
+          </span>
+          <span className="navtxt">{t(item.key)}</span>
+          {item.later && <span className="pill soft">{t('nav.later')}</span>}
+        </button>
+      </div>
     );
   };
 
@@ -452,12 +549,18 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           </button>
         </div>
         <nav className="sidenav" aria-label={t('top.menu')}>
-          {NAV_GROUPS.map((group) => (
-            <div className="navgroup" key={group.key}>
-              <div className="navlabel">{t(group.key)}</div>
-              {group.items.map(renderNavItem)}
-            </div>
-          ))}
+          {NAV_GROUPS.map((group) => {
+            const items = (navOrder[group.key] ?? [])
+              .map((id) => navById.get(id))
+              .filter((i): i is NavItem => Boolean(i));
+            if (items.length === 0) return null;
+            return (
+              <div className="navgroup" key={group.key}>
+                <div className="navlabel">{t(group.key)}</div>
+                {items.map(renderNavItem)}
+              </div>
+            );
+          })}
           <div className="navgroup navgroup-end">{renderNavItem(SETTINGS_ITEM)}</div>
         </nav>
         <div className="sidefoot">

@@ -401,6 +401,8 @@ export interface LeadListParams {
   sort?: string | null;
   /** Callback language filter: en or es. */
   language?: string | null;
+  /** Business filter: '1' keeps business contacts and leads linked to a business record. */
+  business?: string | null;
   limit?: number;
 }
 
@@ -425,6 +427,12 @@ export async function listLeads(client: Db, params: LeadListParams, tenantId: st
   if (params.language === 'en' || params.language === 'es') {
     values.push(params.language);
     where.push(`l.language = $${i++}`);
+  }
+
+  if (params.business === '1' || params.business === 'true') {
+    where.push(`(p.contact_type = 'business' or exists (
+      select 1 from businesses b where b.lead_id = l.id and b.tenant_id = l.tenant_id
+    ))`);
   }
 
   const q = str(params.q);

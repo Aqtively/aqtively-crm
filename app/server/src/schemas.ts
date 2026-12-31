@@ -854,6 +854,7 @@ export const businessSchema = z.object({
   valuation_source: optionalText(200),
   buy_sell_status: z.enum(BUY_SELL_STATUSES).optional().default('none'),
   stage: z.enum(BUSINESS_STAGES).optional().default('lead'),
+  language: z.enum(['en', 'es']).optional().default('en'),
   lead_id: z.string().trim().min(1).max(64).optional().nullable(),
   notes: optionalText(4000),
 });

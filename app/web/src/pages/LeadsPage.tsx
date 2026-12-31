@@ -134,7 +134,7 @@ export function LeadsPage({
   const [dialer, setDialer] = useState<DialProvider>(() => getDialProvider());
   const [dialConfigured, setDialConfigured] = useState<boolean | null>(null);
   const [sort, setSort] = useState<LeadSort>('score');
-  const [langFilter, setLangFilter] = useState<'all' | 'en' | 'es'>('all');
+  const [langFilter, setLangFilter] = useState<'all' | 'en' | 'es' | 'business'>('all');
   const [queue, setQueue] = useState({ active: false, paused: false, finished: false });
   const pendingAdvanceRef = useRef(false);
   const queueTimerRef = useRef<number | null>(null);
@@ -181,7 +181,13 @@ export function LeadsPage({
     let cancel = false;
     setLoading(true);
     api
-      .leads({ tab, q: query, sort, language: langFilter === 'all' ? undefined : langFilter })
+      .leads({
+        tab,
+        q: query,
+        sort,
+        language: langFilter === 'en' || langFilter === 'es' ? langFilter : undefined,
+        business: langFilter === 'business' || undefined,
+      })
       .then((r) => {
         if (cancel) return;
         setLeads(r.leads);
@@ -508,7 +514,7 @@ export function LeadsPage({
             </button>
           ))}
           <div className="langpick" role="group" aria-label={t('leads.languageFilter')}>
-            {(['all', 'en', 'es'] as const).map((lf) => (
+            {(['all', 'en', 'es', 'business'] as const).map((lf) => (
               <button
                 key={lf}
                 type="button"
@@ -516,7 +522,13 @@ export function LeadsPage({
                 aria-pressed={langFilter === lf}
                 onClick={() => setLangFilter(lf)}
               >
-                {lf === 'all' ? t('leads.langAll') : lf === 'en' ? t('leads.langEnglish') : t('leads.langSpanish')}
+                {lf === 'all'
+                  ? t('leads.langAll')
+                  : lf === 'en'
+                    ? t('leads.langEnglish')
+                    : lf === 'es'
+                      ? t('leads.langSpanish')
+                      : t('leads.langBusiness')}
               </button>
             ))}
           </div>

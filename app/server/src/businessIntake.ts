@@ -100,6 +100,7 @@ export async function ingestBusinessAssessment(
         valuation_source: null,
         buy_sell_status: 'none',
         stage: 'assessment',
+        language: input.language === 'es' ? 'es' : 'en',
         lead_id: lead.leadId,
         notes: null,
       },

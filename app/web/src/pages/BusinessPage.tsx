@@ -87,6 +87,7 @@ function toPayload(b: BusinessDetail): BusinessPayload {
     valuation_source: b.valuation_source,
     buy_sell_status: b.buy_sell_status,
     stage: b.stage,
+    language: b.language,
     lead_id: b.lead_id,
     notes: b.notes,
   };
@@ -365,7 +366,15 @@ export function BusinessPage() {
                   onClick={() => pick(b.id)}
                 >
                   <span className="biz-item-top">
-                    <b>{b.name}</b>
+                    <b>
+                      {b.name}
+                      <span
+                        className={`langtag ${b.language === 'es' ? 'es' : 'en'}`}
+                        title={`${t('detail.callLanguage')}: ${t(b.language === 'es' ? 'language.es' : 'language.en')}`}
+                      >
+                        {b.language === 'es' ? 'ES' : 'EN'}
+                      </span>
+                    </b>
                     <span className={`biz-badge biz-badge-${b.stage}`}>{t(`biz.stage.${b.stage}`)}</span>
                   </span>
                   <small className="muted">
@@ -611,6 +620,7 @@ function OverviewTab({ business: b }: { business: BusinessDetail }) {
       <div className="section-title">{t('biz.factsStatus')}</div>
       <div className="biz-facts">
         <Fact label={t('biz.stageLabel')}>{t(`biz.stage.${b.stage}`)}</Fact>
+        <Fact label={t('detail.callLanguage')}>{t(b.language === 'es' ? 'language.es' : 'language.en')}</Fact>
         <Fact label={t('biz.buySell')}>{t(`biz.buySell.${b.buy_sell_status}`)}</Fact>
         <Fact label={t('biz.peopleSummary')}>
           {t('biz.peopleSummaryValue', { owners: b.owners_count, people: b.people_count, key: b.key_people_count })}
@@ -862,6 +872,7 @@ function BusinessFormModal({
   const [valuationSource, setValuationSource] = useState(initial?.valuation_source ?? '');
   const [buySell, setBuySell] = useState(initial?.buy_sell_status ?? 'none');
   const [stage, setStage] = useState(initial?.stage ?? 'lead');
+  const [language, setLanguage] = useState<'en' | 'es'>(initial?.language === 'es' ? 'es' : 'en');
   const [notes, setNotes] = useState(initial?.notes ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -908,6 +919,7 @@ function BusinessFormModal({
       valuation_source: trimOrNull(valuationSource),
       buy_sell_status: buySell,
       stage,
+      language,
       lead_id: initial?.lead_id ?? null,
       notes: trimOrNull(notes),
     };
@@ -1036,6 +1048,13 @@ function BusinessFormModal({
                 {BUY_SELL.map((s) => (
                   <option key={s} value={s}>{t(`biz.buySell.${s}`)}</option>
                 ))}
+              </select>
+            </label>
+            <label>
+              <span>{t('detail.callLanguage')}</span>
+              <select value={language} onChange={(e) => setLanguage(e.target.value as 'en' | 'es')}>
+                <option value="en">{t('language.en')}</option>
+                <option value="es">{t('language.es')}</option>
               </select>
             </label>
           </div>
