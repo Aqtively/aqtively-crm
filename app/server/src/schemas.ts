@@ -670,10 +670,15 @@ const rateSchema = z.object({
   monthly_premium: z.number().min(0.01).max(100000),
 });
 
+export const CARRIER_REQUIREMENTS = [
+  'exam', 'labs', 'aps', 'medical_records', 'phone_interview', 'tax_returns', 'financial_statement', 'buy_sell_docs',
+] as const;
+export type CarrierRequirement = (typeof CARRIER_REQUIREMENTS)[number];
+
 export const carrierSchema = z.object({
   name: z.string().trim().min(1).max(120),
   plan: optionalText(160),
-  underwriting: z.enum(['simplified', 'guaranteed']).optional().default('simplified'),
+  underwriting: z.enum(['simplified', 'guaranteed', 'full']).optional().default('simplified'),
   products: z.array(z.enum(PRODUCTS)).min(1).max(12),
   min_age: z.number().int().min(0).max(120),
   max_age: z.number().int().min(0).max(120),
@@ -693,6 +698,7 @@ export const carrierSchema = z.object({
   rates: z.array(rateSchema).max(1000).optional().default([]),
   source_checked_at: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'invalid_date').optional().nullable(),
   eapp_url: eappUrlText.optional().nullable(),
+  requirements: z.array(z.enum(CARRIER_REQUIREMENTS)).max(12).optional().default([]),
   rules: z.record(z.string(), z.enum(['review', 'decline'])).optional().default({}),
   notes: optionalText(500),
 });

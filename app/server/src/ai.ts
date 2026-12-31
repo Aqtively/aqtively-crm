@@ -35,7 +35,9 @@ import {
  *   GEMINI_API_KEY      free tier on Google Gemini
  * Optional paid keys (selectable in the model picker, not in the free rotation):
  *   ANTHROPIC_API_KEY   Claude (Sonnet, Haiku)
+ *   OPENAI_API_KEY      OpenAI GPT
  *   DEEPSEEK_API_KEY    DeepSeek direct API
+ *   POE_API_KEY         Poe (many models through one key)
  * Legacy single-provider setup (also a custom OpenAI-compatible endpoint):
  *   AI_API_KEY, AI_BASE_URL (default https://api.openai.com/v1), AI_MODEL (default gpt-4o-mini)
  *
@@ -72,7 +74,9 @@ const PROVIDER_ENV: { key: string; label: string; env: string }[] = [
   { key: 'groq', label: 'Groq', env: 'GROQ_API_KEY' },
   { key: 'gemini', label: 'Google Gemini', env: 'GEMINI_API_KEY' },
   { key: 'anthropic', label: 'Anthropic Claude', env: 'ANTHROPIC_API_KEY' },
+  { key: 'openai', label: 'OpenAI', env: 'OPENAI_API_KEY' },
   { key: 'deepseek', label: 'DeepSeek', env: 'DEEPSEEK_API_KEY' },
+  { key: 'poe', label: 'Poe', env: 'POE_API_KEY' },
   { key: 'custom', label: 'Custom endpoint', env: 'AI_API_KEY' },
 ];
 
@@ -270,11 +274,30 @@ async function configuredProviders(): Promise<ProviderDef[]> {
     });
   }
 
+  const openaiKey = env('OPENAI_API_KEY');
+  if (openaiKey) {
+    const custom = envModels('OPENAI_MODELS');
+    const defaults: ModelSpec[] = [
+      { model: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', free: false },
+      { model: 'gpt-6-sol', label: 'GPT-6 Sol', free: false },
+      { model: 'gpt-5.5-pro', label: 'GPT-5.5 Pro', free: false },
+      { model: 'gpt-5.4-mini', label: 'GPT-5.4 Mini', free: false },
+    ];
+    out.push({
+      key: 'openai',
+      label: 'OpenAI',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: openaiKey,
+      kind: 'openai',
+      models: custom ? custom.map((m) => ({ model: m, label: prettyModel('OpenAI', m), free: false })) : defaults,
+    });
+  }
+
   const deepseekKey = env('DEEPSEEK_API_KEY');
   if (deepseekKey) {
     const custom = envModels('DEEPSEEK_MODELS');
     const defaults: ModelSpec[] = [
-      { model: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash', free: false },
+      { model: 'deepseek-flash', label: 'DeepSeek Flash', free: false },
       { model: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro', free: false },
     ];
     out.push({
@@ -284,6 +307,25 @@ async function configuredProviders(): Promise<ProviderDef[]> {
       apiKey: deepseekKey,
       kind: 'openai',
       models: custom ? custom.map((m) => ({ model: m, label: prettyModel('DeepSeek', m), free: false })) : defaults,
+    });
+  }
+
+  const poeKey = env('POE_API_KEY');
+  if (poeKey) {
+    const custom = envModels('POE_MODELS');
+    const defaults: ModelSpec[] = [
+      { model: 'claude-sonnet-5.6', label: 'Claude Sonnet 5.6 (Poe)', free: false },
+      { model: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Poe)', free: false },
+      { model: 'gpt-5.4', label: 'GPT-5.4 (Poe)', free: false },
+      { model: 'gpt-5.4-mini', label: 'GPT-5.4 Mini (Poe)', free: false },
+    ];
+    out.push({
+      key: 'poe',
+      label: 'Poe',
+      baseUrl: 'https://api.poe.com/v1',
+      apiKey: poeKey,
+      kind: 'openai',
+      models: custom ? custom.map((m) => ({ model: m, label: prettyModel('Poe', m), free: false })) : defaults,
     });
   }
 
@@ -2096,7 +2138,8 @@ export interface CarrierOption {
   watch_out: string;
   /** Extra guide data from the shared Carrier Match guide (same as the lead tool). */
   plan?: string | null;
-  underwriting?: 'simplified' | 'guaranteed';
+  underwriting?: 'simplified' | 'guaranteed' | 'full';
+  requirements?: string[];
   monthly_premium?: number | null;
   best_value?: boolean;
   eapp_url?: string | null;
@@ -2245,8 +2288,9 @@ export async function caseReview(
       const bits = [
         `${m.name}${m.plan ? ` (${m.plan})` : ''}`,
         `fit: ${m.fit}`,
-        m.underwriting === 'guaranteed' ? 'guaranteed issue' : 'health questions',
+        m.underwriting === 'guaranteed' ? 'guaranteed issue' : m.underwriting === 'full' ? 'fully underwritten' : 'health questions',
       ];
+      if (m.requirements.length > 0) bits.push(`carrier asks for: ${m.requirements.join(', ')}`);
       if (m.monthly_premium != null) bits.push(`monthly premium $${m.monthly_premium.toFixed(2)}`);
       if (m.watch_outs.length > 0) bits.push(`watch-outs: ${m.watch_outs.map(reasonText).join('; ')}`);
       bits.push(m.source_checked_at ? `guide checked ${m.source_checked_at}` : 'guide not checked yet');
@@ -2375,6 +2419,7 @@ export async function caseReview(
       watch_out: ai?.watch_out || watch,
       plan: m.plan,
       underwriting: m.underwriting,
+      requirements: m.requirements,
       monthly_premium: m.monthly_premium,
       best_value: m.best_value,
       eapp_url: m.eapp_url,

@@ -24,6 +24,10 @@ const PRODUCTS = [
   'mortgage_protection', 'business_protection', 'key_person', 'buy_sell', 'annuity', 'will_trust', 'other',
 ] as const;
 
+const CARRIER_REQUIREMENTS = [
+  'exam', 'labs', 'aps', 'medical_records', 'phone_interview', 'tax_returns', 'financial_statement', 'buy_sell_docs',
+] as const;
+
 const HEALTH_CONDITIONS = [
   'high_bp', 'high_cholesterol', 'diabetes', 'heart_disease', 'stroke', 'cancer', 'copd', 'asthma',
   'kidney_disease', 'liver_disease', 'depression', 'arthritis', 'sleep_apnea', 'thyroid', 'blood_clot',
@@ -634,6 +638,11 @@ export function CarrierMatchApp({
                               ))}
                             </ul>
                           )}
+                          {m.requirements.length > 0 && (
+                            <p className="qnote">
+                              {t('qualify.requires')}: {m.requirements.map((r) => t(`carriers.req.${r}`)).join(' · ')}
+                            </p>
+                          )}
                           {m.notes && <p className="qnote">{m.notes}</p>}
                           <div className="qmatch-actions">
                             {m.eapp_url && /^https?:\/\//i.test(m.eapp_url) && (
@@ -796,6 +805,11 @@ function CarrierGuide({ canManage, onRulesChanged }: { canManage: boolean; onRul
                   {c.build_chart.length > 0 && (
                     <small className="muted">{t('carriers.buildChartShort', { n: c.build_chart.length })}</small>
                   )}
+                  {c.requirements.length > 0 && (
+                    <small className="muted">
+                      {t('carriers.requirementsShort')}: {c.requirements.map((r) => t(`carriers.req.${r}`)).join(' · ')}
+                    </small>
+                  )}
                   <small className="muted">
                     {c.rates.length > 0 ? t('carriers.ratesShort', { n: c.rates.length }) : t('carriers.ratesNone')}
                   </small>
@@ -848,8 +862,9 @@ function carrierToForm(c: Carrier | null) {
   return {
     name: c?.name ?? '',
     plan: c?.plan ?? '',
-    underwriting: c?.underwriting ?? ('simplified' as 'simplified' | 'guaranteed'),
+    underwriting: c?.underwriting ?? ('simplified' as 'simplified' | 'guaranteed' | 'full'),
     products: new Set<string>(c?.products ?? ['final_expense']),
+    requirements: new Set<string>(c?.requirements ?? []),
     minAge: String(c?.min_age ?? 45),
     maxAge: String(c?.max_age ?? 85),
     minCov: String(c?.min_coverage ?? 5000),
@@ -906,8 +921,9 @@ function CarrierForm({
   const init = carrierToForm(initial);
   const [name, setName] = useState(init.name);
   const [plan, setPlan] = useState(init.plan);
-  const [underwriting, setUnderwriting] = useState<'simplified' | 'guaranteed'>(init.underwriting);
+  const [underwriting, setUnderwriting] = useState<'simplified' | 'guaranteed' | 'full'>(init.underwriting);
   const [products, setProducts] = useState<Set<string>>(init.products);
+  const [requirements, setRequirements] = useState<Set<string>>(init.requirements);
   const [minAge, setMinAge] = useState(init.minAge);
   const [maxAge, setMaxAge] = useState(init.maxAge);
   const [minCov, setMinCov] = useState(init.minCov);
@@ -936,6 +952,15 @@ function CarrierForm({
       const next = new Set(prev);
       if (next.has(p)) next.delete(p);
       else next.add(p);
+      return next;
+    });
+  }
+
+  function toggleRequirement(r: string) {
+    setRequirements((prev) => {
+      const next = new Set(prev);
+      if (next.has(r)) next.delete(r);
+      else next.add(r);
       return next;
     });
   }
@@ -1027,6 +1052,7 @@ function CarrierForm({
       rates: rateRows,
       source_checked_at: sourceDate.trim() || null,
       eapp_url: eappUrl.trim() || null,
+      requirements: Array.from(requirements),
       tobacco,
       excluded_states: excluded
         .split(/[,\s]+/)
@@ -1064,9 +1090,10 @@ function CarrierForm({
         </div>
         <div className="field">
           <label htmlFor="c-uw">{t('carriers.underwriting')}</label>
-          <select id="c-uw" value={underwriting} onChange={(e) => setUnderwriting(e.target.value as 'simplified' | 'guaranteed')}>
+          <select id="c-uw" value={underwriting} onChange={(e) => setUnderwriting(e.target.value as 'simplified' | 'guaranteed' | 'full')}>
             <option value="simplified">{t('carriers.underwriting.simplified')}</option>
             <option value="guaranteed">{t('carriers.underwriting.guaranteed')}</option>
+            <option value="full">{t('carriers.underwriting.full')}</option>
           </select>
         </div>
         <div className="field">
@@ -1281,6 +1308,7 @@ function CarrierForm({
       </div>
       <div className="field">
         <span>{t('carriers.products')} *</span>
+        <p className="helper">{t('carriers.productsHint')}</p>
         <div className="chips">
           {PRODUCTS.map((p) => (
             <button
@@ -1295,11 +1323,30 @@ function CarrierForm({
           ))}
         </div>
       </div>
+      {underwriting !== 'guaranteed' && (
+        <div className="field">
+          <span>{t('carriers.requirements')}</span>
+          <p className="helper">{t('carriers.requirementsHint')}</p>
+          <div className="chips">
+            {CARRIER_REQUIREMENTS.map((r) => (
+              <button
+                key={r}
+                type="button"
+                className={`chip${requirements.has(r) ? ' on' : ''}`}
+                aria-pressed={requirements.has(r)}
+                onClick={() => toggleRequirement(r)}
+              >
+                {t(`carriers.req.${r}`)}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="field">
         <label htmlFor="c-notes">{t('carriers.notes')}</label>
         <textarea id="c-notes" rows={2} maxLength={500} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder={t('carriers.notesPh')} />
       </div>
-      {underwriting === 'simplified' ? (
+      {underwriting !== 'guaranteed' ? (
         <details className="carrier-rules">
           <summary>{t('carriers.rules')}</summary>
           <p className="helper">{t('carriers.rulesHint')}</p>

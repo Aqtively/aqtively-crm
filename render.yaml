@@ -43,7 +43,11 @@ services:
       # Optional paid keys (selectable in the model picker, not in the free rotation).
       - key: ANTHROPIC_API_KEY
         sync: false
+      - key: OPENAI_API_KEY
+        sync: false
       - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: POE_API_KEY
         sync: false
       # Optional custom OpenAI-compatible endpoint.
       - key: AI_API_KEY

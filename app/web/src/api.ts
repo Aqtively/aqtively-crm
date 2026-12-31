@@ -271,9 +271,10 @@ export interface CarrierMatch {
   carrier_id: string;
   name: string;
   plan: string | null;
-  underwriting: 'simplified' | 'guaranteed';
+  underwriting: 'simplified' | 'guaranteed' | 'full';
   fit: 'strong' | 'possible';
   watch_outs: MatchReason[];
+  requirements: string[];
   notes: string | null;
   eapp_url: string | null;
   source_checked_at: string | null;
@@ -285,7 +286,7 @@ export interface CarrierDecline {
   carrier_id: string;
   name: string;
   plan: string | null;
-  underwriting: 'simplified' | 'guaranteed';
+  underwriting: 'simplified' | 'guaranteed' | 'full';
   reasons: MatchReason[];
 }
 
@@ -333,7 +334,7 @@ export interface ChosenCarrier {
   id: string | null;
   name: string;
   plan: string | null;
-  underwriting: 'simplified' | 'guaranteed' | null;
+  underwriting: 'simplified' | 'guaranteed' | 'full' | null;
   eapp_url: string | null;
   chosen_at: string;
 }
@@ -342,7 +343,7 @@ export interface Carrier {
   id: string;
   name: string;
   plan: string | null;
-  underwriting: 'simplified' | 'guaranteed';
+  underwriting: 'simplified' | 'guaranteed' | 'full';
   products: string[];
   min_age: number;
   max_age: number;
@@ -358,6 +359,7 @@ export interface Carrier {
   tobacco: 'accepted' | 'declined';
   excluded_states: string[];
   max_bmi: number | null;
+  requirements: string[];
   rules: Record<string, 'review' | 'decline'>;
   notes: string | null;
   created_at: string;
@@ -804,7 +806,8 @@ export interface CarrierOption {
   why: string;
   watch_out: string;
   plan?: string | null;
-  underwriting?: 'simplified' | 'guaranteed';
+  underwriting?: 'simplified' | 'guaranteed' | 'full';
+  requirements?: string[];
   monthly_premium?: number | null;
   best_value?: boolean;
   eapp_url?: string | null;

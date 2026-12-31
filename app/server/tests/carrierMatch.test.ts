@@ -60,7 +60,7 @@ function carrier(over: Partial<Carrier>): Carrier {
     id: uuid(), name: 'Test Carrier', plan: 'Plan', underwriting: 'simplified', products: ['final_expense'],
     min_age: 45, max_age: 85, min_coverage: 2000, max_coverage: 50000, senior_age: null, senior_max_coverage: null,
     age_bands: [], build_chart: [], rates: [], source_checked_at: null, eapp_url: null,
-    tobacco: 'accepted', excluded_states: [], max_bmi: null, rules: {}, notes: null,
+    tobacco: 'accepted', excluded_states: [], max_bmi: null, requirements: [], rules: {}, notes: null,
     created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z', ...over,
   };
 }
@@ -109,6 +109,26 @@ describe('carrier match logic', () => {
     expect(declinedByName['Clean Co']).toEqual([{ code: 'tobacco' }]);
     expect(declinedByName['Florida Only?']).toEqual([{ code: 'state', state: 'FL' }]);
     expect(result.total).toBe(7);
+  });
+
+  it('matches fully underwritten plans for any product and returns the proof the carrier asks for', () => {
+    const term = carrier({
+      name: 'Term Co', plan: 'Term 20', underwriting: 'full', products: ['term_life'], max_coverage: 5000000,
+      requirements: ['exam', 'labs', 'tax_returns'], rules: { diabetes: 'review' },
+    });
+    const iul = carrier({ name: 'IUL Co', plan: 'Indexed UL', underwriting: 'full', products: ['iul'], max_coverage: 2000000 });
+    const keyPerson = carrier({ name: 'Business Co', plan: 'Key Person Term', underwriting: 'full', products: ['key_person', 'buy_sell'], max_coverage: 3000000 });
+    const res = matchCarriers([term, iul, keyPerson], {
+      ...BASE_ANSWERS, age: 50, product: 'term_life', coverage: 1000000, conditions: ['diabetes'],
+    });
+    expect(res.matches.map((m) => m.name)).toEqual(['Term Co']);
+    expect(res.matches[0]).toMatchObject({
+      underwriting: 'full', fit: 'possible', watch_outs: [{ code: 'condition', condition: 'diabetes' }],
+      requirements: ['exam', 'labs', 'tax_returns'],
+    });
+    expect(res.skipped).toBe(2);
+    const biz = matchCarriers([keyPerson], { ...BASE_ANSWERS, age: 50, product: 'buy_sell', coverage: 2000000 });
+    expect(biz.matches.map((m) => m.name)).toEqual(['Business Co']);
   });
 
   it('checks coverage limits (including the senior limit), build and guaranteed carriers that ignore health', () => {

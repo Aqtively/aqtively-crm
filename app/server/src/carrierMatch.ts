@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Db } from './db.js';
 import { DomainError } from './errors.js';
+import { CARRIER_REQUIREMENTS } from './schemas.js';
 import type { CarrierInput, QualifyAnswersInput } from './schemas.js';
 
 /**
@@ -27,7 +28,7 @@ export const CONDITION_IDS = [
 export type ConditionId = (typeof CONDITION_IDS)[number];
 const CONDITION_SET = new Set<string>(CONDITION_IDS);
 
-export type Underwriting = 'simplified' | 'guaranteed';
+export type Underwriting = 'simplified' | 'guaranteed' | 'full';
 export type CarrierRule = 'review' | 'decline';
 
 /** Lower top coverage for one age range. */
@@ -81,6 +82,8 @@ export interface Carrier {
   tobacco: 'accepted' | 'declined';
   excluded_states: string[];
   max_bmi: number | null;
+  /** What this plan asks for: exam, labs, aps, tax_returns, ... */
+  requirements: string[];
   rules: Record<string, CarrierRule>;
   notes: string | null;
   created_at: string;
@@ -107,6 +110,7 @@ export interface CarrierMatch {
   underwriting: Underwriting;
   fit: 'strong' | 'possible';
   watch_outs: MatchReason[];
+  requirements: string[];
   notes: string | null;
   eapp_url: string | null;
   source_checked_at: string | null;
@@ -131,7 +135,8 @@ export interface MatchResult {
   total: number;
 }
 
-type StarterCarrier = Omit<Carrier, 'id' | 'created_at' | 'updated_at' | 'age_bands' | 'build_chart' | 'rates' | 'source_checked_at' | 'eapp_url'> & {
+type StarterCarrier = Omit<Carrier, 'id' | 'created_at' | 'updated_at' | 'age_bands' | 'build_chart' | 'rates' | 'source_checked_at' | 'eapp_url' | 'requirements'> & {
+  requirements?: string[];
   age_bands?: AgeBand[];
   build_chart?: BuildPoint[];
   rates?: RateRow[];
@@ -245,7 +250,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const uuid = () => crypto.randomUUID();
 const CARRIER_COLS = `id, name, plan, underwriting, products, min_age, max_age, min_coverage, max_coverage,
   senior_age, senior_max_coverage, age_bands, build_chart, rates, source_checked_at, eapp_url,
-  tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at`;
+  tobacco, excluded_states, max_bmi, requirements, rules, notes, created_at, updated_at`;
 
 function parseJsonArray(raw: unknown): string[] {
   if (typeof raw !== 'string') return Array.isArray(raw) ? raw.map(String) : [];
@@ -255,6 +260,11 @@ function parseJsonArray(raw: unknown): string[] {
   } catch {
     return [];
   }
+}
+
+function parseRequirements(raw: unknown): string[] {
+  const known = new Set<string>(CARRIER_REQUIREMENTS);
+  return Array.from(new Set(parseJsonArray(raw))).filter((r) => known.has(r));
 }
 
 function parseRules(raw: unknown): Record<string, CarrierRule> {
@@ -362,7 +372,7 @@ function publicCarrier(row: Record<string, any>): Carrier {
     id: String(row.id),
     name: String(row.name),
     plan: (row.plan as string | null) ?? null,
-    underwriting: row.underwriting === 'guaranteed' ? 'guaranteed' : 'simplified',
+    underwriting: row.underwriting === 'guaranteed' ? 'guaranteed' : row.underwriting === 'full' ? 'full' : 'simplified',
     products: parseJsonArray(row.products),
     min_age: Number(row.min_age),
     max_age: Number(row.max_age),
@@ -380,6 +390,7 @@ function publicCarrier(row: Record<string, any>): Carrier {
     tobacco: row.tobacco === 'declined' ? 'declined' : 'accepted',
     excluded_states: parseJsonArray(row.excluded_states).map((s) => s.toUpperCase()),
     max_bmi: row.max_bmi == null ? null : Number(row.max_bmi),
+    requirements: parseRequirements(row.requirements),
     rules: parseRules(row.rules),
     notes: (row.notes as string | null) ?? null,
     created_at: String(row.created_at),
@@ -452,6 +463,9 @@ function cleanCarrierInput(input: CarrierInput) {
     tobacco: input.tobacco,
     excluded_states: JSON.stringify(Array.from(new Set(input.excluded_states.map((s) => s.toUpperCase())))),
     max_bmi: input.max_bmi ?? null,
+    requirements: JSON.stringify(
+      Array.from(new Set(input.requirements ?? [])).filter((r) => (CARRIER_REQUIREMENTS as readonly string[]).includes(r)),
+    ),
     // A guaranteed issue carrier has no health questions.
     rules: JSON.stringify(input.underwriting === 'guaranteed' ? {} : cleanRules(input.rules)),
     notes: (input.notes ?? '')?.trim() || null,
@@ -467,14 +481,14 @@ export async function ensureStarterCarriers(client: Db, tenantId: string): Promi
     await client.query(
       `insert into carriers (id, tenant_id, name, plan, underwriting, products, min_age, max_age, min_coverage, max_coverage,
                              senior_age, senior_max_coverage, age_bands, build_chart, rates, source_checked_at, eapp_url,
-                             tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $23)`,
+                             tobacco, excluded_states, max_bmi, requirements, rules, notes, created_at, updated_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $24)`,
       [
         crypto.randomUUID(), tenantId, c.name, c.plan, c.underwriting, JSON.stringify(c.products), c.min_age, c.max_age,
         c.min_coverage, c.max_coverage, c.senior_age, c.senior_max_coverage,
         JSON.stringify(c.age_bands ?? []), JSON.stringify(c.build_chart ?? []), JSON.stringify(c.rates ?? []),
         c.source_checked_at ?? null, c.eapp_url ?? null, c.tobacco,
-        JSON.stringify(c.excluded_states), c.max_bmi, JSON.stringify(c.rules), c.notes, now,
+        JSON.stringify(c.excluded_states), c.max_bmi, JSON.stringify(c.requirements ?? []), JSON.stringify(c.rules), c.notes, now,
       ],
     );
   }
@@ -503,12 +517,12 @@ export async function createCarrier(
   await client.query(
     `insert into carriers (id, tenant_id, name, plan, underwriting, products, min_age, max_age, min_coverage, max_coverage,
                            senior_age, senior_max_coverage, age_bands, build_chart, rates, source_checked_at, eapp_url,
-                           tobacco, excluded_states, max_bmi, rules, notes, created_at, updated_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $23)`,
+                           tobacco, excluded_states, max_bmi, requirements, rules, notes, created_at, updated_at)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $24)`,
     [
       id, tenantId, c.name, c.plan, c.underwriting, c.products, c.min_age, c.max_age, c.min_coverage, c.max_coverage,
       c.senior_age, c.senior_max_coverage, c.age_bands, c.build_chart, c.rates, c.source_checked_at, c.eapp_url,
-      c.tobacco, c.excluded_states, c.max_bmi, c.rules, c.notes, now,
+      c.tobacco, c.excluded_states, c.max_bmi, c.requirements, c.rules, c.notes, now,
     ],
   );
   await client.query(
@@ -537,12 +551,12 @@ export async function updateCarrier(
         set name = $2, plan = $3, underwriting = $4, products = $5, min_age = $6, max_age = $7,
             min_coverage = $8, max_coverage = $9, senior_age = $10, senior_max_coverage = $11,
             age_bands = $12, build_chart = $13, rates = $14, source_checked_at = $15, eapp_url = $16,
-            tobacco = $17, excluded_states = $18, max_bmi = $19, rules = $20, notes = $21, updated_at = $22
-      where id = $1 and tenant_id = $23`,
+            tobacco = $17, excluded_states = $18, max_bmi = $19, requirements = $20, rules = $21, notes = $22, updated_at = $23
+      where id = $1 and tenant_id = $24`,
     [
       id, c.name, c.plan, c.underwriting, c.products, c.min_age, c.max_age, c.min_coverage, c.max_coverage,
       c.senior_age, c.senior_max_coverage, c.age_bands, c.build_chart, c.rates, c.source_checked_at, c.eapp_url,
-      c.tobacco, c.excluded_states, c.max_bmi, c.rules, c.notes,
+      c.tobacco, c.excluded_states, c.max_bmi, c.requirements, c.rules, c.notes,
       new Date().toISOString(), tenantId,
     ],
   );
@@ -676,6 +690,7 @@ export function matchCarriers(carriers: Carrier[], answers: QualifyAnswersInput)
         underwriting: c.underwriting,
         fit: watch.length > 0 ? 'possible' : 'strong',
         watch_outs: watch,
+        requirements: c.requirements ?? [],
         notes: c.notes,
         eapp_url: c.eapp_url,
         source_checked_at: c.source_checked_at,
