@@ -225,6 +225,14 @@ const ICONS = {
       <path d="M4.5 20.5c0-3.8 3.3-6.2 7.5-6.2s7.5 2.4 7.5 6.2" />
     </>
   ),
+  building: (
+    <>
+      <path d="M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16" />
+      <path d="M16 9h2a2 2 0 0 1 2 2v10" />
+      <path d="M2 21h20" />
+      <path d="M8 7h4M8 11h4M8 15h4" />
+    </>
+  ),
 } as const;
 
 export type IconName = keyof typeof ICONS;

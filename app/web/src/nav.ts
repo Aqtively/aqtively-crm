@@ -2,6 +2,7 @@ import type { IconName } from './components/Icon';
 
 export type View =
   | 'leads'
+  | 'business'
   | 'bookings'
   | 'pipeline'
   | 'dashboard'
@@ -38,6 +39,7 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: 'dashboard', view: 'dashboard', key: 'nav.dashboard', icon: 'home' },
       { id: 'leads', view: 'leads', key: 'nav.leads', icon: 'users' },
+      { id: 'business', view: 'business', key: 'nav.business', icon: 'building' },
       { id: 'pipeline', view: 'pipeline', key: 'nav.pipeline', icon: 'columns' },
       { id: 'bookings', view: 'bookings', key: 'nav.bookings', icon: 'calendar' },
     ],

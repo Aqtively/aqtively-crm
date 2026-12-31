@@ -29,6 +29,13 @@ import { bridgeTwiml, getDialSettings, setDialPhone, startBridgeCall } from './b
 import {
   createCarrier, deleteCarrier, listCarriers, matchForTenant, saveQualification, searchMedications, setChosenCarrier, updateCarrier,
 } from './carrierMatch.js';
+import {
+  addBusinessAdvisor, addBusinessCoverage, addBusinessPerson, createBusiness, deleteBusiness, deleteBusinessAdvisor, deleteBusinessCoverage,
+  deleteBusinessPerson, getBusinessDetail, listBusinesses, updateBusiness, updateBusinessAdvisor, updateBusinessCoverage, updateBusinessPerson,
+} from './business.js';
+import {
+  businessSchema, businessPersonSchema, businessAdvisorSchema, businessCoverageSchema,
+} from './schemas.js';
 import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
   addNote, bulkUpdateLeadLanguage, createLead, createReferral, getDashboard, getLeadDetail, listLeads, softDeleteLeads, updateLead,
@@ -1935,6 +1942,201 @@ export async function buildApp(): Promise<FastifyInstance> {
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
+    }
+  });
+
+  // ---------- Business Protection workspace: records, owners and key people, advisors, coverage ----------
+  function businessFail(reply: FastifyReply, e: unknown): FastifyReply | never {
+    if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+    throw e;
+  }
+
+  app.get('/api/businesses', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const businesses = await withTenant(config.tenantId, (c) => listBusinesses(c, config.tenantId));
+    return { businesses };
+  });
+
+  app.post('/api/businesses', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = businessSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => createBusiness(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send({ business });
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.get('/api/businesses/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => getBusinessDetail(c, config.tenantId, id));
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.patch('/api/businesses/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => updateBusiness(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.delete('/api/businesses/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteBusiness(c, config.tenantId, id, user.id, req.ip));
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.post('/api/businesses/:id/people', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessPersonSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => addBusinessPerson(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      return reply.code(201).send({ business });
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.patch('/api/businesses/:id/people/:personRowId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, personRowId } = req.params as { id: string; personRowId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessPersonSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => updateBusinessPerson(c, config.tenantId, id, personRowId, parsed.data, user.id, req.ip));
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.delete('/api/businesses/:id/people/:personRowId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, personRowId } = req.params as { id: string; personRowId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => deleteBusinessPerson(c, config.tenantId, id, personRowId, user.id, req.ip));
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.post('/api/businesses/:id/advisors', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessAdvisorSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => addBusinessAdvisor(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      return reply.code(201).send({ business });
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.patch('/api/businesses/:id/advisors/:advisorId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, advisorId } = req.params as { id: string; advisorId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessAdvisorSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => updateBusinessAdvisor(c, config.tenantId, id, advisorId, parsed.data, user.id, req.ip));
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.delete('/api/businesses/:id/advisors/:advisorId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, advisorId } = req.params as { id: string; advisorId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => deleteBusinessAdvisor(c, config.tenantId, id, advisorId, user.id, req.ip));
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.post('/api/businesses/:id/coverage', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessCoverageSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => addBusinessCoverage(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      return reply.code(201).send({ business });
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.patch('/api/businesses/:id/coverage/:coverageId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, coverageId } = req.params as { id: string; coverageId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessCoverageSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => updateBusinessCoverage(c, config.tenantId, id, coverageId, parsed.data, user.id, req.ip));
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.delete('/api/businesses/:id/coverage/:coverageId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, coverageId } = req.params as { id: string; coverageId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const business = await withTenant(config.tenantId, (c) => deleteBusinessCoverage(c, config.tenantId, id, coverageId, user.id, req.ip));
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
     }
   });
 

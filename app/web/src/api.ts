@@ -1000,6 +1000,91 @@ export class ApiError extends Error {
   }
 }
 
+// ---------- Business Protection workspace ----------
+export interface Business {
+  id: string;
+  name: string;
+  dba: string | null;
+  entity_type: string | null;
+  industry: string | null;
+  website: string | null;
+  phone: string | null;
+  email: string | null;
+  address_line1: string | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+  years_open: number | null;
+  employees: number | null;
+  annual_revenue: number | null;
+  net_profit: number | null;
+  total_debt: number | null;
+  business_value: number | null;
+  valuation_source: string | null;
+  buy_sell_status: string;
+  stage: string;
+  lead_id: string | null;
+  notes: string | null;
+  people_count: number;
+  key_people_count: number;
+  owners_count: number;
+  coverage_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BusinessPerson {
+  id: string;
+  person_id: string | null;
+  person_name: string | null;
+  name: string;
+  role: string | null;
+  ownership_pct: number | null;
+  is_key_person: boolean;
+  phone: string | null;
+  email: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BusinessAdvisor {
+  id: string;
+  kind: string;
+  name: string;
+  firm: string | null;
+  phone: string | null;
+  email: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BusinessCoverage {
+  id: string;
+  subject_type: string;
+  subject_person_id: string | null;
+  subject_name: string | null;
+  carrier: string | null;
+  product: string | null;
+  coverage_amount: number | null;
+  monthly_premium: number | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BusinessDetail extends Business {
+  people: BusinessPerson[];
+  advisors: BusinessAdvisor[];
+  coverage: BusinessCoverage[];
+}
+
+export type BusinessPayload = Omit<Business, 'id' | 'people_count' | 'key_people_count' | 'owners_count' | 'coverage_count' | 'created_at' | 'updated_at'>;
+export type BusinessPersonPayload = Omit<BusinessPerson, 'id' | 'person_name' | 'created_at' | 'updated_at'>;
+export type BusinessAdvisorPayload = Omit<BusinessAdvisor, 'id' | 'created_at' | 'updated_at'>;
+export type BusinessCoveragePayload = Omit<BusinessCoverage, 'id' | 'subject_name' | 'created_at' | 'updated_at'>;
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   let res: Response;
   try {
@@ -1419,6 +1504,55 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ carrier_id: carrierId }),
     }),
+  businesses: () => request<{ businesses: Business[] }>('/api/businesses'),
+  business: (id: string) => request<{ business: BusinessDetail }>(`/api/businesses/${id}`),
+  addBusiness: (payload: BusinessPayload) =>
+    request<{ business: BusinessDetail }>('/api/businesses', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateBusiness: (id: string, payload: BusinessPayload) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteBusiness: (id: string) => request<{ ok: boolean }>(`/api/businesses/${id}`, { method: 'DELETE' }),
+  addBusinessPerson: (businessId: string, payload: BusinessPersonPayload) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/people`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateBusinessPerson: (businessId: string, personRowId: string, payload: BusinessPersonPayload) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/people/${personRowId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteBusinessPerson: (businessId: string, personRowId: string) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/people/${personRowId}`, { method: 'DELETE' }),
+  addBusinessAdvisor: (businessId: string, payload: BusinessAdvisorPayload) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/advisors`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateBusinessAdvisor: (businessId: string, advisorId: string, payload: BusinessAdvisorPayload) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/advisors/${advisorId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteBusinessAdvisor: (businessId: string, advisorId: string) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/advisors/${advisorId}`, { method: 'DELETE' }),
+  addBusinessCoverage: (businessId: string, payload: BusinessCoveragePayload) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/coverage`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateBusinessCoverage: (businessId: string, coverageId: string, payload: BusinessCoveragePayload) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/coverage/${coverageId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteBusinessCoverage: (businessId: string, coverageId: string) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/coverage/${coverageId}`, { method: 'DELETE' }),
   messageStatus: () => request<MessageStatus>('/api/messages/status'),
   sendMessages: (payload: { channel: MessageChannel; body: string; lead_ids: string[] }) =>
     request<MessageCampaignResult>('/api/messages/campaigns', {

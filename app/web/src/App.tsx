@@ -3,6 +3,7 @@ import { api, ApiError, type AppointmentAlertPopup, type SessionUser } from './a
 import { useBranding } from './branding';
 import { LanguageSwitch, useI18n } from './i18nContext';
 import { LeadsPage } from './pages/LeadsPage';
+import { BusinessPage } from './pages/BusinessPage';
 import { PipelinePage } from './pages/PipelinePage';
 import { DashboardPage } from './pages/DashboardPage';
 import { BookingsPage } from './pages/BookingsPage';
@@ -568,6 +569,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
               onClearParam={clearParam}
             />
           )}
+          {view === 'business' && <BusinessPage />}
           {view === 'bookings' && <BookingsPage />}
           {view === 'pipeline' && <PipelinePage go={go} />}
           {view === 'dashboard' && <DashboardPage user={user} go={go} />}

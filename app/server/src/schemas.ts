@@ -811,3 +811,83 @@ export const pushPreferencesSchema = z.object({
   message: 'validation_error',
 });
 export type PushPreferencesInput = z.infer<typeof pushPreferencesSchema>;
+
+// ---------- Business Protection workspace ----------
+export const BUSINESS_STAGES = ['lead', 'assessment', 'design', 'presented', 'application', 'underwriting', 'placed', 'renewal'] as const;
+export type BusinessStage = (typeof BUSINESS_STAGES)[number];
+
+export const BUSINESS_ENTITY_TYPES = ['sole_proprietor', 'partnership', 'llc', 's_corp', 'c_corp', 'nonprofit', 'other'] as const;
+export type BusinessEntityType = (typeof BUSINESS_ENTITY_TYPES)[number];
+
+export const BUY_SELL_STATUSES = ['none', 'informal', 'funded', 'review'] as const;
+export type BuySellStatus = (typeof BUY_SELL_STATUSES)[number];
+
+export const BUSINESS_ADVISOR_KINDS = ['cpa', 'attorney', 'other'] as const;
+export type BusinessAdvisorKind = (typeof BUSINESS_ADVISOR_KINDS)[number];
+
+export const BUSINESS_COVERAGE_SUBJECTS = ['business', 'person'] as const;
+export type BusinessCoverageSubject = (typeof BUSINESS_COVERAGE_SUBJECTS)[number];
+
+const optionalEmail = z.string().trim().email().max(200).optional().nullable();
+const moneyAmount = z.number().min(-1_000_000_000_000).max(1_000_000_000_000).optional().nullable();
+const positiveAmount = z.number().min(0).max(1_000_000_000_000).optional().nullable();
+
+// The agent enters every value. Business value and the valuation source stay blank until known.
+export const businessSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  dba: optionalText(160),
+  entity_type: z.enum(BUSINESS_ENTITY_TYPES).optional().nullable(),
+  industry: optionalText(120),
+  website: optionalText(300),
+  phone: optionalText(40),
+  email: optionalEmail,
+  address_line1: optionalText(200),
+  city: optionalText(120),
+  state: z.string().trim().regex(/^[A-Za-z]{2}$/, 'invalid_state').transform((s) => s.toUpperCase()).optional().nullable(),
+  zip: optionalText(20),
+  years_open: z.number().int().min(0).max(200).optional().nullable(),
+  employees: z.number().int().min(0).max(1_000_000).optional().nullable(),
+  annual_revenue: positiveAmount,
+  net_profit: moneyAmount,
+  total_debt: positiveAmount,
+  business_value: positiveAmount,
+  valuation_source: optionalText(200),
+  buy_sell_status: z.enum(BUY_SELL_STATUSES).optional().default('none'),
+  stage: z.enum(BUSINESS_STAGES).optional().default('lead'),
+  lead_id: z.string().trim().min(1).max(64).optional().nullable(),
+  notes: optionalText(4000),
+});
+export type BusinessInput = z.infer<typeof businessSchema>;
+
+export const businessPersonSchema = z.object({
+  person_id: z.string().trim().min(1).max(64).optional().nullable(),
+  name: z.string().trim().min(1).max(160),
+  role: optionalText(120),
+  ownership_pct: z.number().min(0).max(100).optional().nullable(),
+  is_key_person: z.boolean().optional().default(false),
+  phone: optionalText(40),
+  email: optionalEmail,
+  notes: optionalText(1000),
+});
+export type BusinessPersonInput = z.infer<typeof businessPersonSchema>;
+
+export const businessAdvisorSchema = z.object({
+  kind: z.enum(BUSINESS_ADVISOR_KINDS).optional().default('other'),
+  name: z.string().trim().min(1).max(160),
+  firm: optionalText(160),
+  phone: optionalText(40),
+  email: optionalEmail,
+  notes: optionalText(1000),
+});
+export type BusinessAdvisorInput = z.infer<typeof businessAdvisorSchema>;
+
+export const businessCoverageSchema = z.object({
+  subject_type: z.enum(BUSINESS_COVERAGE_SUBJECTS).optional().default('business'),
+  subject_person_id: z.string().trim().min(1).max(64).optional().nullable(),
+  carrier: optionalText(120),
+  product: z.enum(PRODUCTS).optional().nullable(),
+  coverage_amount: positiveAmount,
+  monthly_premium: positiveAmount,
+  notes: optionalText(1000),
+});
+export type BusinessCoverageInput = z.infer<typeof businessCoverageSchema>;
