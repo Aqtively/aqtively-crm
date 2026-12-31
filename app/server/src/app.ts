@@ -46,8 +46,8 @@ import { agentReply, getConversation, listConversations, startChat, visitorMessa
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
 import {
-  aiStatus, assistantAsk, caseReview, coachGenerateScenario, coachLineFeedback, coachPlan, coachProgress, coachReply, coachSessionDetail, deleteCoachScenario,
-  latestCoachPlan, listCoachScenarios, liveSuggest, saveCoachScenario, scoreCall, studioScript, studyAnswer, suggestReply,
+  aiStatus, assistantAsk, caseReview, coachGenerateScenario, coachLineFeedback, coachPlan, coachProgress, coachReply, coachSessionDetail, coachTeam, coachTeamMember, deleteCoachScenario,
+  latestCoachPlan, listCoachCertifications, listCoachScenarios, liveSuggest, saveCoachScenario, scoreCall, studioScript, studyAnswer, suggestReply,
 } from './ai.js';
 import { addDocument, deleteDocument, listDocuments } from './knowledge.js';
 import {
@@ -1089,6 +1089,32 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     try {
       return await coachProgress(pool, config.tenantId, user.id);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.get('/api/coach/certifications', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const certifications = await withTenant(config.tenantId, (c) => listCoachCertifications(c, config.tenantId, user.id));
+    return { certifications };
+  });
+
+  app.get('/api/coach/team', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    return await withTenant(config.tenantId, (c) => coachTeam(c, config.tenantId));
+  });
+
+  app.get('/api/coach/team/:userId', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { userId } = req.params as { userId: string };
+    if (!UUID_RE.test(userId)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => coachTeamMember(c, config.tenantId, userId));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;

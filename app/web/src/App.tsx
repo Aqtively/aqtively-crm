@@ -487,7 +487,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           {view === 'jdi' && <JdiPage role={user.role} />}
           {view === 'email' && <EmailPage />}
           {view === 'assistant' && <AssistantPage />}
-          {view === 'coach' && <CoachPage />}
+          {view === 'coach' && <CoachPage role={user.role} />}
           {view === 'media' && <MediaStudioPage />}
           {view === 'reports' && <ReportsPage />}
           {view === 'settings' && <SettingsPage role={user.role} />}

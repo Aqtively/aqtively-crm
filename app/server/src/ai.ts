@@ -826,9 +826,11 @@ export interface CallScore {
   model: string;
   model_id: string;
   session_id: string | null;
+  /** Skills newly certified by this role-play score. */
+  certifications_earned: string[];
 }
 
-function parseScore(obj: Record<string, unknown>): Omit<CallScore, 'sources' | 'model' | 'model_id' | 'session_id'> {
+function parseScore(obj: Record<string, unknown>): Omit<CallScore, 'sources' | 'model' | 'model_id' | 'session_id' | 'certifications_earned'> {
   const list = (v: unknown, max = 6): string[] =>
     Array.isArray(v)
       ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim()).slice(0, max)
@@ -1036,6 +1038,7 @@ export async function scoreCall(
   // Deterministic phrase check always runs, so a free model cannot miss a banned promise.
   const engineFlags = scanCompliance(agentTextOf(input.transcript));
   parsed.compliance_flags = mergeFlags(engineFlags, parsed.compliance_flags);
+  const source = input.source ?? 'transcript';
   let sessionId: string | null = null;
   if (client && tenantId && userId) {
     sessionId = crypto.randomUUID();
@@ -1049,7 +1052,7 @@ export async function scoreCall(
           sessionId,
           tenantId,
           userId,
-          input.source ?? 'transcript',
+          source,
           input.custom_scenario?.trim() ? 'custom' : input.scenario ?? null,
           difficulty,
           parsed.score,
@@ -1076,7 +1079,7 @@ export async function scoreCall(
           sessionId,
           JSON.stringify({
             score: parsed.score,
-            source: input.source ?? 'transcript',
+            source,
             scenario: input.custom_scenario?.trim() ? 'custom' : input.scenario ?? null,
             high_flags: parsed.compliance_flags.filter((f) => f.severity === 'high').length,
             engine_flags: engineFlags.length,
@@ -1089,7 +1092,24 @@ export async function scoreCall(
       sessionId = null;
     }
   }
-  return { ...parsed, sources, model: result.model, model_id: result.modelId, session_id: sessionId };
+  // Skill certification: only a scored role-play can earn a badge. A saved transcript
+  // (from any real or pasted call) can never certify.
+  let certificationsEarned: string[] = [];
+  if (client && tenantId && userId && sessionId) {
+    try {
+      certificationsEarned = await issueCertifications(client, tenantId, userId, sessionId, parsed, source, ip);
+    } catch {
+      certificationsEarned = [];
+    }
+  }
+  return {
+    ...parsed,
+    sources,
+    model: result.model,
+    model_id: result.modelId,
+    session_id: sessionId,
+    certifications_earned: certificationsEarned,
+  };
 }
 
 export type CoachReadiness = 'ready' | 'developing' | 'not_ready';
@@ -1290,6 +1310,213 @@ export async function coachSessionDetail(
     next_scenario: nextScenario,
     transcript: r.transcript ?? null,
     model_id: r.model_id ?? null,
+  };
+}
+
+// ---------- Skill certification and manager team dashboard ----------
+/** A skill badge needs a role-play call that meets every bar, with no high compliance flag. */
+export const CERT_TARGET_SKILL = 8;
+export const CERT_TARGET_OVERALL = 75;
+
+export interface CoachCertificationStatus {
+  skill: SkillKey;
+  certified: boolean;
+  certified_at: string | null;
+  score: number | null;
+  overall: number | null;
+  session_id: string | null;
+  scenario: CoachScenario;
+  target_skill: number;
+  target_overall: number;
+  best_skill_score: number | null;
+  best_overall: number | null;
+}
+
+/** Save a new skill certification when a role-play score passes the bar. Returns newly earned skills. */
+async function issueCertifications(
+  client: Db,
+  tenantId: string,
+  userId: string,
+  sessionId: string,
+  parsed: Omit<CallScore, 'sources' | 'model' | 'model_id' | 'session_id' | 'certifications_earned'>,
+  source: string,
+  ip?: string | null,
+): Promise<string[]> {
+  if (source !== 'roleplay') return [];
+  if (parsed.score < CERT_TARGET_OVERALL) return [];
+  if (parsed.compliance_flags.some((f) => f.severity === 'high')) return [];
+  const byKey = new Map<string, number>();
+  for (const r of parsed.rubric) byKey.set(r.key, r.score);
+  const earned: string[] = [];
+  for (const skill of SKILL_KEYS) {
+    const skillScore = byKey.get(skill);
+    if (skillScore === undefined || skillScore < CERT_TARGET_SKILL) continue;
+    try {
+      const res = await client.query(
+        `insert into coach_certifications (id, tenant_id, user_id, skill, session_id, score, overall, created_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
+         on conflict (tenant_id, user_id, skill) do nothing`,
+        [crypto.randomUUID(), tenantId, userId, skill, sessionId, skillScore, parsed.score, new Date().toISOString()],
+      );
+      if (res.rowCount && res.rowCount > 0) {
+        earned.push(skill);
+        await client.query(
+          `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+           values ($1, 'user', $2, 'coach.certified', 'user', $2, $3, $4)`,
+          [tenantId, userId, JSON.stringify({ skill, session_id: sessionId, score: skillScore, overall: parsed.score }), ip ?? null],
+        );
+      }
+    } catch {
+      // A certification save problem must not break call scoring.
+    }
+  }
+  return earned;
+}
+
+/** All six skill certifications for one agent, with the bar, best evidence and checkpoint scenario. */
+export async function listCoachCertifications(
+  client: Db,
+  tenantId: string,
+  userId: string,
+): Promise<CoachCertificationStatus[]> {
+  const certRes = await client.query(
+    `select skill, session_id, score, overall, created_at from coach_certifications
+      where tenant_id = $1 and user_id = $2`,
+    [tenantId, userId],
+  );
+  const certs = new Map<string, { session_id: string; score: number; overall: number; created_at: string }>();
+  for (const row of certRes.rows as { skill: string; session_id: string; score: number; overall: number; created_at: string }[]) {
+    certs.set(row.skill, { session_id: row.session_id, score: Number(row.score), overall: Number(row.overall), created_at: row.created_at });
+  }
+  const sessRes = await client.query(
+    `select score, rubric from coach_sessions
+      where tenant_id = $1 and user_id = $2 and source = 'roleplay'
+      order by created_at desc limit 100`,
+    [tenantId, userId],
+  );
+  const bestSkill = new Map<string, number>();
+  let bestOverall: number | null = null;
+  for (const row of sessRes.rows as { score: number; rubric: string | null }[]) {
+    const overall = Number(row.score);
+    if (Number.isFinite(overall) && (bestOverall === null || overall > bestOverall)) bestOverall = overall;
+    if (!row.rubric) continue;
+    try {
+      const rubric = JSON.parse(row.rubric) as { key?: string; score?: number }[];
+      if (!Array.isArray(rubric)) continue;
+      for (const item of rubric) {
+        const key = String(item?.key ?? '');
+        const n = Number(item?.score);
+        if (!SKILL_KEYS.includes(key as SkillKey) || !Number.isFinite(n)) continue;
+        const cur = bestSkill.get(key);
+        if (cur === undefined || n > cur) bestSkill.set(key, n);
+      }
+    } catch {
+      // ignore a damaged row
+    }
+  }
+  return SKILL_KEYS.map((skill) => {
+    const cert = certs.get(skill);
+    return {
+      skill,
+      certified: Boolean(cert),
+      certified_at: cert?.created_at ?? null,
+      score: cert?.score ?? null,
+      overall: cert?.overall ?? null,
+      session_id: cert?.session_id ?? null,
+      scenario: SKILL_TO_SCENARIO[skill],
+      target_skill: CERT_TARGET_SKILL,
+      target_overall: CERT_TARGET_OVERALL,
+      best_skill_score: bestSkill.get(skill) ?? null,
+      best_overall: bestOverall,
+    };
+  });
+}
+
+export interface CoachTeamMember {
+  user_id: string;
+  full_name: string;
+  email: string;
+  role: string;
+  is_active: boolean;
+  sessions: number;
+  avg_score: number | null;
+  best_score: number | null;
+  last_score: number | null;
+  streak_days: number;
+  readiness: CoachReadiness;
+  high_flags_recent: number;
+  weakest_skill: SkillKey | null;
+  weakest_score: number | null;
+  certifications: number;
+  last_activity: string | null;
+  drill: { scenario: CoachScenario; skill: SkillKey; score: number | null } | null;
+}
+
+/** Manager dashboard: one row per active team member with coaching numbers and certifications. */
+export async function coachTeam(client: Db, tenantId: string): Promise<{ team: CoachTeamMember[] }> {
+  const res = await client.query(
+    `select id, full_name, email, role, is_active from users
+      where tenant_id = $1 and is_active = 1
+      order by case role when 'owner' then 0 when 'admin' then 1 else 2 end, created_at asc`,
+    [tenantId],
+  );
+  const users = res.rows as { id: string; full_name: string; email: string; role: string; is_active: number | boolean }[];
+  const team: CoachTeamMember[] = [];
+  for (const u of users) {
+    const progress = await coachProgress(client, tenantId, u.id);
+    const certRes = await client.query(
+      'select count(*) as n from coach_certifications where tenant_id = $1 and user_id = $2',
+      [tenantId, u.id],
+    );
+    const certCount = Number((certRes.rows[0] as { n?: number } | undefined)?.n ?? 0);
+    const weakest = progress.skills
+      .filter((s) => s.avg !== null && s.count > 0)
+      .sort((a, b) => (a.avg ?? 0) - (b.avg ?? 0))[0];
+    team.push({
+      user_id: u.id,
+      full_name: u.full_name,
+      email: u.email,
+      role: u.role,
+      is_active: Boolean(u.is_active),
+      sessions: progress.totals.sessions,
+      avg_score: progress.totals.avg_score,
+      best_score: progress.totals.best_score,
+      last_score: progress.totals.last_score,
+      streak_days: progress.totals.streak_days,
+      readiness: progress.readiness,
+      high_flags_recent: progress.totals.high_flags_recent,
+      weakest_skill: weakest ? (weakest.key as SkillKey) : null,
+      weakest_score: weakest ? weakest.avg : null,
+      certifications: certCount,
+      last_activity: progress.recent[0]?.created_at ?? null,
+      drill: progress.drills[0] ?? null,
+    });
+  }
+  return { team };
+}
+
+/** Manager detail for one team member: skills, readiness, certifications and recent sessions. */
+export async function coachTeamMember(
+  client: Db,
+  tenantId: string,
+  userId: string,
+): Promise<{
+  member: { user_id: string; full_name: string; email: string; role: string; is_active: boolean };
+  progress: Awaited<ReturnType<typeof coachProgress>>;
+  certifications: CoachCertificationStatus[];
+}> {
+  const res = await client.query(
+    'select id, full_name, email, role, is_active from users where id = $1 and tenant_id = $2 limit 1',
+    [userId, tenantId],
+  );
+  const u = res.rows[0] as { id: string; full_name: string; email: string; role: string; is_active: number | boolean } | undefined;
+  if (!u) throw new DomainError('not_found', 404, 'Team member not found.');
+  const progress = await coachProgress(client, tenantId, userId);
+  const certifications = await listCoachCertifications(client, tenantId, userId);
+  return {
+    member: { user_id: u.id, full_name: u.full_name, email: u.email, role: u.role, is_active: Boolean(u.is_active) },
+    progress,
+    certifications,
   };
 }
 

@@ -953,4 +953,144 @@ describe('coach studio: scenario builder, saved scenarios, line coach and plan',
     expect(coachBody!.messages[0].content).toContain('Who is this? I am driving.');
     expect(coachBody!.messages.some((m, i) => i > 0 && m.role === 'assistant')).toBe(false);
   });
+
+  it('awards a skill certification only for a clean passing role-play, once per skill', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  score: 82,
+                  summary: 'Strong call.',
+                  strengths: ['Clear opening'],
+                  improvements: ['Ask more budget questions'],
+                  rubric: [
+                    { key: 'opening', score: 9, note: 'Clear intro.' },
+                    { key: 'discovery', score: 8, note: 'Good questions.' },
+                    { key: 'accuracy', score: 6, note: 'Okay.' },
+                    { key: 'objections', score: 7, note: 'Okay.' },
+                    { key: 'compliance', score: 7, note: 'Okay.' },
+                    { key: 'next_step', score: 6, note: 'Vague time.' },
+                  ],
+                  compliance_flags: [],
+                  missed_opportunities: [],
+                  better_response: '',
+                }),
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const clean = 'Agent: Hi, this is Walter with Aqtively. Can I ask about your family budget?\nProspect: Sure.';
+
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/ai/score',
+      headers: { cookie },
+      payload: { source: 'roleplay', scenario: 'final_expense', transcript: clean },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().certifications_earned).toEqual(['opening', 'discovery']);
+
+    // A second passing call does not award the same skill twice.
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/ai/score',
+      headers: { cookie },
+      payload: { source: 'roleplay', scenario: 'final_expense', transcript: clean },
+    });
+    expect(second.json().certifications_earned).toEqual([]);
+
+    // A pasted transcript never certifies.
+    const pasted = await app.inject({
+      method: 'POST',
+      url: '/api/ai/score',
+      headers: { cookie },
+      payload: { source: 'transcript', transcript: clean },
+    });
+    expect(pasted.json().certifications_earned).toEqual([]);
+
+    // A high compliance flag blocks the badge, even with high skill scores.
+    const flagged = await app.inject({
+      method: 'POST',
+      url: '/api/ai/score',
+      headers: { cookie },
+      payload: { source: 'roleplay', transcript: `${clean}\nAgent: And you are guaranteed approval today.` },
+    });
+    expect(flagged.json().certifications_earned).toEqual([]);
+
+    const list = await app.inject({ method: 'GET', url: '/api/coach/certifications', headers: { cookie } });
+    expect(list.statusCode).toBe(200);
+    const certs = list.json().certifications as { skill: string; certified: boolean; score: number | null; scenario: string; target_skill: number; target_overall: number; best_skill_score: number | null }[];
+    expect(certs).toHaveLength(6);
+    const discovery = certs.find((c) => c.skill === 'discovery')!;
+    expect(discovery).toMatchObject({ certified: true, score: 8, scenario: 'policy_review', target_skill: 8, target_overall: 75, best_skill_score: 8 });
+    expect(certs.find((c) => c.skill === 'accuracy')!.certified).toBe(false);
+    expect((await app.inject({ method: 'GET', url: '/api/coach/certifications' })).statusCode).toBe(401);
+
+    const audit = await db.query("select 1 from audit_events where action = 'coach.certified'");
+    expect(audit.rowCount).toBe(2);
+  });
+
+  it('shows a manager dashboard for owners and admins only, with team stats and member detail', async () => {
+    const userRes = await db.query('select id from users where tenant_id = $1 and email_normalized = $2', [TENANT_A, OWNER_EMAIL]);
+    const ownerId = userRes.rows[0].id as string;
+    const agentEmail = 'agent5@test.local';
+    const agentId = uuid();
+    await db.query(
+      `INSERT INTO users (id, tenant_id, email, email_normalized, password_hash, full_name, role)
+       VALUES ($1, $2, $3, $3, $4, 'Agent Five', 'agent')`,
+      [agentId, TENANT_A, agentEmail, await hashPassword(OWNER_PASSWORD)],
+    );
+    await db.query(
+      `INSERT INTO coach_sessions (id, tenant_id, user_id, source, scenario, difficulty, score, summary, rubric, compliance_flags, created_at)
+       VALUES ($1, $2, $3, 'roleplay', 'cold_call', 'hard', 80, 'Good opening.', $4, '[]', $5)`,
+      [
+        uuid(),
+        TENANT_A,
+        agentId,
+        JSON.stringify([
+          { key: 'opening', score: 9, note: 'Strong intro.' },
+          { key: 'discovery', score: 5, note: 'Too few questions.' },
+        ]),
+        new Date().toISOString(),
+      ],
+    );
+    await db.query(
+      `INSERT INTO coach_certifications (id, tenant_id, user_id, skill, session_id, score, overall, created_at)
+       VALUES ($1, $2, $3, 'opening', $4, 9, 80, $5)`,
+      [uuid(), TENANT_A, agentId, uuid(), new Date().toISOString()],
+    );
+
+    const teamRes = await app.inject({ method: 'GET', url: '/api/coach/team', headers: { cookie } });
+    expect(teamRes.statusCode).toBe(200);
+    const team = teamRes.json().team as { user_id: string; full_name: string; sessions: number; avg_score: number | null; readiness: string; weakest_skill: string | null; certifications: number }[];
+    expect(team).toHaveLength(2);
+    const agentRow = team.find((m) => m.user_id === agentId)!;
+    expect(agentRow).toMatchObject({ full_name: 'Agent Five', sessions: 1, avg_score: 80, readiness: 'ready', weakest_skill: 'discovery', certifications: 1 });
+    const ownerRow = team.find((m) => m.user_id === ownerId)!;
+    expect(ownerRow).toMatchObject({ sessions: 0, certifications: 0 });
+
+    // An agent cannot see the manager dashboard.
+    const agentLogin = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: agentEmail, password: OWNER_PASSWORD } });
+    const raw = agentLogin.headers['set-cookie'];
+    const agentCookie = (Array.isArray(raw) ? raw[0] : String(raw)).split(';')[0];
+    expect((await app.inject({ method: 'GET', url: '/api/coach/team', headers: { cookie: agentCookie } })).statusCode).toBe(403);
+
+    const detail = await app.inject({ method: 'GET', url: `/api/coach/team/${agentId}`, headers: { cookie } });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json().member).toMatchObject({ user_id: agentId, full_name: 'Agent Five', role: 'agent' });
+    expect(detail.json().progress.recent[0]).toMatchObject({ score: 80, scenario: 'cold_call' });
+    expect(detail.json().certifications).toHaveLength(6);
+    expect(detail.json().certifications.find((c: { skill: string }) => c.skill === 'opening').certified).toBe(true);
+    expect((await app.inject({ method: 'GET', url: `/api/coach/team/${uuid()}`, headers: { cookie } })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: '/api/coach/team/not-a-uuid', headers: { cookie } })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: '/api/coach/team' })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'GET', url: '/api/coach/team', headers: { cookie: agentCookie } })).statusCode).toBe(403);
+  });
 });

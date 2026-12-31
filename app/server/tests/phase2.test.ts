@@ -360,7 +360,7 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
       score: 82, summary: 'Good call.', strengths: ['Clear opening'], improvements: ['Ask about budget'],
       rubric: [], compliance_flags: [], missed_opportunities: [], better_response: '',
       next_drill: 'Ask about budget', next_scenario: null, sources: [],
-      model: 'gpt-4o-mini', model_id: 'custom:gpt-4o-mini', session_id: expect.any(String),
+      model: 'gpt-4o-mini', model_id: 'custom:gpt-4o-mini', session_id: expect.any(String), certifications_earned: [],
     });
   });
 

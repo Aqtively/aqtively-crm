@@ -590,6 +590,47 @@ export interface CallScore {
   model?: string;
   model_id?: string;
   session_id?: string | null;
+  certifications_earned?: string[];
+}
+
+export interface CoachCertification {
+  skill: string;
+  certified: boolean;
+  certified_at: string | null;
+  score: number | null;
+  overall: number | null;
+  session_id: string | null;
+  scenario: string;
+  target_skill: number;
+  target_overall: number;
+  best_skill_score: number | null;
+  best_overall: number | null;
+}
+
+export interface CoachTeamMember {
+  user_id: string;
+  full_name: string;
+  email: string;
+  role: string;
+  is_active: boolean;
+  sessions: number;
+  avg_score: number | null;
+  best_score: number | null;
+  last_score: number | null;
+  streak_days: number;
+  readiness: CoachReadiness;
+  high_flags_recent: number;
+  weakest_skill: string | null;
+  weakest_score: number | null;
+  certifications: number;
+  last_activity: string | null;
+  drill: { scenario: string; skill: string; score: number | null } | null;
+}
+
+export interface CoachTeamDetail {
+  member: { user_id: string; full_name: string; email: string; role: string; is_active: boolean };
+  progress: CoachProgress;
+  certifications: CoachCertification[];
 }
 
 export type CoachReadiness = 'ready' | 'developing' | 'not_ready';
@@ -1407,6 +1448,9 @@ export const api = {
     }),
   coachPlanLatest: () => request<{ plan: CoachPlan | null }>('/api/coach/plan'),
   coachSession: (id: string) => request<{ session: CoachSessionDetail }>(`/api/coach/sessions/${id}`),
+  coachCertifications: () => request<{ certifications: CoachCertification[] }>('/api/coach/certifications'),
+  coachTeam: () => request<{ team: CoachTeamMember[] }>('/api/coach/team'),
+  coachTeamMember: (userId: string) => request<CoachTeamDetail>(`/api/coach/team/${userId}`),
   aiCase: (payload: CaseReviewInput) =>
     request<CaseReview>('/api/ai/case', {
       method: 'POST',

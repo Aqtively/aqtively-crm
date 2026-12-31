@@ -5,12 +5,15 @@ import {
   type CallLeadItem,
   type CallScore,
   type CaseReview,
+  type CoachCertification,
   type CoachLineFeedback,
   type CoachPersona,
   type CoachPlan,
   type CoachProgress,
   type CoachScenarioPreset,
   type CoachSessionDetail,
+  type CoachTeamDetail,
+  type CoachTeamMember,
   type KbDocument,
   type KbSource,
   type LiveSuggestion,
@@ -197,6 +200,12 @@ function ScorePanel({
         </div>
       </div>
 
+      {(score.certifications_earned ?? []).length > 0 && (
+        <div className="coach-cert-earned">
+          <b>{t('coach.cert.earned')}:</b> {(score.certifications_earned ?? []).map((s) => skillLabel(s, t)).join(' · ')}
+        </div>
+      )}
+
       {delivery && (
         <>
           <div className="section-title">{t('coach.delivery')}</div>
@@ -311,6 +320,9 @@ function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (sce
   const [planBusy, setPlanBusy] = useState(false);
   const [planError, setPlanError] = useState(false);
 
+  // Skill certifications
+  const [certs, setCerts] = useState<CoachCertification[]>([]);
+
   // Saved call review
   const [session, setSession] = useState<CoachSessionDetail | null>(null);
   const [sessionBusy, setSessionBusy] = useState<string | null>(null);
@@ -326,8 +338,9 @@ function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (sce
     } finally {
       setLoading(false);
     }
-    // The latest saved coaching plan survives a reload or tab switch.
+    // The latest saved coaching plan and skill certifications survive a reload or tab switch.
     api.coachPlanLatest().then((r) => setPlan(r.plan)).catch(() => undefined);
+    api.coachCertifications().then((r) => setCerts(r.certifications)).catch(() => undefined);
   }, []);
 
   async function openSession(id: string) {
@@ -509,6 +522,35 @@ function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (sce
               ))}
             </div>
           )}
+
+          <div className="section-title">{t('coach.cert.title')}</div>
+          <p className="helper" style={{ margin: '0 0 8px' }}>{t('coach.cert.hint', { skill: 8, overall: 75 })}</p>
+          <div className="coach-certs">
+            {certs.map((c) => (
+              <div key={c.skill} className={`coach-cert${c.certified ? ' on' : ''}`}>
+                <div className="coach-cert-head">
+                  <b>{skillLabel(c.skill, t)}</b>
+                  <span className={`badge ${c.certified ? 'good' : 'low'}`}>
+                    {c.certified ? t('coach.cert.badge') : t('coach.cert.notYet')}
+                  </span>
+                </div>
+                {c.certified ? (
+                  <p className="helper" style={{ margin: '4px 0 0' }}>
+                    {t('coach.cert.badge')} · {c.score}/10 · {String(c.certified_at ?? '').slice(0, 10)}
+                  </p>
+                ) : (
+                  <p className="helper" style={{ margin: '4px 0 0' }}>
+                    {t('coach.cert.best')}: {c.best_skill_score !== null ? `${c.best_skill_score}/10` : '—'}
+                  </p>
+                )}
+                {!c.certified && (
+                  <button type="button" className="btn sm" onClick={() => onPractice(c.scenario)}>
+                    {t('coach.cert.start')}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
 
           <div className="section-title">{t('progress.drills')}</div>
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
@@ -1198,11 +1240,182 @@ function KnowledgePanel() {
   );
 }
 
-export function CoachPage() {
+function TeamPanel() {
+  const { t } = useI18n();
+  const [team, setTeam] = useState<CoachTeamMember[] | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
+  const [detail, setDetail] = useState<CoachTeamDetail | null>(null);
+  const [detailBusy, setDetailBusy] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setTeam((await api.coachTeam()).team);
+      setError(false);
+    } catch {
+      setError(true);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function open(userId: string) {
+    if (detailBusy) return;
+    setDetailError(false);
+    setDetailBusy(userId);
+    try {
+      setDetail(await api.coachTeamMember(userId));
+    } catch {
+      setDetailError(true);
+    } finally {
+      setDetailBusy(null);
+    }
+  }
+
+  const readinessClass = (r: CoachTeamMember['readiness']) => (r === 'ready' ? 'good' : r === 'developing' ? 'mid' : 'low');
+  const readinessLabel = (r: CoachTeamMember['readiness']) =>
+    r === 'ready' ? t('progress.ready') : r === 'developing' ? t('progress.developing') : t('progress.notReady');
+
+  if (loading && !team) return <div className="panelpad"><p className="helper">{t('common.loading')}</p></div>;
+  if (!team) return <div className="panelpad"><div className="form-error">{t('coach.team.loadError')}</div></div>;
+
+  const withSessions = team.filter((m) => m.sessions > 0);
+  const avg = withSessions.length > 0
+    ? Math.round(withSessions.reduce((n, m) => n + (m.avg_score ?? 0), 0) / withSessions.length)
+    : null;
+  const totalSessions = team.reduce((n, m) => n + m.sessions, 0);
+  const totalCerts = team.reduce((n, m) => n + m.certifications, 0);
+  const detailReadiness = detail?.progress.readiness ?? 'not_ready';
+
+  return (
+    <div className="panelpad">
+      <div className="coachbar" style={{ marginBottom: 12 }}>
+        <p className="helper" style={{ margin: 0, maxWidth: 560 }}>{t('coach.team.hint')}</p>
+        <button type="button" className="btn sm" onClick={() => void load()} disabled={loading}>
+          {t('progress.refresh')}
+        </button>
+      </div>
+      {error && <div className="form-error" style={{ marginBottom: 10 }}>{t('coach.team.loadError')}</div>}
+
+      <div className="statgrid" style={{ marginBottom: 14 }}>
+        <div className="statbox"><span className="helper">{t('coach.team.members')}</span><b>{team.length}</b></div>
+        <div className="statbox"><span className="helper">{t('coach.team.sessions')}</span><b>{totalSessions}</b></div>
+        <div className="statbox"><span className="helper">{t('coach.team.avg')}</span><b>{avg ?? '—'}</b></div>
+        <div className="statbox"><span className="helper">{t('coach.team.certs')}</span><b>{totalCerts}</b></div>
+      </div>
+
+      {team.length === 0 ? (
+        <p className="helper">{t('coach.team.empty')}</p>
+      ) : (
+        <div className="stack" style={{ gap: 8 }}>
+          {team.map((m) => (
+            <div key={m.user_id} className="coach-team-row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <b>{m.full_name || m.email}</b>
+                  <span className={`badge ${readinessClass(m.readiness)}`}>{readinessLabel(m.readiness)}</span>
+                  <small className="muted">{m.role}</small>
+                </div>
+                <div className="helper" style={{ marginTop: 3 }}>
+                  {t('coach.team.callsCount', { n: m.sessions })} · {t('progress.avg')}: {m.avg_score ?? '—'} · {t('coach.team.certs')}: {m.certifications}
+                  {m.weakest_skill ? ` · ${t('coach.team.weakest')}: ${skillLabel(m.weakest_skill, t)} (${m.weakest_score ?? '—'}/10)` : ''}
+                  {m.last_activity ? ` · ${t('team.lastActivity')}: ${String(m.last_activity).slice(0, 10)}` : ` · ${t('coach.team.never')}`}
+                </div>
+              </div>
+              <button type="button" className="btn sm" onClick={() => void open(m.user_id)} disabled={detailBusy === m.user_id}>
+                {detailBusy === m.user_id ? t('common.loading') : t('coach.team.view')}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {detailError && <div className="form-error" style={{ marginTop: 10 }}>{t('coach.team.detailError')}</div>}
+      {detail && (
+        <div className="coach-replay">
+          <div className="coach-replay-head">
+            <h4>{detail.member.full_name || detail.member.email}</h4>
+            <button type="button" className="btn sm" onClick={() => setDetail(null)}>{t('coach.close')}</button>
+          </div>
+          <div className="helper" style={{ marginBottom: 8 }}>
+            {t('progress.readiness')}: {readinessLabel(detailReadiness)} · {t('coach.team.sessions')}: {detail.progress.totals.sessions} · {t('progress.avg')}: {detail.progress.totals.avg_score ?? '—'}
+          </div>
+
+          <div className="section-title">{t('coach.cert.title')}</div>
+          <div className="coach-certs">
+            {detail.certifications.map((c) => (
+              <div key={c.skill} className={`coach-cert${c.certified ? ' on' : ''}`}>
+                <div className="coach-cert-head">
+                  <b>{skillLabel(c.skill, t)}</b>
+                  <span className={`badge ${c.certified ? 'good' : 'low'}`}>
+                    {c.certified ? t('coach.cert.badge') : t('coach.cert.notYet')}
+                  </span>
+                </div>
+                {c.certified && (
+                  <p className="helper" style={{ margin: '4px 0 0' }}>{c.score}/10 · {String(c.certified_at ?? '').slice(0, 10)}</p>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <div className="section-title">{t('progress.skills')}</div>
+          {detail.progress.skills.every((s) => s.count === 0) ? (
+            <p className="helper">{t('progress.noSkills')}</p>
+          ) : (
+            <div className="stack" style={{ gap: 8 }}>
+              {detail.progress.skills.map((s) => (
+                <div key={s.key}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, fontWeight: 600, marginBottom: 3 }}>
+                    <span>{t(`coach.skill.${s.key}`)}</span>
+                    <span>{s.avg !== null ? `${s.avg}/10` : '—'}</span>
+                  </div>
+                  <div className="skillbar">
+                    <i style={{ width: `${s.avg !== null ? Math.max(0, Math.min(10, s.avg)) * 10 : 0}%`, background: scoreColor((s.avg ?? 0) * 10) }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="section-title">{t('progress.recent')}</div>
+          {detail.progress.recent.length === 0 ? (
+            <p className="helper">{t('coach.team.never')}</p>
+          ) : (
+            <ul className="steps" style={{ listStyle: 'none', paddingLeft: 0 }}>
+              {detail.progress.recent.map((s) => (
+                <li key={s.id} style={{ display: 'flex', gap: 10, alignItems: 'baseline', marginBottom: 6 }}>
+                  <b style={{ color: scoreColor(s.score), minWidth: 30 }}>{s.score}</b>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 13 }}>
+                      {s.scenario && (SCENARIOS as readonly string[]).includes(s.scenario)
+                        ? t(`coach.scenario.${s.scenario}`)
+                        : t('coach.scenario.custom')}
+                    </div>
+                    {s.summary && <div className="helper">{s.summary}</div>}
+                  </div>
+                  <small className="muted">{String(s.created_at).slice(0, 10)}</small>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function CoachPage({ role }: { role: string }) {
   const { t, lang } = useI18n();
+  const isAdmin = role === 'owner' || role === 'admin';
   const langCode: 'en' | 'es' = lang === 'es' ? 'es' : 'en';
   const [status, setStatus] = useState<AiStatus | null>(null);
-  const [tab, setTab] = useState<'roleplay' | 'score' | 'case' | 'progress' | 'study' | 'knowledge'>('roleplay');
+  const [tab, setTab] = useState<'roleplay' | 'score' | 'case' | 'progress' | 'study' | 'knowledge' | 'team'>('roleplay');
   const [modelChoice, setModelChoice] = useState<string>(() => getAiModel() ?? '');
 
   // Studio (role-play)
@@ -1617,6 +1830,7 @@ export function CoachPage() {
               ['score', 'coach.tab.score'],
               ['case', 'coach.tab.case'],
               ['progress', 'coach.tab.progress'],
+              ...(isAdmin ? ([['team', 'coach.tab.team']] as const) : []),
               ['study', 'coach.tab.study'],
               ['knowledge', 'coach.tab.knowledge'],
             ] as const
@@ -2032,6 +2246,7 @@ export function CoachPage() {
 
         {tab === 'case' && <CasePanel modelChoice={modelChoice} />}
         {tab === 'progress' && <ProgressPanel onPractice={practice} modelChoice={modelChoice} langCode={langCode} />}
+        {tab === 'team' && isAdmin && <TeamPanel />}
         {tab === 'study' && <StudyPanel modelChoice={modelChoice} />}
         {tab === 'knowledge' && <KnowledgePanel />}
       </div>
