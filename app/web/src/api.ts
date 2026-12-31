@@ -1262,6 +1262,14 @@ export interface JdiSendResult {
   skipped: { lead_id: string; name?: string; reason: string }[];
 }
 
+export interface PushSettings {
+  public_key: string;
+  enabled: boolean;
+  new_leads: boolean;
+  new_messages: boolean;
+  subscriptions: number;
+}
+
 export const api = {
   me: () => request<{ user: SessionUser }>('/api/auth/me'),
   login: (email: string, password: string) =>
@@ -1280,6 +1288,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ current_password, new_password }),
     }),
+  pushSettings: () => request<PushSettings>('/api/push/settings'),
+  pushSubscribe: (payload: { endpoint: string; keys: { p256dh: string; auth: string } }) =>
+    request<PushSettings>('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  pushUnsubscribe: (endpoint: string) =>
+    request<PushSettings>('/api/push/unsubscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
+    }),
+  updatePushPreferences: (payload: { enabled?: boolean; new_leads?: boolean; new_messages?: boolean }) =>
+    request<PushSettings>('/api/push/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  pushTest: () => request<{ sent: number; failed: number }>('/api/push/test', { method: 'POST' }),
   meta: () => request<MetaResponse>('/api/meta'),
   leads: (params: { tab?: string; q?: string; sort?: string; language?: string } = {}) => {
     const qs = new URLSearchParams();

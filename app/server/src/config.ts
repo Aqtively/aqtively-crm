@@ -46,6 +46,8 @@ export const config = {
   ownerPassword: process.env.OWNER_PASSWORD ?? '',
   ownerName: process.env.OWNER_NAME ?? 'Owner',
   demoIngestKey: process.env.DEMO_INGEST_KEY ?? '',
+  // Contact for web push (VAPID). Must be a mailto: or https: address.
+  vapidSubject: process.env.VAPID_SUBJECT?.trim() || 'mailto:admin@aqtively.com',
   webDist: path.join(APP_ROOT, 'web', 'dist'),
   migrationsDir: path.join(APP_ROOT, 'server', 'migrations'),
 };

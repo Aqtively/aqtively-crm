@@ -3,6 +3,7 @@ import type { Db } from './db.js';
 import { DomainError } from './errors.js';
 import { normalizeEmail, normalizePhone, isEmail } from './normalize.js';
 import { createLead } from './leads.js';
+import { enqueueNewMessagePush } from './push.js';
 import type { ChatStartInput } from './schemas.js';
 
 const uuid = () => crypto.randomUUID();
@@ -152,6 +153,17 @@ async function addMessage(
     "update conversations set last_message_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') where id = $1 and tenant_id = $2",
     [m.conversationId, tenantId],
   );
+  if (m.direction === 'inbound') {
+    // Queue a phone alert for users who turned on new-message notifications.
+    try {
+      await enqueueNewMessagePush(client, tenantId, {
+        name: m.senderName ?? null,
+        preview: m.body.length > 140 ? m.body.slice(0, 140) + '…' : m.body,
+      });
+    } catch {
+      // Push alerts are best effort; the message must still be saved.
+    }
+  }
   if (m.leadId && m.personId) {
     const body = m.direction === 'inbound' ? (m.body.length > 500 ? m.body.slice(0, 500) + '…' : m.body) : `You: ${m.body.length > 480 ? m.body.slice(0, 480) + '…' : m.body}`;
     await client.query(

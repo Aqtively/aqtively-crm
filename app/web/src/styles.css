@@ -830,3 +830,15 @@ body:has(.dialbar) .queuebar{bottom:140px}
 .jdi-st-paused{background:#fff4e0;color:#8a4a00}
 .jdi-st-partial{background:#fff4e0;color:#8a4a00}
 .jdi-st-failed,.jdi-st-stopped,.jdi-st-canceled{background:#fde8e8;color:#a61b1b}
+
+/* Web push notifications */
+.pushbox{max-width:620px}
+.pushstate{display:flex;align-items:center;gap:9px;font-size:13.5px}
+.pushdot{width:9px;height:9px;border-radius:50%;background:#c3c9d6;flex:none}
+.pushdot.on{background:#18a05a;box-shadow:0 0 0 3px rgba(24,160,90,.18)}
+.pushopts{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2, #f7f9fc)}
+.pushcheck{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}
+.pushcheck input{width:16px;height:16px;margin:0;accent-color:var(--accent, #f0a020)}
+.pushactions{display:flex;gap:8px;flex-wrap:wrap}
+.pushconfirm{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:var(--surface-2, #f7f9fc);display:flex;flex-direction:column;gap:6px}
+.pushconfirm p{margin:0}

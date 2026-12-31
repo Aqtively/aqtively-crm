@@ -11,6 +11,7 @@ import { callWindowForState, STATE_TIMEZONE_RANK } from './callWindow.js';
 import { STAGES } from './constants.js';
 import { cancelAppointmentAlerts } from './appointments.js';
 import { triggerJdiNewLead, triggerJdiStageChange } from './jdi.js';
+import { enqueueNewLeadPush } from './push.js';
 
 const uuid = () => crypto.randomUUID();
 
@@ -374,6 +375,13 @@ export async function createLead(
        on conflict (tenant_id, idempotency_key) do nothing`,
       [uuid(), tenantId, idempotencyKey, leadId],
     );
+  }
+
+  // Queue a phone alert for users who turned on new-lead notifications.
+  try {
+    await enqueueNewLeadPush(client, tenantId, { id: leadId, name: fullName, source: source.label });
+  } catch {
+    // Push alerts are best effort; the lead must still be created.
   }
 
   try {

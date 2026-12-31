@@ -782,3 +782,26 @@ export const calendarEventUpdateSchema = z.object({
   notes: optionalText(1000),
 });
 export type CalendarEventUpdateInput = z.infer<typeof calendarEventUpdateSchema>;
+
+// ---------- Web push notifications ----------
+export const pushSubscribeSchema = z.object({
+  endpoint: z.string().trim().min(10).max(2000),
+  keys: z.object({
+    p256dh: z.string().trim().min(16).max(200),
+    auth: z.string().trim().min(8).max(100),
+  }),
+});
+export type PushSubscribeInput = z.infer<typeof pushSubscribeSchema>;
+
+export const pushUnsubscribeSchema = z.object({
+  endpoint: z.string().trim().min(10).max(2000),
+});
+
+export const pushPreferencesSchema = z.object({
+  enabled: z.boolean().optional(),
+  new_leads: z.boolean().optional(),
+  new_messages: z.boolean().optional(),
+}).refine((v) => v.enabled !== undefined || v.new_leads !== undefined || v.new_messages !== undefined, {
+  message: 'validation_error',
+});
+export type PushPreferencesInput = z.infer<typeof pushPreferencesSchema>;

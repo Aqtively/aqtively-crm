@@ -62,12 +62,21 @@ import {
 } from './dialer.js';
 import { updateLeadContact } from './contacts.js';
 import {
+  flushPushOutbox, getPushSettings, removePushSubscription, savePushSubscription, sendTestPush, updatePushPreferences,
+} from './push.js';
+import { pushSubscribeSchema, pushUnsubscribeSchema, pushPreferencesSchema } from './schemas.js';
+import {
   addEmailMailbox, cancelEmailCampaign, claimEmailJob, completeEmailJob, createEmailCampaign, deleteEmailMailbox,
   emailWorkerAuthorized, getEmailOverview, getEmailSettings, listEmailCampaigns, listEmailMailboxes, recordEmailEvent,
   sendLeadEmail, unsubscribeByToken, updateEmailMailbox, updateEmailSettings,
 } from './email.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Deliver queued phone alerts soon after a lead or message arrives. Never blocks the request.
+function kickPushOutbox(): void {
+  void flushPushOutbox().catch(() => {});
+}
 
 // Simple in-memory login throttle. Good enough for one server and one owner.
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
@@ -453,6 +462,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     });
 
     if (result.authError) return reply.code(401).send({ error: 'invalid_api_key' });
+    if (result.created) kickPushOutbox();
     return reply.code(result.idempotent ? 200 : 201).send({
       lead_id: result.leadId,
       person_id: result.personId,
@@ -485,6 +495,7 @@ export async function buildApp(): Promise<FastifyInstance> {
         return { ...r, authError: false as const };
       });
       if (result.authError) return reply.code(401).send({ error: 'invalid_api_key' });
+      if (result.leadCreated) kickPushOutbox();
       return reply.code(result.idempotent ? 200 : 201).send({
         booking_id: result.bookingId,
         lead_id: result.leadId,
@@ -530,6 +541,7 @@ export async function buildApp(): Promise<FastifyInstance> {
           userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
         }),
       );
+      kickPushOutbox();
       return reply.code(201).send({ conversation_id: result.conversationId, token: result.token });
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -559,6 +571,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
       const message = await withTenant(config.tenantId, (c) => visitorSend(c, config.tenantId, token, parsed.data.body));
+      kickPushOutbox();
       return reply.code(201).send({ message });
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -674,6 +687,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
       const result = await withTenant(config.tenantId, (c) => ingestVoiceEvent(c, config.tenantId, parsed.data, { ip: req.ip }));
+      kickPushOutbox();
       return reply.code(result.duplicate ? 200 : 201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -1709,6 +1723,7 @@ export async function buildApp(): Promise<FastifyInstance> {
           userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
         }),
       );
+      kickPushOutbox();
       return reply.code(201).send({
         lead_id: result.leadId,
         person_id: result.personId,
@@ -2232,6 +2247,61 @@ export async function buildApp(): Promise<FastifyInstance> {
     return withTenant(config.tenantId, (c) => getDashboard(c, config.tenantId));
   });
 
+  // ---------- Web push notifications (phone alerts for new leads and new messages) ----------
+  app.get('/api/push/settings', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => getPushSettings(c, config.tenantId, user.id));
+  });
+
+  app.post('/api/push/subscribe', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = pushSubscribeSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      const settings = await withTenant(config.tenantId, (c) =>
+        savePushSubscription(c, config.tenantId, user.id, parsed.data, typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null),
+      );
+      return reply.code(201).send(settings);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/push/unsubscribe', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = pushUnsubscribeSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    return withTenant(config.tenantId, (c) => removePushSubscription(c, config.tenantId, user.id, parsed.data.endpoint));
+  });
+
+  app.patch('/api/push/preferences', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = pushPreferencesSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => updatePushPreferences(c, config.tenantId, user.id, parsed.data));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/push/test', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    try {
+      return await withTenant(config.tenantId, (c) => sendTestPush(c, config.tenantId, user.id));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
   // ---------- static frontend ----------
   const indexFile = path.join(config.webDist, 'index.html');
   if (fs.existsSync(config.webDist)) {
@@ -2271,8 +2341,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     return reply.code(500).send({ error: 'server_error' });
   });
 
-  // Process due appointment reminders in the background while the server is awake.
+  // Process due appointment reminders and queued phone alerts in the background while the server is awake.
   let alertTimer: NodeJS.Timeout | null = null;
+  let pushTimer: NodeJS.Timeout | null = null;
   app.addHook('onReady', async () => {
     alertTimer = setInterval(() => {
       withTenant(config.tenantId, async (c) => {
@@ -2287,9 +2358,14 @@ export async function buildApp(): Promise<FastifyInstance> {
       void processCloudMediaJobs().catch(() => {});
     }, 60_000);
     alertTimer.unref?.();
+    pushTimer = setInterval(() => {
+      void flushPushOutbox().catch(() => {});
+    }, 15_000);
+    pushTimer.unref?.();
   });
   app.addHook('onClose', async () => {
     if (alertTimer) clearInterval(alertTimer);
+    if (pushTimer) clearInterval(pushTimer);
   });
 
   return app;
