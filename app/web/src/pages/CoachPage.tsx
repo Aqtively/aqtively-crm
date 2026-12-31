@@ -1410,12 +1410,37 @@ function TeamPanel() {
   );
 }
 
-export function CoachPage({ role }: { role: string }) {
+const COACH_TABS = ['roleplay', 'score', 'case', 'progress', 'study', 'knowledge', 'team'] as const;
+type CoachTab = (typeof COACH_TABS)[number];
+
+export function CoachPage({
+  role,
+  initialTab,
+  onTabChange,
+}: {
+  role: string;
+  initialTab?: string | null;
+  onTabChange?: (tab: string) => void;
+}) {
   const { t, lang } = useI18n();
   const isAdmin = role === 'owner' || role === 'admin';
   const langCode: 'en' | 'es' = lang === 'es' ? 'es' : 'en';
   const [status, setStatus] = useState<AiStatus | null>(null);
-  const [tab, setTab] = useState<'roleplay' | 'score' | 'case' | 'progress' | 'study' | 'knowledge' | 'team'>('roleplay');
+  const [tab, setTab] = useState<CoachTab>(() =>
+    initialTab && (COACH_TABS as readonly string[]).includes(initialTab) ? (initialTab as CoachTab) : 'roleplay',
+  );
+
+  function changeTab(next: CoachTab) {
+    setTab(next);
+    onTabChange?.(next);
+  }
+
+  // Deep link: #/coach?tab=team opens that tab (the team tab needs an admin role).
+  useEffect(() => {
+    if (!initialTab || !(COACH_TABS as readonly string[]).includes(initialTab)) return;
+    if (initialTab === 'team' && !isAdmin) return;
+    setTab(initialTab as CoachTab);
+  }, [initialTab, isAdmin]);
   const [modelChoice, setModelChoice] = useState<string>(() => getAiModel() ?? '');
 
   // Studio (role-play)
@@ -1664,7 +1689,7 @@ export function CoachPage({ role }: { role: string }) {
     setScenario(next as Scenario);
     setPersona(null);
     reset();
-    setTab('roleplay');
+    changeTab('roleplay');
   }
 
   async function buildScenario() {
@@ -1744,7 +1769,7 @@ export function CoachPage({ role }: { role: string }) {
     setSaveName(p.name);
     setPresetNotice(null);
     reset();
-    setTab('roleplay');
+    changeTab('roleplay');
   }
 
   async function scoreTranscript(e: FormEvent) {
@@ -1841,7 +1866,7 @@ export function CoachPage({ role }: { role: string }) {
               role="tab"
               aria-selected={tab === key}
               className={`tab${tab === key ? ' on' : ''}`}
-              onClick={() => setTab(key)}
+              onClick={() => changeTab(key)}
             >
               {t(label)}
             </button>

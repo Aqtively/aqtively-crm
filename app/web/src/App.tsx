@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, ApiError, type AppointmentAlertPopup, type SessionUser } from './api';
 import { useBranding } from './branding';
 import { LanguageSwitch, useI18n } from './i18nContext';
@@ -20,6 +20,11 @@ import { JdiPage } from './pages/JdiPage';
 import { EmailPage } from './pages/EmailPage';
 import { DialRetryBar } from './components/DialRetryBar';
 import { BridgeCallBar } from './components/BridgeCallBar';
+import { Icon, type IconName } from './components/Icon';
+import { EmptyState } from './components/EmptyState';
+import { CommandPalette } from './components/CommandPalette';
+import { NAV_GROUPS, SETTINGS_ITEM, type NavItem, type View } from './nav';
+import { navigateTo, paramsToRecord, parseRoute, replaceTo, type Route } from './router';
 
 /** Shows due appointment alert popups on screen until the user clicks OK. */
 function AppointmentAlertHost() {
@@ -87,36 +92,9 @@ function AppointmentAlertHost() {
   );
 }
 
-type View = 'leads' | 'bookings' | 'pipeline' | 'dashboard' | 'inbox' | 'calls' | 'live' | 'voice' | 'dialer' | 'jdi' | 'email' | 'assistant' | 'coach' | 'media' | 'reports' | 'settings' | 'soon';
-
-type NavItem = { id: string; view: View; key: string; ic: string; later?: boolean };
-
-// One flat menu. Every subject can be dragged to a new position; the order is saved in this browser.
-const NAV_ITEMS: NavItem[] = [
-  { id: 'leads', view: 'leads', key: 'nav.leads', ic: '◆' },
-  { id: 'bookings', view: 'bookings', key: 'nav.bookings', ic: '◷' },
-  { id: 'pipeline', view: 'pipeline', key: 'nav.pipeline', ic: '▤' },
-  { id: 'dashboard', view: 'dashboard', key: 'nav.dashboard', ic: '▲' },
-  { id: 'inbox', view: 'inbox', key: 'nav.inbox', ic: '☎' },
-  { id: 'calls', view: 'calls', key: 'nav.calls', ic: '✆' },
-  { id: 'live', view: 'live', key: 'nav.live', ic: '◉' },
-  { id: 'voice', view: 'voice', key: 'nav.voice', ic: '☏' },
-  { id: 'dialer', view: 'dialer', key: 'nav.dialer', ic: '⇶' },
-  { id: 'jdi', view: 'jdi', key: 'nav.jdi', ic: '☏' },
-  { id: 'email', view: 'email', key: 'nav.email', ic: '✉' },
-  { id: 'assistant', view: 'assistant', key: 'nav.assistant', ic: '✦' },
-  { id: 'coach', view: 'coach', key: 'nav.coach', ic: '◎' },
-  { id: 'media', view: 'media', key: 'nav.media', ic: '▶' },
-  { id: 'reports', view: 'reports', key: 'nav.reports', ic: '▦' },
-  { id: 'applications', view: 'soon', key: 'nav.applications', ic: '▢', later: true },
-  { id: 'policies', view: 'soon', key: 'nav.policies', ic: '★', later: true },
-  { id: 'commissions', view: 'soon', key: 'nav.commissions', ic: '⚑', later: true },
-  { id: 'settings', view: 'settings', key: 'nav.settings', ic: '⚙' },
-];
-
-const NAV_ORDER_KEY = 'aqtively_nav_order';
 const SIDE_KEY = 'aqtively_side_open';
 const DIM_KEY = 'aqtively_dim';
+const LATER_ICON: Record<string, IconName> = { applications: 'file', policies: 'shield', commissions: 'dollar' };
 
 function loadDim(): boolean {
   try {
@@ -130,20 +108,6 @@ function loadDim(): boolean {
 
 function applyDim(on: boolean): void {
   document.documentElement.classList.toggle('dim', on);
-}
-
-function loadOrder(): string[] {
-  const known = NAV_ITEMS.map((i) => i.id);
-  try {
-    const saved: unknown = JSON.parse(localStorage.getItem(NAV_ORDER_KEY) ?? '[]');
-    if (Array.isArray(saved)) {
-      const kept = saved.filter((id): id is string => typeof id === 'string' && known.includes(id));
-      return [...kept, ...known.filter((id) => !kept.includes(id))];
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return known;
 }
 
 function loadSideOpen(): boolean {
@@ -234,12 +198,13 @@ function LoginPage({ onLogin, dim, onToggleDim }: { onLogin: (user: SessionUser)
         <div className="login-top" style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, alignItems: 'center' }}>
           <button
             type="button"
-            className="btn sm"
+            className="btn sm iconbtn"
             onClick={onToggleDim}
             aria-pressed={dim}
             title={t(dim ? 'top.bright' : 'top.dim')}
+            aria-label={t(dim ? 'top.bright' : 'top.dim')}
           >
-            ◐
+            <Icon name={dim ? 'sun' : 'moon'} size={15} />
           </button>
           <LanguageSwitch />
         </div>
@@ -281,24 +246,35 @@ function LoginPage({ onLogin, dim, onToggleDim }: { onLogin: (user: SessionUser)
   );
 }
 
-function SoonPage({ onBack }: { onBack: () => void }) {
+function SoonPage({ feature, onBack }: { feature: string; onBack: () => void }) {
   const { t } = useI18n();
+  const icon = LATER_ICON[feature] ?? 'sparkles';
+  const label = t(`nav.${feature}`);
+  const title = label === `nav.${feature}` ? t('soon.title') : label;
   return (
     <>
       <div className="pagehead">
         <div>
-          <h1>{t('soon.title')}</h1>
+          <h1>{title}</h1>
           <p>{t('leads.laterTitle')}</p>
         </div>
         <div className="head-actions">
-          <button className="btn" type="button" onClick={onBack}>← {t('soon.back')}</button>
+          <button className="btn" type="button" onClick={onBack}>
+            <Icon name="arrowLeft" size={15} /> {t('soon.back')}
+          </button>
         </div>
       </div>
-      <div className="panel panelpad" style={{ maxWidth: 760 }}>
-        <p style={{ margin: '0 0 8px' }}>{t('soon.inbox')}</p>
-        <p style={{ margin: '0 0 8px' }}>{t('soon.apps')}</p>
-        <p style={{ margin: '0 0 8px' }}>{t('soon.coach')}</p>
-        <p style={{ margin: 0 }}>{t('soon.reports')}</p>
+      <div className="panel">
+        <EmptyState
+          icon={icon}
+          title={title}
+          body={t('soon.apps')}
+          actions={
+            <button className="btn primary" type="button" onClick={onBack}>
+              {t('soon.back')}
+            </button>
+          }
+        />
       </div>
     </>
   );
@@ -306,12 +282,18 @@ function SoonPage({ onBack }: { onBack: () => void }) {
 
 function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogout: () => void; dim: boolean; onToggleDim: () => void }) {
   const { t, lang } = useI18n();
-  const [view, setView] = useState<View>('leads');
-  const [query, setQuery] = useState('');
+  const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash));
   const [sideOpen, setSideOpen] = useState(loadSideOpen);
-  const [order, setOrder] = useState<string[]>(loadOrder);
-  const [dragId, setDragId] = useState<string | null>(null);
-  const [overId, setOverId] = useState<string | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [alertCount, setAlertCount] = useState(0);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const { view, params } = route;
+  const query = view === 'leads' ? params.get('q') ?? '' : '';
+  const openLeadId = view === 'leads' ? params.get('lead') : null;
+  const autoNew = view === 'leads' && params.get('new') === '1';
+  const autoImport = view === 'leads' && params.get('import') === '1';
 
   function saveSideOpen(open: boolean) {
     try {
@@ -327,41 +309,134 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
     saveSideOpen(next);
   }
 
-  function moveItem(id: string, targetId: string) {
-    setOrder((prev) => {
-      const from = prev.indexOf(id);
-      const to = prev.indexOf(targetId);
-      if (from < 0 || to < 0 || from === to) return prev;
-      const next = [...prev];
-      next.splice(from, 1);
-      next.splice(to, 0, id);
-      try {
-        localStorage.setItem(NAV_ORDER_KEY, JSON.stringify(next));
-      } catch {
-        // ignore storage errors
-      }
-      return next;
-    });
-  }
-
-  function pickView(next: View) {
-    setView(next);
-    if (window.innerWidth <= 900 && sideOpen) {
+  function go(next: View, nextParams?: Record<string, string>) {
+    navigateTo(next, nextParams);
+    if (window.innerWidth <= 900) {
       setSideOpen(false);
       saveSideOpen(false);
     }
+    setPaletteOpen(false);
+    setUserMenuOpen(false);
   }
 
-  const byId = new Map(NAV_ITEMS.map((i) => [i.id, i]));
-  const orderedItems = order.map((id) => byId.get(id)).filter((i): i is NavItem => Boolean(i));
+  function replaceCurrentParams(sp: URLSearchParams) {
+    replaceTo(view, paramsToRecord(sp));
+  }
+
+  // Deep link for a lead: keep the URL in sync without creating extra Back steps.
+  function setLeadParam(id: string | null) {
+    const sp = new URLSearchParams(params);
+    if (id) sp.set('lead', id);
+    else sp.delete('lead');
+    sp.delete('new');
+    sp.delete('import');
+    replaceCurrentParams(sp);
+  }
+
+  function clearParam(key: string) {
+    const sp = new URLSearchParams(params);
+    sp.delete(key);
+    replaceCurrentParams(sp);
+  }
+
+  function coachTabChange(tab: string) {
+    const sp = new URLSearchParams(params);
+    if (tab === 'roleplay') sp.delete('tab');
+    else sp.set('tab', tab);
+    replaceCurrentParams(sp);
+  }
+
+  // URL routing: hash changes from links, Back/Forward and deep links.
+  useEffect(() => {
+    const onHash = () => setRoute(parseRoute(window.location.hash));
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   // Keep the owner's saved language in sync with the account.
   useEffect(() => {
     api.setLocale(lang).catch(() => {});
   }, [lang]);
 
+  // Cmd/Ctrl+K opens the search palette.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Close the avatar menu on an outside click or Escape.
+  useEffect(() => {
+    if (!userMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setUserMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setUserMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [userMenuOpen]);
+
+  // Due appointment alerts for the bell badge.
+  useEffect(() => {
+    let cancel = false;
+    const load = () => {
+      api
+        .appointmentAlerts()
+        .then((r) => {
+          if (!cancel) setAlertCount(r.popups.length);
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = window.setInterval(load, 30000);
+    window.addEventListener('aqtively:alerts', load);
+    window.addEventListener('focus', load);
+    return () => {
+      cancel = true;
+      window.clearInterval(timer);
+      window.removeEventListener('aqtively:alerts', load);
+      window.removeEventListener('focus', load);
+    };
+  }, []);
+
+  const isActive = (item: NavItem) =>
+    item.later ? view === 'soon' && params.get('feature') === item.id : view === item.view;
+
+  const renderNavItem = (item: NavItem) => {
+    const active = isActive(item);
+    return (
+      <button
+        key={item.id}
+        type="button"
+        className={`navbtn${active ? ' on' : ''}`}
+        aria-current={active ? 'page' : undefined}
+        onClick={() => go(item.view, item.later ? { feature: item.id } : undefined)}
+      >
+        <span className="navico">
+          <Icon name={item.icon} size={17} />
+        </span>
+        <span className="navtxt">{t(item.key)}</span>
+        {item.later && <span className="pill soft">{t('nav.later')}</span>}
+      </button>
+    );
+  };
+
   return (
     <div className={`app${sideOpen ? '' : ' side-closed'}`}>
+      {sideOpen && (
+        <button type="button" className="side-scrim" aria-label={t('top.toggleSide')} onClick={toggleSide} />
+      )}
       <aside className="side">
         <div className="side-head">
           <BrandMark />
@@ -372,130 +447,150 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
             aria-label={t('top.toggleSide')}
             title={t('top.toggleSide')}
           >
-            ✕
+            <Icon name="x" size={15} />
           </button>
         </div>
-        {orderedItems.map((item) => {
-          const active = item.later ? view === 'soon' : view === item.view;
-          return (
-            <div
-              key={item.id}
-              className={`navitem${dragId === item.id ? ' dragging' : ''}${overId === item.id && dragId !== item.id ? ' dragover' : ''}`}
-              draggable
-              onDragStart={(e) => {
-                setDragId(item.id);
-                e.dataTransfer.effectAllowed = 'move';
-                try {
-                  e.dataTransfer.setData('text/plain', item.id);
-                } catch {
-                  // ignore
-                }
-              }}
-              onDragOver={(e) => {
-                e.preventDefault();
-                e.dataTransfer.dropEffect = 'move';
-                if (dragId && overId !== item.id) setOverId(item.id);
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                const id = dragId || e.dataTransfer.getData('text/plain');
-                if (id && id !== item.id) moveItem(id, item.id);
-                setDragId(null);
-                setOverId(null);
-              }}
-              onDragEnd={() => {
-                setDragId(null);
-                setOverId(null);
-              }}
-            >
-              <button
-                type="button"
-                className={`navbtn${active ? ' on' : ''}`}
-                onClick={() => pickView(item.view)}
-                title={t('nav.dragHint')}
-              >
-                <span className="grip" aria-hidden="true">⋮⋮</span>
-                <span className="ic">{item.ic}</span>
-                {t(item.key)}
-                {item.later && <span className="pill soft">{t('nav.later')}</span>}
-              </button>
+        <nav className="sidenav" aria-label={t('top.menu')}>
+          {NAV_GROUPS.map((group) => (
+            <div className="navgroup" key={group.key}>
+              <div className="navlabel">{t(group.key)}</div>
+              {group.items.map(renderNavItem)}
             </div>
-          );
-        })}
-        <div className="sidefoot">{t('nav.footer')}</div>
+          ))}
+          <div className="navgroup navgroup-end">{renderNavItem(SETTINGS_ITEM)}</div>
+        </nav>
+        <div className="sidefoot">
+          <div className="sidefoot-user">
+            <span className="avatar sm">{initials(user.full_name)}</span>
+            <span className="sidefoot-who">
+              <b>{user.full_name}</b>
+              <small>{user.role}</small>
+            </span>
+          </div>
+          <span className="sidefoot-note">{t('nav.footer')}</span>
+        </div>
       </aside>
 
       <div className="main">
-        <div className="top">
+        <header className="top">
           <button
             type="button"
-            className="btn sm side-toggle"
+            className="btn sm iconbtn side-toggle"
             onClick={toggleSide}
             aria-label={t('top.toggleSide')}
             aria-expanded={sideOpen}
             title={t('top.toggleSide')}
           >
-            ☰
+            <Icon name="menu" size={17} />
           </button>
-          <div className="search">
-            <span>⌕</span>
-            <input
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
-                if (view !== 'leads') setView('leads');
-              }}
-              onFocus={() => {
-                if (view !== 'leads') setView('leads');
-              }}
-              placeholder={t('top.search')}
-              aria-label={t('top.search')}
-            />
-          </div>
+          <button type="button" className="topsearch" onClick={() => setPaletteOpen(true)} aria-label={t('palette.title')}>
+            <Icon name="search" size={16} />
+            <span>{t('top.search')}</span>
+            <kbd>⌘K</kbd>
+          </button>
           <div className="spacer" />
           <button
             type="button"
-            className="btn sm"
+            className="btn sm iconbtn topbell"
+            onClick={() => go('bookings')}
+            aria-label={t('top.alerts')}
+            title={t('top.alerts')}
+          >
+            <Icon name="bell" size={16} />
+            {alertCount > 0 && <span className="bellcount">{alertCount}</span>}
+          </button>
+          <button
+            type="button"
+            className="btn sm iconbtn themebtn"
             onClick={onToggleDim}
             aria-pressed={dim}
             title={t(dim ? 'top.bright' : 'top.dim')}
+            aria-label={t('top.theme')}
           >
-            ◐
+            <Icon name={dim ? 'sun' : 'moon'} size={16} />
+            <span className="btnlabel">{t(dim ? 'top.bright' : 'top.dim')}</span>
           </button>
           <LanguageSwitch />
-          <button
-            type="button"
-            className="btn sm"
-            onClick={onLogout}
-            title={t('top.logout')}
-          >
-            {t('top.logout')}
-          </button>
-          <div className="avatar" title={user.full_name}>{initials(user.full_name)}</div>
-        </div>
+          <div className="usermenu" ref={menuRef}>
+            <button
+              type="button"
+              className="usermenu-btn"
+              onClick={() => setUserMenuOpen((o) => !o)}
+              aria-haspopup="menu"
+              aria-expanded={userMenuOpen}
+              aria-label={t('top.account')}
+            >
+              <span className="avatar">{initials(user.full_name)}</span>
+              <span className="usermenu-name">
+                <b>{user.full_name}</b>
+                <small>{user.role}</small>
+              </span>
+              <Icon name="chevronDown" size={14} />
+            </button>
+            {userMenuOpen && (
+              <div className="usermenu-pop" role="menu">
+                <div className="usermenu-head">
+                  <b>{user.full_name}</b>
+                  <small>{user.email}</small>
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="usermenu-item"
+                  onClick={() => {
+                    setUserMenuOpen(false);
+                    go('settings');
+                  }}
+                >
+                  <Icon name="settings" size={16} />
+                  {t('nav.settings')}
+                </button>
+                <div className="usermenu-sep" />
+                <button type="button" role="menuitem" className="usermenu-item danger" onClick={onLogout}>
+                  <Icon name="logout" size={16} />
+                  {t('top.logout')}
+                </button>
+              </div>
+            )}
+          </div>
+        </header>
 
         <div className="view">
-          {view === 'leads' && <LeadsPage query={query} role={user.role} canDeleteLeads={Boolean(user.can_delete_leads)} />}
+          {view === 'leads' && (
+            <LeadsPage
+              query={query}
+              role={user.role}
+              canDeleteLeads={Boolean(user.can_delete_leads)}
+              openLeadId={openLeadId}
+              autoNew={autoNew}
+              autoImport={autoImport}
+              onOpenLead={setLeadParam}
+              onClearParam={clearParam}
+            />
+          )}
           {view === 'bookings' && <BookingsPage />}
-          {view === 'pipeline' && <PipelinePage />}
-          {view === 'dashboard' && <DashboardPage />}
+          {view === 'pipeline' && <PipelinePage go={go} />}
+          {view === 'dashboard' && <DashboardPage user={user} go={go} />}
           {view === 'inbox' && <InboxPage />}
           {view === 'calls' && <CallsPage />}
           {view === 'live' && <LiveCallPage />}
-          {view === 'voice' && <VoiceCallsPage onOpenBookings={() => setView('bookings')} />}
+          {view === 'voice' && <VoiceCallsPage onOpenBookings={() => go('bookings')} />}
           {view === 'dialer' && <DialerPage />}
           {view === 'jdi' && <JdiPage role={user.role} />}
           {view === 'email' && <EmailPage />}
           {view === 'assistant' && <AssistantPage />}
-          {view === 'coach' && <CoachPage role={user.role} />}
+          {view === 'coach' && (
+            <CoachPage role={user.role} initialTab={params.get('tab')} onTabChange={coachTabChange} />
+          )}
           {view === 'media' && <MediaStudioPage />}
           {view === 'reports' && <ReportsPage />}
           {view === 'settings' && <SettingsPage role={user.role} />}
-          {view === 'soon' && <SoonPage onBack={() => setView('leads')} />}
+          {view === 'soon' && <SoonPage feature={params.get('feature') ?? 'applications'} onBack={() => go('leads')} />}
         </div>
         <DialRetryBar />
         <BridgeCallBar />
         <AppointmentAlertHost />
+        <CommandPalette open={paletteOpen} role={user.role} onClose={() => setPaletteOpen(false)} go={go} />
       </div>
     </div>
   );

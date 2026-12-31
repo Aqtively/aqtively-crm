@@ -12,6 +12,8 @@ import {
 import { useI18n } from '../i18nContext';
 import { NewLeadModal } from '../components/NewLeadModal';
 import { ImportLeadsModal } from '../components/ImportLeadsModal';
+import { EmptyState } from '../components/EmptyState';
+import { Icon } from '../components/Icon';
 import { MessageComposerModal } from '../components/MessageComposerModal';
 import { JdiSendModal } from '../components/JdiSendModal';
 import { CarrierMatchApp } from '../components/CarrierMatchApp';
@@ -83,7 +85,25 @@ function useDateFmt() {
   };
 }
 
-export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role: string; canDeleteLeads?: boolean }) {
+export function LeadsPage({
+  query,
+  role,
+  canDeleteLeads,
+  openLeadId,
+  autoNew,
+  autoImport,
+  onOpenLead,
+  onClearParam,
+}: {
+  query: string;
+  role: string;
+  canDeleteLeads?: boolean;
+  openLeadId?: string | null;
+  autoNew?: boolean;
+  autoImport?: boolean;
+  onOpenLead?: (id: string | null) => void;
+  onClearParam?: (key: string) => void;
+}) {
   const { t } = useI18n();
   const { fmtDate, fmtTime } = useDateFmt();
   const canDelete = role === 'owner' || role === 'admin' || Boolean(canDeleteLeads);
@@ -93,6 +113,10 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   const [error, setError] = useState(false);
   const [tab, setTab] = useState<string>('all');
   const [openId, setOpenId] = useState<string | null>(null);
+  const openLead = (id: string | null) => {
+    setOpenId(id);
+    onOpenLead?.(id);
+  };
   const [dash, setDash] = useState<DashboardResponse | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [modalOpen, setModalOpen] = useState(false);
@@ -120,6 +144,26 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
   useEffect(() => {
     if (query.trim()) setOpenId(null);
   }, [query]);
+
+  // Deep link: #/leads?lead=<id> opens that lead record.
+  useEffect(() => {
+    setOpenId(openLeadId ?? null);
+  }, [openLeadId]);
+
+  // Quick actions can ask the page to open a modal once.
+  useEffect(() => {
+    if (autoNew) {
+      setModalOpen(true);
+      onClearParam?.('new');
+    }
+  }, [autoNew, onClearParam]);
+
+  useEffect(() => {
+    if (autoImport) {
+      setImportOpen(true);
+      onClearParam?.('import');
+    }
+  }, [autoImport, onClearParam]);
 
   // A new tab, search, sort or language filter starts a new selection and stops the dial queue.
   useEffect(() => {
@@ -281,7 +325,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
     cancelQueueTimer();
     pendingAdvanceRef.current = false;
     setQueue({ active: true, paused: false, finished: false });
-    setOpenId(target);
+    openLead(target);
   }
 
   function moveToNextLead(fromId: string | null) {
@@ -294,7 +338,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
       return;
     }
     setQueue((q) => ({ ...q, finished: false }));
-    setOpenId(next.id);
+    openLead(next.id);
   }
 
   function pauseQueue() {
@@ -310,7 +354,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
     if (!shouldAdvance) return;
     const idx = openId ? callableLeads.findIndex((l) => l.id === openId) : -1;
     const next = idx >= 0 ? callableLeads[idx + 1] : undefined;
-    if (next) setOpenId(next.id);
+    if (next) openLead(next.id);
     else setQueue((q) => ({ ...q, paused: false, finished: true }));
   }
 
@@ -341,7 +385,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
       }
       queueTimerRef.current = window.setTimeout(() => {
         queueTimerRef.current = null;
-        setOpenId(next.id);
+        openLead(next.id);
       }, 250);
     }
     window.addEventListener(LEAD_DIALED_EVENT, onDialed);
@@ -403,8 +447,8 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
         <LeadRecord
           leadId={openId}
           canDelete={canDelete}
-          onBack={() => setOpenId(null)}
-          onOpenLead={(id) => setOpenId(id)}
+          onBack={() => openLead(null)}
+          onOpenLead={(id) => openLead(id)}
           onChanged={() => setRefresh((r) => r + 1)}
           onStartQueue={() => startQueue(openId)}
           queueActive={queue.active}
@@ -562,17 +606,25 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
         ) : loading ? (
           <div className="state-box">{t('leads.loading')}</div>
         ) : leads.length === 0 ? (
-          <div className="state-box">
-            <b>{tab === 'all' && !query.trim() ? t('leads.emptyTitle') : t('leads.emptyFiltered')}</b>
-            {tab === 'all' && !query.trim() && (
-              <>
-                <span>{t('leads.emptyBody')}</span>
-                <div style={{ marginTop: 12 }}>
-                  <button type="button" className="btn sm" onClick={() => setImportOpen(true)}>
-                    {t('leads.importCsv')}
-                  </button>
-                </div>
-              </>
+          <div className="panel">
+            {tab === 'all' && !query.trim() ? (
+              <EmptyState
+                icon="users"
+                title={t('leads.emptyTitle')}
+                body={t('leads.emptyBody')}
+                actions={
+                  <>
+                    <button type="button" className="btn primary" onClick={() => setModalOpen(true)}>
+                      <Icon name="plus" size={16} /> {t('leads.new')}
+                    </button>
+                    <button type="button" className="btn" onClick={() => setImportOpen(true)}>
+                      {t('leads.importCsv')}
+                    </button>
+                  </>
+                }
+              />
+            ) : (
+              <EmptyState icon="search" title={t('leads.emptyFiltered')} />
             )}
           </div>
         ) : (
@@ -605,11 +657,11 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
                     className={`row${selected.has(l.id) ? ' checked' : ''}`}
                     tabIndex={0}
                     title={t('record.open')}
-                    onClick={() => setOpenId(l.id)}
+                    onClick={() => openLead(l.id)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        setOpenId(l.id);
+                        openLead(l.id);
                       }
                     }}
                   >
@@ -719,7 +771,7 @@ export function LeadsPage({ query, role, canDeleteLeads }: { query: string; role
         onCreated={(leadId) => {
           setModalOpen(false);
           setTab('all');
-          setOpenId(leadId);
+          openLead(leadId);
           setRefresh((r) => r + 1);
         }}
       />
