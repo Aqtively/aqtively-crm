@@ -11,6 +11,8 @@ import {
   type BusinessCoveragePayload,
   type BusinessAssessment,
   type BusinessDetail,
+  type BusinessMatch,
+  type BusinessMatchRequirement,
   type BusinessPayload,
   type BusinessPerson,
   type BusinessPersonPayload,
@@ -19,11 +21,13 @@ import {
 import { useI18n } from '../i18nContext';
 import { Icon } from '../components/Icon';
 import { EmptyState } from '../components/EmptyState';
+import { CarrierMatchTab, MatchFormModal } from '../components/BusinessMatch';
 
-// Business Protection workspace (Step 2).
+// Business Protection workspace (Steps 2–4).
 // Left: business records with a pipeline filter. Right: one record with overview,
-// owners and key people, advisors, and existing coverage. Every value is entered
-// by the agent. The CRM never invents a valuation, a rate or a carrier fact.
+// assessment, carrier match and checklist, owners and key people, advisors, and
+// existing coverage. Every value is entered by the agent. The CRM never invents
+// a valuation, a rate or a carrier fact.
 
 const STAGES = ['lead', 'assessment', 'design', 'presented', 'application', 'underwriting', 'placed', 'renewal'] as const;
 const ENTITY_TYPES = ['sole_proprietor', 'partnership', 'llc', 's_corp', 'c_corp', 'nonprofit', 'other'] as const;
@@ -34,11 +38,12 @@ const PRODUCTS = [
   'mortgage_protection', 'business_protection', 'key_person', 'buy_sell', 'annuity', 'will_trust', 'other',
 ] as const;
 
-type Tab = 'overview' | 'assessment' | 'people' | 'advisors' | 'coverage';
+type Tab = 'overview' | 'assessment' | 'match' | 'people' | 'advisors' | 'coverage';
 
 type ModalState =
   | { kind: 'business'; editing: BusinessDetail | null }
   | { kind: 'assessment' }
+  | { kind: 'match' }
   | { kind: 'person'; editing: BusinessPerson | null }
   | { kind: 'advisor'; editing: BusinessAdvisor | null }
   | { kind: 'coverage'; editing: BusinessCoverage | null };
@@ -272,6 +277,7 @@ export function BusinessPage() {
   const tabCount: Record<Tab, number | null> = {
     overview: null,
     assessment: null,
+    match: detail?.matches.length ?? 0,
     people: detail?.people.length ?? 0,
     advisors: detail?.advisors.length ?? 0,
     coverage: detail?.coverage.length ?? 0,
@@ -447,6 +453,9 @@ export function BusinessPage() {
               {tab === 'assessment' && (
                 <AssessmentTab business={detail} onEdit={() => setModal({ kind: 'assessment' })} />
               )}
+              {tab === 'match' && (
+                <CarrierMatchTab business={detail} onNew={() => setModal({ kind: 'match' })} onSaved={(b) => applyDetail(b)} />
+              )}
               {tab === 'people' && (
                 <PeopleTab
                   business={detail}
@@ -496,6 +505,17 @@ export function BusinessPage() {
           onSaved={(b) => {
             setModal(null);
             applyDetail(b);
+          }}
+        />
+      )}
+      {modal?.kind === 'match' && detail && (
+        <MatchFormModal
+          business={detail}
+          onClose={() => setModal(null)}
+          onSaved={(b) => {
+            setModal(null);
+            applyDetail(b);
+            setTab('match');
           }}
         />
       )}
@@ -1394,19 +1414,6 @@ function AssessmentTab({ business, onEdit }: { business: BusinessDetail; onEdit:
   const { t } = useI18n();
   const a: BusinessAssessment | null = business.assessment;
 
-  const webCard = (
-    <div className="biz-webcard">
-      <div className="biz-webcard-head">
-        <Icon name="file" size={15} />
-        <b>{t('biz.assess.webTitle')}</b>
-      </div>
-      <p className="helper">{t('biz.assess.webBody')}</p>
-      <div className="biz-weblink">
-        <span>{t('biz.assess.webExampleLabel')}:</span> <code>app/examples/prospectier-assessment.html</code>
-      </div>
-    </div>
-  );
-
   if (!a) {
     return (
       <div className="biz-tabpane">
@@ -1419,7 +1426,6 @@ function AssessmentTab({ business, onEdit }: { business: BusinessDetail; onEdit:
             {t('biz.assess.start')}
           </button>
         </div>
-        {webCard}
       </div>
     );
   }
@@ -1529,8 +1535,6 @@ function AssessmentTab({ business, onEdit }: { business: BusinessDetail; onEdit:
           </div>
         ))}
       </div>
-
-      {webCard}
     </div>
   );
 }

@@ -1079,6 +1079,51 @@ export interface BusinessDetail extends Business {
   advisors: BusinessAdvisor[];
   coverage: BusinessCoverage[];
   assessment: BusinessAssessment | null;
+  matches: BusinessMatch[];
+}
+
+// ---------- Business Protection carrier match and requirement checklist ----------
+export type MatchRequirementStatus = 'pending' | 'requested' | 'received' | 'not_needed';
+
+export interface BusinessMatchRequirement {
+  id: string;
+  requirement_key: string | null;
+  label: string | null;
+  status: MatchRequirementStatus;
+  notes: string | null;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BusinessMatchChosenCarrier {
+  id: string | null;
+  name: string;
+  plan: string | null;
+  underwriting: 'simplified' | 'guaranteed' | 'full' | null;
+  eapp_url: string | null;
+  chosen_at: string;
+}
+
+export interface BusinessMatch {
+  id: string;
+  business_id: string;
+  person_id: string | null;
+  person_name: string | null;
+  product: string;
+  answers: QualifyAnswers;
+  result: MatchResult;
+  chosen_carrier: BusinessMatchChosenCarrier | null;
+  requirements: BusinessMatchRequirement[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BusinessMatchPayload {
+  person_id: string | null;
+  person_name: string | null;
+  product: string;
+  answers: QualifyAnswers;
 }
 
 // ---------- Business Protection assessment ----------
@@ -1634,6 +1679,33 @@ export const api = {
     request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/assessment`, {
       method: 'POST',
       body: JSON.stringify(answers),
+    }),
+  saveBusinessMatch: (businessId: string, payload: BusinessMatchPayload) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/matches`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteBusinessMatch: (businessId: string, matchId: string) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/matches/${matchId}`, { method: 'DELETE' }),
+  chooseBusinessMatchCarrier: (businessId: string, matchId: string, carrierId: string | null) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/matches/${matchId}/chosen-carrier`, {
+      method: 'PUT',
+      body: JSON.stringify({ carrier_id: carrierId }),
+    }),
+  addBusinessMatchRequirement: (businessId: string, matchId: string, label: string) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/matches/${matchId}/requirements`, {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    }),
+  updateBusinessMatchRequirement: (
+    businessId: string,
+    matchId: string,
+    requirementId: string,
+    payload: { status?: MatchRequirementStatus; notes?: string | null },
+  ) =>
+    request<{ business: BusinessDetail }>(`/api/businesses/${businessId}/matches/${matchId}/requirements/${requirementId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
     }),
   messageStatus: () => request<MessageStatus>('/api/messages/status'),
   sendMessages: (payload: { channel: MessageChannel; body: string; lead_ids: string[] }) =>

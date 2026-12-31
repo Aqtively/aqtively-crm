@@ -5,6 +5,7 @@ import type {
   BusinessAdvisorInput, BusinessCoverageInput, BusinessInput, BusinessPersonInput, BusinessStage,
 } from './schemas.js';
 import { getAssessment, type BusinessAssessment } from './businessAssessment.js';
+import { getBusinessMatches, type BusinessMatch } from './businessMatch.js';
 
 /**
  * Business Protection workspace: business records, owners and key people, advisors
@@ -90,6 +91,7 @@ export interface BusinessDetail extends Business {
   advisors: BusinessAdvisor[];
   coverage: BusinessCoverage[];
   assessment: BusinessAssessment | null;
+  matches: BusinessMatch[];
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -342,6 +344,7 @@ export async function getBusinessDetail(client: Db, tenantId: string, id: string
     advisors: advisorsRes.rows.map(publicAdvisor),
     coverage: coverageRes.rows.map(publicCoverage),
     assessment: await getAssessment(client, tenantId, id),
+    matches: await getBusinessMatches(client, tenantId, id),
   };
 }
 
@@ -407,6 +410,8 @@ export async function deleteBusiness(
   ip?: string | null,
 ): Promise<{ ok: true }> {
   const cur = await ensureBusiness(client, tenantId, id);
+  await client.query('delete from business_match_requirements where business_id = $1 and tenant_id = $2', [id, tenantId]);
+  await client.query('delete from business_matches where business_id = $1 and tenant_id = $2', [id, tenantId]);
   await client.query('delete from business_coverage where business_id = $1 and tenant_id = $2', [id, tenantId]);
   await client.query('delete from business_advisors where business_id = $1 and tenant_id = $2', [id, tenantId]);
   await client.query('delete from business_people where business_id = $1 and tenant_id = $2', [id, tenantId]);
@@ -477,6 +482,10 @@ export async function deleteBusinessPerson(
   await client.query(
     'update business_coverage set subject_person_id = null, subject_type = $4 where subject_person_id = $1 and business_id = $2 and tenant_id = $3',
     [personRowId, businessId, tenantId, 'business'],
+  );
+  await client.query(
+    'update business_matches set person_id = null where person_id = $1 and business_id = $2 and tenant_id = $3',
+    [personRowId, businessId, tenantId],
   );
   await client.query('delete from business_people where id = $1 and business_id = $2 and tenant_id = $3', [personRowId, businessId, tenantId]);
   await audit(client, tenantId, userId, 'business.person_deleted', businessId, { name: String(cur.name) }, ip);

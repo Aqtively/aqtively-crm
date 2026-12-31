@@ -962,3 +962,32 @@ export const businessAssessmentIntakeSchema = leadInputSchema.extend({
   answers: assessmentSchema,
 });
 export type BusinessAssessmentIntake = z.infer<typeof businessAssessmentIntakeSchema>;
+
+// ---------- Business Protection step 4: business carrier match and requirement checklist ----------
+// Uses the same answer rules and carrier guide as the lead Carrier Match tool.
+export const businessMatchSchema = z.object({
+  person_id: z.string().trim().min(1).max(64).optional().nullable(),
+  person_name: optionalText(160),
+  product: z.enum(PRODUCTS),
+  answers: qualifyAnswersSchema,
+});
+export type BusinessMatchInput = z.infer<typeof businessMatchSchema>;
+
+export const MATCH_REQUIREMENT_STATUSES = ['pending', 'requested', 'received', 'not_needed'] as const;
+export type MatchRequirementStatus = (typeof MATCH_REQUIREMENT_STATUSES)[number];
+
+export const businessMatchCarrierSchema = z.object({
+  carrier_id: z.string().trim().min(1).max(64).nullable(),
+});
+export type BusinessMatchCarrierInput = z.infer<typeof businessMatchCarrierSchema>;
+
+export const businessMatchRequirementUpdateSchema = z.object({
+  status: z.enum(MATCH_REQUIREMENT_STATUSES).optional(),
+  notes: optionalText(500),
+}).refine((v) => v.status !== undefined || v.notes !== undefined, { message: 'validation_error' });
+export type BusinessMatchRequirementUpdateInput = z.infer<typeof businessMatchRequirementUpdateSchema>;
+
+export const businessMatchRequirementCreateSchema = z.object({
+  label: z.string().trim().min(1).max(160),
+});
+export type BusinessMatchRequirementCreateInput = z.infer<typeof businessMatchRequirementCreateSchema>;

@@ -36,8 +36,12 @@ import {
 import {
   businessSchema, businessPersonSchema, businessAdvisorSchema, businessCoverageSchema,
   assessmentSchema, businessAssessmentIntakeSchema,
+  businessMatchSchema, businessMatchCarrierSchema, businessMatchRequirementUpdateSchema, businessMatchRequirementCreateSchema,
 } from './schemas.js';
 import { saveAssessment } from './businessAssessment.js';
+import {
+  addBusinessMatchRequirement, chooseBusinessMatchCarrier, deleteBusinessMatch, saveBusinessMatch, updateBusinessMatchRequirement,
+} from './businessMatch.js';
 import { ingestBusinessAssessment } from './businessIntake.js';
 import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
@@ -2220,6 +2224,95 @@ export async function buildApp(): Promise<FastifyInstance> {
     try {
       const business = await withTenant(config.tenantId, async (c) => {
         await saveAssessment(c, config.tenantId, id, parsed.data, { userId: user.id, ip: req.ip, source: 'crm' });
+        return getBusinessDetail(c, config.tenantId, id);
+      });
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  // Business Protection step 4: business carrier match and requirement checklist.
+  app.post('/api/businesses/:id/matches', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessMatchSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, async (c) => {
+        await saveBusinessMatch(c, config.tenantId, id, parsed.data, user.id, req.ip);
+        return getBusinessDetail(c, config.tenantId, id);
+      });
+      return reply.code(201).send({ business });
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.delete('/api/businesses/:id/matches/:matchId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, matchId } = req.params as { id: string; matchId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const business = await withTenant(config.tenantId, async (c) => {
+        await deleteBusinessMatch(c, config.tenantId, id, matchId, user.id, req.ip);
+        return getBusinessDetail(c, config.tenantId, id);
+      });
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.put('/api/businesses/:id/matches/:matchId/chosen-carrier', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, matchId } = req.params as { id: string; matchId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessMatchCarrierSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, async (c) => {
+        await chooseBusinessMatchCarrier(c, config.tenantId, id, matchId, parsed.data.carrier_id, user.id, req.ip);
+        return getBusinessDetail(c, config.tenantId, id);
+      });
+      return { business };
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.post('/api/businesses/:id/matches/:matchId/requirements', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, matchId } = req.params as { id: string; matchId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessMatchRequirementCreateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, async (c) => {
+        await addBusinessMatchRequirement(c, config.tenantId, id, matchId, parsed.data, user.id, req.ip);
+        return getBusinessDetail(c, config.tenantId, id);
+      });
+      return reply.code(201).send({ business });
+    } catch (e) {
+      return businessFail(reply, e);
+    }
+  });
+
+  app.patch('/api/businesses/:id/matches/:matchId/requirements/:requirementId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id, matchId, requirementId } = req.params as { id: string; matchId: string; requirementId: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = businessMatchRequirementUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const business = await withTenant(config.tenantId, async (c) => {
+        await updateBusinessMatchRequirement(c, config.tenantId, id, matchId, requirementId, parsed.data, user.id, req.ip);
         return getBusinessDetail(c, config.tenantId, id);
       });
       return { business };
