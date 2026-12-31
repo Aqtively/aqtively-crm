@@ -182,6 +182,56 @@ export const aiScoreSchema = z.object({
 });
 export type AiScoreInput = z.infer<typeof aiScoreSchema>;
 
+// ---------- AI Coach Studio: scenario builder, saved scenarios, line coach and plan ----------
+export const coachLanguageSchema = z.enum(['en', 'es']).optional().nullable();
+
+export const coachPersonaSchema = z.object({
+  name: optionalText(80),
+  age: z.number().int().min(18).max(100).optional().nullable(),
+  occupation: optionalText(120),
+  location: optionalText(120),
+  family: optionalText(300),
+  situation: optionalText(600),
+  goal: optionalText(300),
+  main_objection: optionalText(300),
+  opening_line: optionalText(500),
+});
+export type CoachPersonaInput = z.infer<typeof coachPersonaSchema>;
+
+export const coachScenarioGenSchema = z.object({
+  idea: z.string().trim().min(5).max(500),
+  difficulty: z.enum(COACH_DIFFICULTIES).optional().nullable(),
+  product: z.enum(PRODUCTS).optional().nullable(),
+  language: coachLanguageSchema,
+  model: aiModelChoiceSchema,
+});
+export type AiCoachScenarioInput = z.infer<typeof coachScenarioGenSchema>;
+
+export const coachScenarioSaveSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  scenario: z.string().trim().min(5).max(500),
+  difficulty: z.enum(COACH_DIFFICULTIES).optional().nullable(),
+  persona: coachPersonaSchema.optional().nullable(),
+});
+export type CoachScenarioSaveInput = z.infer<typeof coachScenarioSaveSchema>;
+
+export const coachLineSchema = z.object({
+  line: z.string().trim().min(5).max(1500),
+  context: optionalText(1000),
+  scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  custom_scenario: z.string().trim().min(5).max(500).optional().nullable(),
+  language: coachLanguageSchema,
+  model: aiModelChoiceSchema,
+});
+export type AiCoachLineInput = z.infer<typeof coachLineSchema>;
+
+export const coachPlanSchema = z.object({
+  focus: optionalText(300),
+  language: coachLanguageSchema,
+  model: aiModelChoiceSchema,
+});
+export type AiCoachPlanInput = z.infer<typeof coachPlanSchema>;
+
 // ---------- Phase 4: knowledge base and live call copilot ----------
 export const kbDocumentSchema = z.object({
   title: z.string().trim().min(1).max(160),

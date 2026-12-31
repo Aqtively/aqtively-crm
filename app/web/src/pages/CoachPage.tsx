@@ -5,7 +5,11 @@ import {
   type CallLeadItem,
   type CallScore,
   type CaseReview,
+  type CoachLineFeedback,
+  type CoachPersona,
+  type CoachPlan,
   type CoachProgress,
+  type CoachScenarioPreset,
   type KbDocument,
   type KbSource,
   type LiveSuggestion,
@@ -14,7 +18,7 @@ import { useI18n } from '../i18nContext';
 import { getAiModel, setAiModel } from '../aiModel';
 import { ModelSelect } from '../ModelSelect';
 
-const EMPTY_STATUS: AiStatus = { configured: false, model: null, models: [], free_count: 0 };
+const EMPTY_STATUS: AiStatus = { configured: false, model: null, models: [], free_count: 0, providers: [] };
 
 const SCENARIOS = [
   'final_expense',
@@ -48,6 +52,40 @@ const SCENARIOS = [
 ] as const;
 type Scenario = (typeof SCENARIOS)[number];
 
+type ScenarioCategory = 'sales' | 'objections' | 'service';
+const SCENARIO_CATEGORY: Record<Scenario, ScenarioCategory> = {
+  final_expense: 'sales',
+  term_life: 'sales',
+  mortgage_protection: 'sales',
+  objection_price: 'objections',
+  objection_no_need: 'objections',
+  cold_call: 'sales',
+  appointment_setter: 'sales',
+  policy_review: 'sales',
+  term_vs_whole: 'sales',
+  iul_cash_value: 'sales',
+  retirement_annuity: 'sales',
+  referral_ask: 'sales',
+  health_hesitation: 'sales',
+  follow_up: 'sales',
+  objection_spouse: 'objections',
+  objection_trust: 'objections',
+  objection_timing: 'objections',
+  objection_group_coverage: 'objections',
+  death_claim_service: 'service',
+  beneficiary_change: 'service',
+  lapse_prevention: 'service',
+  cash_value_loan: 'service',
+  disability_income: 'sales',
+  business_owner_protection: 'sales',
+  single_parent: 'sales',
+  aging_parent_policy: 'sales',
+  annuity_vs_cd: 'sales',
+  declined_before: 'sales',
+};
+
+const SKILL_KEYS = ['opening', 'discovery', 'accuracy', 'objections', 'compliance', 'next_step'] as const;
+
 const PRODUCTS = [
   'final_expense',
   'term_life',
@@ -68,10 +106,41 @@ type Difficulty = (typeof DIFFICULTIES)[number];
 
 type Turn = { role: 'user' | 'assistant'; content: string; model?: string };
 
+// Minimal web speech recognition types (Chrome / Edge) for voice input in the Studio.
+interface SpeechResultLike {
+  0: { transcript: string };
+  isFinal: boolean;
+  length: number;
+}
+interface SpeechEventLike {
+  results: { length: number; [index: number]: SpeechResultLike };
+}
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  start(): void;
+  stop(): void;
+  onresult: ((e: SpeechEventLike) => void) | null;
+  onerror: ((e: unknown) => void) | null;
+  onend: (() => void) | null;
+}
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function formatTime(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
 function scoreColor(n: number): string {
   if (n >= 80) return '#2e7d4f';
   if (n >= 60) return '#b07d1a';
   return '#b23b3b';
+}
+
+function skillLabel(key: string, t: (k: string) => string): string {
+  return (SKILL_KEYS as readonly string[]).includes(key) ? t(`coach.skill.${key}`) : key;
 }
 
 function ScorePanel({ score, onPractice }: { score: CallScore; onPractice?: (scenario: string) => void }) {
@@ -186,11 +255,17 @@ function ScorePanel({ score, onPractice }: { score: CallScore; onPractice?: (sce
   );
 }
 
-function ProgressPanel({ onPractice }: { onPractice: (scenario: string) => void }) {
+function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (scenario: string) => void; modelChoice: string; langCode: 'en' | 'es' }) {
   const { t } = useI18n();
   const [data, setData] = useState<CoachProgress | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
+
+  // AI coaching plan
+  const [focus, setFocus] = useState('');
+  const [plan, setPlan] = useState<CoachPlan | null>(null);
+  const [planBusy, setPlanBusy] = useState(false);
+  const [planError, setPlanError] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -207,6 +282,20 @@ function ProgressPanel({ onPractice }: { onPractice: (scenario: string) => void 
   useEffect(() => {
     void load();
   }, [load]);
+
+  async function buildPlan() {
+    if (planBusy) return;
+    setPlanError(false);
+    setPlanBusy(true);
+    try {
+      const res = await api.coachPlan({ focus: focus.trim() || null, language: langCode, model: modelChoice || null });
+      setPlan(res);
+    } catch {
+      setPlanError(true);
+    } finally {
+      setPlanBusy(false);
+    }
+  }
 
   if (loading && !data) return <div className="panelpad"><p className="helper">{t('common.loading')}</p></div>;
   if (error && !data) {
@@ -236,6 +325,73 @@ function ProgressPanel({ onPractice }: { onPractice: (scenario: string) => void 
         </button>
       </div>
       {error && <div className="form-error" style={{ marginBottom: 10 }}>{t('progress.loadError')}</div>}
+
+      <div className="coach-card" style={{ marginBottom: 14 }}>
+        <h4>{t('plan.title')}</h4>
+        <p className="helper" style={{ margin: '0 0 8px' }}>{t('plan.hint')}</p>
+        <div className="field" style={{ marginBottom: 8 }}>
+          <label htmlFor="plan-focus">{t('plan.focusLabel')}</label>
+          <input
+            id="plan-focus"
+            value={focus}
+            onChange={(e) => setFocus(e.target.value)}
+            placeholder={t('plan.focusPh')}
+            maxLength={300}
+          />
+        </div>
+        {planError && <div className="form-error" style={{ marginBottom: 8 }}>{t('plan.error')}</div>}
+        <button type="button" className="btn primary sm" onClick={() => void buildPlan()} disabled={planBusy}>
+          {planBusy ? t('plan.busy') : t('plan.btn')}
+        </button>
+        {plan && (
+          <div style={{ marginTop: 12 }}>
+            {plan.headline && <p className="coach-cue" style={{ marginBottom: 4 }}>{plan.headline}</p>}
+            {plan.summary && <p style={{ margin: '0 0 8px', fontSize: 13 }}>{plan.summary}</p>}
+            {plan.focus.length > 0 && (
+              <>
+                <div className="section-title">{t('plan.focus')}</div>
+                <div className="stack" style={{ gap: 8 }}>
+                  {plan.focus.map((f, i) => (
+                    <div key={i} className="scorepanel" style={{ background: 'var(--soft)' }}>
+                      <b style={{ fontSize: 13 }}>{skillLabel(f.skill, t)}</b>
+                      {f.why && <p style={{ margin: '4px 0 0', fontSize: 12.5 }}>{f.why}</p>}
+                      {f.drill && <p className="helper" style={{ margin: '4px 0 0' }}>{t('plan.drill')}: {f.drill}</p>}
+                      {f.action && (
+                        <p style={{ margin: '4px 0 0', fontSize: 12.5 }}>
+                          <b>{t('plan.action')}:</b> {f.action}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+            {plan.week.length > 0 && (
+              <>
+                <div className="section-title">{t('plan.week')}</div>
+                <ul className="steps">
+                  {plan.week.map((w, i) => (
+                    <li key={i}>
+                      {w.day && <b>{w.day}: </b>}
+                      {w.task}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+            {plan.metrics.length > 0 && (
+              <>
+                <div className="section-title">{t('plan.metrics')}</div>
+                <ul className="steps">
+                  {plan.metrics.map((m, i) => <li key={i}>{m}</li>)}
+                </ul>
+              </>
+            )}
+            {plan.note && <p className="helper" style={{ margin: '8px 0 0' }}>{plan.note}</p>}
+            {plan.model && <p className="helper" style={{ margin: '6px 0 0' }}>{t('ai.via', { model: plan.model })}</p>}
+          </div>
+        )}
+      </div>
 
       {totals.sessions === 0 ? (
         <p className="helper">{t('progress.empty')}</p>
@@ -320,6 +476,110 @@ function ProgressPanel({ onPractice }: { onPractice: (scenario: string) => void 
           </ul>
         </>
       )}
+    </div>
+  );
+}
+
+function LineCoachPanel({ modelChoice, langCode }: { modelChoice: string; langCode: 'en' | 'es' }) {
+  const { t } = useI18n();
+  const [line, setLine] = useState('');
+  const [context, setContext] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const [result, setResult] = useState<CoachLineFeedback | null>(null);
+
+  async function run(e: FormEvent) {
+    e.preventDefault();
+    const text = line.trim();
+    if (text.length < 5 || busy) return;
+    setError(false);
+    setBusy(true);
+    try {
+      const res = await api.coachLine({
+        line: text,
+        context: context.trim() || null,
+        language: langCode,
+        model: modelChoice || null,
+      });
+      setResult(res);
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="panelpad" style={{ paddingTop: 0 }}>
+      <form className="coach-card" onSubmit={run}>
+        <h4>{t('coach.line.title')}</h4>
+        <p className="helper" style={{ margin: '0 0 8px' }}>{t('coach.line.hint')}</p>
+        <div className="field">
+          <label htmlFor="line-text">{t('coach.line.label')}</label>
+          <textarea
+            id="line-text"
+            value={line}
+            onChange={(e) => setLine(e.target.value)}
+            placeholder={t('coach.line.placeholder')}
+            maxLength={1500}
+            style={{ minHeight: 70 }}
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="line-context">{t('coach.line.context')}</label>
+          <textarea
+            id="line-context"
+            value={context}
+            onChange={(e) => setContext(e.target.value)}
+            placeholder={t('coach.line.contextPh')}
+            maxLength={1000}
+            style={{ minHeight: 54 }}
+          />
+        </div>
+        {error && <div className="form-error" style={{ marginBottom: 8 }}>{t('coach.line.error')}</div>}
+        <button type="submit" className="btn primary sm" disabled={busy || line.trim().length < 5}>
+          {busy ? t('coach.line.busy') : t('coach.line.btn')}
+        </button>
+        {result && (
+          <div className="coach-line-result">
+            <div className="scorehead">
+              <div className="scorenum">{result.score}</div>
+              <div>
+                <div className="k" style={{ fontSize: 11, letterSpacing: '.06em', textTransform: 'uppercase', color: 'var(--muted)', fontWeight: 700 }}>
+                  {t('coach.line.score')}
+                </div>
+                <p style={{ margin: '3px 0 0', fontSize: 13 }}>{result.verdict}</p>
+              </div>
+            </div>
+            {result.strengths.length > 0 && (
+              <>
+                <div className="section-title">{t('coach.line.strengths')}</div>
+                <ul className="steps">{result.strengths.map((s, i) => <li key={i}>{s}</li>)}</ul>
+              </>
+            )}
+            {result.fixes.length > 0 && (
+              <>
+                <div className="section-title">{t('coach.line.fixes')}</div>
+                <ul className="steps">{result.fixes.map((s, i) => <li key={i}>{s}</li>)}</ul>
+              </>
+            )}
+            {result.stronger_lines.length > 0 && (
+              <>
+                <div className="section-title">{t('coach.line.stronger')}</div>
+                <div className="stack" style={{ gap: 8 }}>
+                  {result.stronger_lines.map((s, i) => (
+                    <div key={i} className="scorepanel" style={{ background: 'var(--soft)', borderStyle: 'dashed' }}>
+                      <p style={{ margin: 0, fontSize: 13 }}>{s}</p>
+                    </div>
+                  ))}
+                </div>
+                {result.why && <p style={{ margin: '8px 0 0', fontSize: 13 }}><b>{t('coach.line.why')}:</b> {result.why}</p>}
+              </>
+            )}
+            {result.model && <p className="helper" style={{ marginTop: 10 }}>{t('ai.via', { model: result.model })}</p>}
+          </div>
+        )}
+      </form>
     </div>
   );
 }
@@ -834,13 +1094,16 @@ function KnowledgePanel() {
 
 export function CoachPage() {
   const { t, lang } = useI18n();
+  const langCode: 'en' | 'es' = lang === 'es' ? 'es' : 'en';
   const [status, setStatus] = useState<AiStatus | null>(null);
   const [tab, setTab] = useState<'roleplay' | 'score' | 'case' | 'progress' | 'study' | 'knowledge'>('roleplay');
   const [modelChoice, setModelChoice] = useState<string>(() => getAiModel() ?? '');
 
-  // Role-play
+  // Studio (role-play)
   const [scenario, setScenario] = useState<Scenario | 'custom'>('final_expense');
+  const [category, setCategory] = useState<ScenarioCategory | 'all'>('all');
   const [customScenario, setCustomScenario] = useState('');
+  const [persona, setPersona] = useState<CoachPersona | null>(null);
   const [difficulty, setDifficulty] = useState<Difficulty>('normal');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [input, setInput] = useState('');
@@ -853,7 +1116,26 @@ export function CoachPage() {
   const [hintBusy, setHintBusy] = useState(false);
   const [hintError, setHintError] = useState(false);
   const [speak, setSpeak] = useState(false);
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [voiceName, setVoiceName] = useState('');
+  const [rate, setRate] = useState(1);
+  const [listening, setListening] = useState(false);
+  const [micMessage, setMicMessage] = useState<string | null>(null);
+  const [elapsed, setElapsed] = useState(0);
+
+  // Scenario builder and saved scenarios
+  const [idea, setIdea] = useState('');
+  const [builderProduct, setBuilderProduct] = useState('');
+  const [building, setBuilding] = useState(false);
+  const [buildError, setBuildError] = useState(false);
+  const [presets, setPresets] = useState<CoachScenarioPreset[]>([]);
+  const [saveName, setSaveName] = useState('');
+  const [savingPreset, setSavingPreset] = useState(false);
+  const [presetNotice, setPresetNotice] = useState<string | null>(null);
+  const [presetError, setPresetError] = useState(false);
+
   const endRef = useRef<HTMLDivElement | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
   // Score a pasted transcript
   const [transcript, setTranscript] = useState('');
@@ -864,18 +1146,34 @@ export function CoachPage() {
 
   useEffect(() => {
     api.aiStatus().then(setStatus).catch(() => setStatus(EMPTY_STATUS));
+    api.coachScenarios().then((r) => setPresets(r.scenarios)).catch(() => setPresets([]));
   }, []);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: 'end' });
   }, [turns.length, busy, hint]);
 
-  useEffect(
-    () => () => {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
-    },
-    [],
-  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const load = () => setVoices(window.speechSynthesis.getVoices());
+    load();
+    window.speechSynthesis.addEventListener('voiceschanged', load);
+    return () => {
+      window.speechSynthesis.removeEventListener('voiceschanged', load);
+      recognitionRef.current?.stop();
+      window.speechSynthesis.cancel();
+    };
+  }, []);
+
+  const callActive = turns.length > 0;
+  useEffect(() => {
+    if (!callActive) {
+      setElapsed(0);
+      return;
+    }
+    const timer = window.setInterval(() => setElapsed((s) => s + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [callActive]);
 
   function chooseModel(id: string) {
     setModelChoice(id);
@@ -888,6 +1186,9 @@ export function CoachPage() {
       window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(text);
       u.lang = lang === 'es' ? 'es-US' : 'en-US';
+      const picked = voices.find((v) => v.name === voiceName);
+      if (picked) u.voice = picked;
+      u.rate = rate;
       window.speechSynthesis.speak(u);
     } catch {
       // speech is optional
@@ -907,6 +1208,62 @@ export function CoachPage() {
       return { scenario: null, custom_scenario: customScenario.trim() || null };
     }
     return { scenario, custom_scenario: null };
+  }
+
+  function stopListening() {
+    recognitionRef.current?.stop();
+    recognitionRef.current = null;
+    setListening(false);
+  }
+
+  function reset() {
+    setTurns([]);
+    setInput('');
+    setFeedback(null);
+    setScoreError(null);
+    setAskError(false);
+    setHint(null);
+    setHintError(false);
+    setMicMessage(null);
+    stopListening();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+  }
+
+  function toggleTalk() {
+    if (listening) {
+      stopListening();
+      return;
+    }
+    const w = window as unknown as { SpeechRecognition?: SpeechRecognitionCtor; webkitSpeechRecognition?: SpeechRecognitionCtor };
+    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    if (!Ctor) {
+      setMicMessage(t('coach.micUnsupported'));
+      return;
+    }
+    const base = input.trim();
+    const rec = new Ctor();
+    rec.lang = lang === 'es' ? 'es-US' : 'en-US';
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.onresult = (e) => {
+      let heard = '';
+      for (let i = 0; i < e.results.length; i += 1) heard += e.results[i][0].transcript;
+      setInput(`${base ? `${base} ` : ''}${heard.trim()}`);
+    };
+    rec.onerror = () => {
+      setMicMessage(t('coach.micError'));
+      setListening(false);
+    };
+    rec.onend = () => setListening(false);
+    recognitionRef.current = rec;
+    try {
+      rec.start();
+      setMicMessage(null);
+      setListening(true);
+    } catch {
+      setMicMessage(t('coach.micError'));
+      setListening(false);
+    }
   }
 
   async function send(e: FormEvent) {
@@ -981,20 +1338,90 @@ export function CoachPage() {
     }
   }
 
-  function reset() {
-    setTurns([]);
-    setInput('');
-    setFeedback(null);
-    setScoreError(null);
-    setAskError(false);
-    setHint(null);
-    setHintError(false);
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
-  }
-
   function practice(next: string) {
     if (!(SCENARIOS as readonly string[]).includes(next)) return;
     setScenario(next as Scenario);
+    setPersona(null);
+    reset();
+    setTab('roleplay');
+  }
+
+  async function buildScenario() {
+    const text = idea.trim();
+    if (text.length < 5 || building) return;
+    setBuildError(false);
+    setPresetError(false);
+    setPresetNotice(null);
+    setBuilding(true);
+    try {
+      const res = await api.coachScenarioGenerate({
+        idea: text,
+        difficulty,
+        product: builderProduct || null,
+        language: langCode,
+        model: modelChoice || null,
+      });
+      reset();
+      setPersona(res.persona);
+      setCustomScenario(res.summary);
+      setScenario('custom');
+      setSaveName(res.persona.name || '');
+      const opening = res.persona.opening_line;
+      if (opening) {
+        setTurns([{ role: 'assistant', content: opening, model: res.model }]);
+        if (speak) say(opening);
+      }
+    } catch {
+      setBuildError(true);
+    } finally {
+      setBuilding(false);
+    }
+  }
+
+  async function saveScenario() {
+    const name = saveName.trim();
+    if (!name || customScenario.trim().length < 5 || savingPreset) {
+      setPresetError(true);
+      return;
+    }
+    setPresetError(false);
+    setPresetNotice(null);
+    setSavingPreset(true);
+    try {
+      const res = await api.saveCoachScenario({
+        name,
+        scenario: customScenario.trim(),
+        difficulty,
+        persona,
+      });
+      setPresets((prev) => [res.scenario, ...prev.filter((x) => x.id !== res.scenario.id)]);
+      setPresetNotice(t('coach.presetSaved'));
+    } catch {
+      setPresetError(true);
+    } finally {
+      setSavingPreset(false);
+    }
+  }
+
+  async function deletePreset(id: string) {
+    if (!window.confirm(t('coach.presetDeleteConfirm'))) return;
+    setPresetError(false);
+    setPresetNotice(null);
+    try {
+      await api.deleteCoachScenario(id);
+      setPresets((prev) => prev.filter((x) => x.id !== id));
+    } catch {
+      setPresetError(true);
+    }
+  }
+
+  function usePreset(p: CoachScenarioPreset) {
+    setScenario('custom');
+    setCustomScenario(p.scenario);
+    setPersona(p.persona);
+    if (p.difficulty === 'easy' || p.difficulty === 'normal' || p.difficulty === 'hard') setDifficulty(p.difficulty);
+    setSaveName(p.name);
+    setPresetNotice(null);
     reset();
     setTab('roleplay');
   }
@@ -1026,23 +1453,6 @@ export function CoachPage() {
     return <div className="panel"><div className="state-box">{t('common.loading')}</div></div>;
   }
 
-  if (!status.configured) {
-    return (
-      <>
-        <div className="pagehead">
-          <div>
-            <h1>{t('coach.title')}</h1>
-            <p>{t('coach.subtitle')}</p>
-          </div>
-        </div>
-        <div className="panel panelpad" style={{ maxWidth: 760 }}>
-          <h3>{t('ai.notConfiguredTitle')}</h3>
-          <p className="helper" style={{ marginTop: 6 }}>{t('ai.notConfiguredBody')}</p>
-        </div>
-      </>
-    );
-  }
-
   return (
     <>
       <div className="pagehead">
@@ -1051,6 +1461,26 @@ export function CoachPage() {
           <p>{t('coach.subtitle')}</p>
         </div>
       </div>
+
+      <div className="coach-providers">
+        {(status.providers ?? []).map((p) => (
+          <div key={p.key} className={`coach-prov${p.configured ? ' on' : ''}`}>
+            <span className="coach-dot" />
+            <div>
+              <b>{p.label}</b>
+              <small>{p.configured ? t('coach.providerOn') : t('coach.providerOff')}</small>
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="coach-provider-hint">{t('coach.providerHint')}</p>
+
+      {!status.configured && (
+        <div className="panel panelpad coach-alert">
+          <h3 style={{ marginTop: 0 }}>{t('ai.notConfiguredTitle')}</h3>
+          <p className="helper" style={{ marginTop: 6, marginBottom: 0 }}>{t('ai.notConfiguredBody')}</p>
+        </div>
+      )}
 
       <div className="panel">
         <div className="panelpad" style={{ paddingBottom: 0 }}>
@@ -1079,177 +1509,403 @@ export function CoachPage() {
 
         {tab === 'roleplay' && (
           <div className="panelpad">
-            <div className="coachbar">
-              <div className="field" style={{ marginBottom: 0, minWidth: 260 }}>
-                <label htmlFor="coach-scenario">{t('coach.scenario')}</label>
-                <select
-                  id="coach-scenario"
-                  value={scenario}
-                  onChange={(e) => {
-                    setScenario(e.target.value as Scenario | 'custom');
-                    reset();
-                  }}
-                >
-                  {SCENARIOS.map((s) => (
-                    <option key={s} value={s}>{t(`coach.scenario.${s}`)}</option>
-                  ))}
-                  <option value="custom">{t('coach.scenario.custom')}</option>
-                </select>
-              </div>
-              <div className="field" style={{ marginBottom: 0, minWidth: 190 }}>
-                <label htmlFor="coach-difficulty">{t('coach.difficulty')}</label>
-                <select
-                  id="coach-difficulty"
-                  value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as Difficulty)}
-                >
-                  {DIFFICULTIES.map((d) => (
-                    <option key={d} value={d}>{t(`coach.diff.${d}`)}</option>
-                  ))}
-                </select>
-              </div>
-              <div className="coachbar-actions">
-                <button type="button" className="btn" onClick={() => void getHint()} disabled={hintBusy || busy || turns.length === 0}>
-                  {hintBusy ? t('coach.hinting') : t('coach.hint')}
-                </button>
-                <button
-                  type="button"
-                  className={`btn${speak ? ' primary' : ''}`}
-                  aria-pressed={speak}
-                  onClick={toggleSpeak}
-                >
-                  {speak ? t('coach.speakOn') : t('coach.speakOff')}
-                </button>
-                <button type="button" className="btn" onClick={getFeedback} disabled={scoring || busy || turns.length === 0}>
-                  {scoring ? t('coach.scoring') : t('coach.feedback')}
-                </button>
-                <button type="button" className="btn" onClick={reset} disabled={busy || turns.length === 0}>
-                  {t('coach.reset')}
-                </button>
-              </div>
-            </div>
-
-            {scenario === 'custom' && (
-              <div className="field" style={{ marginTop: 10, marginBottom: 0 }}>
-                <label htmlFor="coach-custom">{t('coach.scenario.custom')}</label>
-                <textarea
-                  id="coach-custom"
-                  value={customScenario}
-                  onChange={(e) => setCustomScenario(e.target.value)}
-                  placeholder={t('coach.customPlaceholder')}
-                  maxLength={500}
-                  style={{ minHeight: 64 }}
-                />
-              </div>
-            )}
-
-            <div className="chatlog" style={{ maxHeight: 420, marginTop: 14 }}>
-              {turns.length === 0 && (
-                <div className="chatmsg in"><div className="bubble">{t('coach.startHint')}</div></div>
-              )}
-              {turns.map((m, i) => (
-                <div key={i} className={`chatmsg ${m.role === 'user' ? 'out' : 'in'}`}>
-                  <div className="bubble">{m.content}</div>
-                  <small>
-                    {m.role === 'user'
-                      ? t('coach.you')
-                      : m.model
-                        ? `${t('coach.prospect')} · ${t('ai.via', { model: m.model })}`
-                        : t('coach.prospect')}
-                  </small>
+            <div className="coach-studio-grid">
+              <div className="coach-main">
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label htmlFor="coach-scenario">{t('coach.scenario')}</label>
+                  <select
+                    id="coach-scenario"
+                    value={scenario}
+                    onChange={(e) => {
+                      setScenario(e.target.value as Scenario | 'custom');
+                      reset();
+                    }}
+                  >
+                    {SCENARIOS.map((s) => (
+                      <option key={s} value={s}>{t(`coach.scenario.${s}`)}</option>
+                    ))}
+                    <option value="custom">{t('coach.scenario.custom')}</option>
+                  </select>
                 </div>
-              ))}
-              {busy && <div className="chatmsg in"><div className="bubble">{t('coach.thinking')}</div></div>}
-              <div ref={endRef} />
-            </div>
 
-            {hintError && <div className="form-error" style={{ marginTop: 10 }}>{t('coach.hintError')}</div>}
-            {hint && (
-              <div className="scorepanel" style={{ marginTop: 12 }}>
-                <div className="section-title" style={{ marginTop: 0 }}>{t('coach.hintTitle')}</div>
-                <p style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>{hint.suggest}</p>
-                {hint.objection && <p style={{ margin: '8px 0 0', fontSize: 13 }}><b>{t('live.objection')}:</b> {hint.objection}</p>}
-                {hint.next_question && <p style={{ margin: '4px 0 0', fontSize: 13 }}><b>{t('live.nextQuestion')}:</b> {hint.next_question}</p>}
-                {hint.sources.length > 0 && (
-                  <p className="helper" style={{ margin: '6px 0 0' }}>
-                    {t('coach.sources')}: {hint.sources.map((s) => s.title).join(' · ')}
-                  </p>
+                {scenario === 'custom' && (
+                  <div className="field" style={{ marginTop: 10, marginBottom: 0 }}>
+                    <label htmlFor="coach-custom">{t('coach.scenario.custom')}</label>
+                    <textarea
+                      id="coach-custom"
+                      value={customScenario}
+                      onChange={(e) => setCustomScenario(e.target.value)}
+                      placeholder={t('coach.customPlaceholder')}
+                      maxLength={500}
+                      style={{ minHeight: 64 }}
+                    />
+                  </div>
+                )}
+
+                <div className="coach-callbar">
+                  <label htmlFor="coach-difficulty">
+                    {t('coach.difficulty')}
+                    <select
+                      id="coach-difficulty"
+                      value={difficulty}
+                      onChange={(e) => setDifficulty(e.target.value as Difficulty)}
+                    >
+                      {DIFFICULTIES.map((d) => (
+                        <option key={d} value={d}>{t(`coach.diff.${d}`)}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <span>{t('coach.callTime')}: <b>{formatTime(elapsed)}</b></span>
+                  <button
+                    type="button"
+                    className={`btn sm${speak ? ' primary' : ''}`}
+                    aria-pressed={speak}
+                    onClick={toggleSpeak}
+                  >
+                    {speak ? t('coach.speakOn') : t('coach.speakOff')}
+                  </button>
+                </div>
+
+                {speak && (
+                  <div className="coach-callbar">
+                    <label htmlFor="coach-voice">
+                      {t('coach.voice')}
+                      <select id="coach-voice" value={voiceName} onChange={(e) => setVoiceName(e.target.value)}>
+                        <option value="">{t('coach.voiceDefault')}</option>
+                        {voices.map((v) => (
+                          <option key={`${v.name}-${v.lang}`} value={v.name}>{v.name} ({v.lang})</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label htmlFor="coach-rate">
+                      {t('coach.rate')}
+                      <input
+                        id="coach-rate"
+                        type="range"
+                        min={0.7}
+                        max={1.3}
+                        step={0.05}
+                        value={rate}
+                        onChange={(e) => setRate(Number(e.target.value))}
+                      />
+                      <b>{rate.toFixed(2)}×</b>
+                    </label>
+                  </div>
+                )}
+
+                <div className="chatlog" style={{ maxHeight: 400, marginTop: 14 }}>
+                  {turns.length === 0 && (
+                    <div className="chatmsg in"><div className="bubble">{t('coach.startHint')}</div></div>
+                  )}
+                  {turns.map((m, i) => (
+                    <div key={i} className={`chatmsg ${m.role === 'user' ? 'out' : 'in'}`}>
+                      <div className="bubble">{m.content}</div>
+                      <small>
+                        {m.role === 'user'
+                          ? t('coach.you')
+                          : m.model
+                            ? `${t('coach.prospect')} · ${t('ai.via', { model: m.model })}`
+                            : t('coach.prospect')}
+                      </small>
+                    </div>
+                  ))}
+                  {busy && <div className="chatmsg in"><div className="bubble">{t('coach.thinking')}</div></div>}
+                  <div ref={endRef} />
+                </div>
+
+                {hintError && <div className="form-error" style={{ marginTop: 10 }}>{t('coach.hintError')}</div>}
+                {hint && (
+                  <div className="scorepanel" style={{ marginTop: 12 }}>
+                    <div className="section-title" style={{ marginTop: 0 }}>{t('coach.hintTitle')}</div>
+                    <p style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>{hint.suggest}</p>
+                    {hint.objection && <p style={{ margin: '8px 0 0', fontSize: 13 }}><b>{t('live.objection')}:</b> {hint.objection}</p>}
+                    {hint.next_question && <p style={{ margin: '4px 0 0', fontSize: 13 }}><b>{t('live.nextQuestion')}:</b> {hint.next_question}</p>}
+                    {hint.sources.length > 0 && (
+                      <p className="helper" style={{ margin: '6px 0 0' }}>
+                        {t('coach.sources')}: {hint.sources.map((s) => s.title).join(' · ')}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {askError && <div className="form-error" style={{ marginTop: 10 }}>{t('coach.askError')}</div>}
+                {scoreError && <div className="form-error" style={{ marginTop: 10 }}>{scoreError}</div>}
+                {micMessage && <p className="helper" style={{ margin: '8px 0 0' }}>{micMessage}</p>}
+
+                <form className="noteform" style={{ margin: '10px 0 0' }} onSubmit={send}>
+                  <textarea
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    placeholder={t('coach.placeholder')}
+                    aria-label={t('coach.placeholder')}
+                    maxLength={1500}
+                  />
+                  <div className="row" style={{ flexWrap: 'wrap' }}>
+                    <button type="submit" className="btn primary sm" disabled={busy || !input.trim()}>
+                      {busy ? t('coach.thinking') : t('coach.send')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn sm coach-micbtn${listening ? ' on' : ''}`}
+                      aria-pressed={listening}
+                      onClick={toggleTalk}
+                    >
+                      {listening ? t('coach.listening') : t('coach.talk')}
+                    </button>
+                    <span className="coach-actions" style={{ marginLeft: 'auto' }}>
+                      <button type="button" className="btn sm" onClick={() => void getHint()} disabled={hintBusy || busy || turns.length === 0}>
+                        {hintBusy ? t('coach.hinting') : t('coach.hint')}
+                      </button>
+                      <button type="button" className="btn sm" onClick={getFeedback} disabled={scoring || busy || turns.length === 0}>
+                        {scoring ? t('coach.scoring') : t('coach.feedback')}
+                      </button>
+                      <button type="button" className="btn sm" onClick={reset} disabled={busy || turns.length === 0}>
+                        {t('coach.reset')}
+                      </button>
+                    </span>
+                  </div>
+                </form>
+
+                {feedback && (
+                  <div style={{ marginTop: 14 }}>
+                    <ScorePanel score={feedback} onPractice={practice} />
+                  </div>
                 )}
               </div>
-            )}
 
-            {askError && <div className="form-error" style={{ marginTop: 10 }}>{t('coach.askError')}</div>}
-            {scoreError && <div className="form-error" style={{ marginTop: 10 }}>{scoreError}</div>}
+              <div className="coach-side">
+                <div className="coach-card">
+                  <h4>{t('coach.scenarioLibrary')}</h4>
+                  <div className="coach-cats">
+                    {(['all', 'sales', 'objections', 'service'] as const).map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        className={`coach-cat${category === c ? ' on' : ''}`}
+                        onClick={() => setCategory(c)}
+                      >
+                        {t(`coach.category.${c}`)}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="coach-scenarios">
+                    {SCENARIOS.filter((s) => category === 'all' || SCENARIO_CATEGORY[s] === category).map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        className={`coach-scenario${scenario === s ? ' on' : ''}`}
+                        onClick={() => {
+                          setScenario(s);
+                          reset();
+                        }}
+                      >
+                        <b>{t(`coach.scenario.${s}`)}</b>
+                        <small>{t(`coach.category.${SCENARIO_CATEGORY[s]}`)}</small>
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className={`coach-scenario${scenario === 'custom' ? ' on' : ''}`}
+                      onClick={() => {
+                        setScenario('custom');
+                        reset();
+                      }}
+                    >
+                      <b>{t('coach.scenario.custom')}</b>
+                      <small>{t('coach.builder')}</small>
+                    </button>
+                  </div>
+                </div>
 
-            <form className="noteform" style={{ margin: '10px 0 0' }} onSubmit={send}>
-              <textarea
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                placeholder={t('coach.placeholder')}
-                aria-label={t('coach.placeholder')}
-                maxLength={1500}
-              />
-              <div className="row">
-                <button type="submit" className="btn primary sm" disabled={busy || !input.trim()}>
-                  {busy ? t('coach.thinking') : t('coach.send')}
-                </button>
+                <div className="coach-card">
+                  <h4>{t('coach.builder')}</h4>
+                  <p className="helper" style={{ margin: '0 0 8px' }}>{t('coach.builderHint')}</p>
+                  <div className="field" style={{ marginBottom: 8 }}>
+                    <label htmlFor="coach-idea">{t('coach.builderIdea')}</label>
+                    <textarea
+                      id="coach-idea"
+                      value={idea}
+                      onChange={(e) => setIdea(e.target.value)}
+                      placeholder={t('coach.builderIdeaPh')}
+                      maxLength={500}
+                      style={{ minHeight: 60 }}
+                    />
+                  </div>
+                  <div className="field" style={{ marginBottom: 8 }}>
+                    <label htmlFor="coach-idea-product">{t('coach.builderProduct')}</label>
+                    <select id="coach-idea-product" value={builderProduct} onChange={(e) => setBuilderProduct(e.target.value)}>
+                      <option value="">{t('coach.builderProductNone')}</option>
+                      {PRODUCTS.map((p) => (
+                        <option key={p} value={p}>{t(`product.${p}`)}</option>
+                      ))}
+                    </select>
+                  </div>
+                  {buildError && <div className="form-error" style={{ marginBottom: 8 }}>{t('coach.builderError')}</div>}
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    onClick={() => void buildScenario()}
+                    disabled={building || idea.trim().length < 5}
+                  >
+                    {building ? t('coach.building') : t('coach.builderBtn')}
+                  </button>
+                </div>
+
+                {persona && (
+                  <div className="coach-card">
+                    <h4>{t('coach.persona')}</h4>
+                    <div className="coach-persona">
+                      {persona.name && (
+                        <>
+                          <span>{t('coach.personaName')}</span>
+                          <p><b>{persona.name}</b>{persona.age ? ` · ${persona.age}` : ''}</p>
+                        </>
+                      )}
+                      {persona.occupation && (
+                        <>
+                          <span>{t('coach.personaOccupation')}</span>
+                          <p>{persona.occupation}</p>
+                        </>
+                      )}
+                      {persona.location && (
+                        <>
+                          <span>{t('coach.personaLocation')}</span>
+                          <p>{persona.location}</p>
+                        </>
+                      )}
+                      {persona.family && (
+                        <>
+                          <span>{t('coach.personaFamily')}</span>
+                          <p>{persona.family}</p>
+                        </>
+                      )}
+                      {persona.goal && (
+                        <>
+                          <span>{t('coach.personaGoal')}</span>
+                          <p>{persona.goal}</p>
+                        </>
+                      )}
+                      {persona.main_objection && (
+                        <>
+                          <span>{t('coach.personaObjection')}</span>
+                          <p>{persona.main_objection}</p>
+                        </>
+                      )}
+                      {persona.opening_line && (
+                        <>
+                          <span>{t('coach.personaOpening')}</span>
+                          <p>{persona.opening_line}</p>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {scenario === 'custom' && customScenario.trim().length >= 5 && (
+                  <div className="coach-card">
+                    <h4>{t('coach.savePreset')}</h4>
+                    <div className="field" style={{ marginBottom: 8 }}>
+                      <label htmlFor="coach-save-name">{t('coach.personaSave')}</label>
+                      <input
+                        id="coach-save-name"
+                        value={saveName}
+                        onChange={(e) => setSaveName(e.target.value)}
+                        placeholder={t('coach.personaSavePh')}
+                        maxLength={80}
+                      />
+                    </div>
+                    {presetError && <div className="form-error" style={{ marginBottom: 8 }}>{t('coach.presetError')}</div>}
+                    {presetNotice && <p className="savedmsg" style={{ marginBottom: 8 }}>{presetNotice}</p>}
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => void saveScenario()}
+                      disabled={savingPreset || !saveName.trim()}
+                    >
+                      {savingPreset ? t('coach.savingPreset') : t('coach.savePreset')}
+                    </button>
+                  </div>
+                )}
+
+                <div className="coach-card">
+                  <h4>{t('coach.presets')}</h4>
+                  {presets.length === 0 ? (
+                    <p className="helper" style={{ margin: 0 }}>{t('coach.presetsEmpty')}</p>
+                  ) : (
+                    <div className="stack" style={{ gap: 8, marginTop: 8 }}>
+                      {presets.map((p) => (
+                        <div key={p.id} className="coach-preset">
+                          <div>
+                            <b>{p.name}</b>
+                            {p.difficulty && <small>{t(`coach.diff.${p.difficulty}`)}</small>}
+                          </div>
+                          <div className="coach-actions">
+                            <button type="button" className="btn sm" onClick={() => usePreset(p)}>
+                              {t('coach.presetLoad')}
+                            </button>
+                            <button type="button" className="btn sm" onClick={() => void deletePreset(p.id)}>
+                              {t('coach.presetDelete')}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
-            </form>
-
-            {feedback && (
-              <div style={{ marginTop: 14 }}>
-                <ScorePanel score={feedback} onPractice={practice} />
-              </div>
-            )}
+            </div>
           </div>
         )}
 
         {tab === 'score' && (
-          <form className="panelpad" onSubmit={scoreTranscript}>
-            <div className="coachbar" style={{ marginBottom: 12 }}>
-              <div className="field" style={{ maxWidth: 320, marginBottom: 0, flex: '1 1 240px' }}>
-                <label htmlFor="score-scenario">{t('coach.scenario')}</label>
-                <select id="score-scenario" value={scoreScenario} onChange={(e) => setScoreScenario(e.target.value as Scenario | '')}>
-                  <option value="">—</option>
-                  {SCENARIOS.map((s) => (
-                    <option key={s} value={s}>{t(`coach.scenario.${s}`)}</option>
-                  ))}
-                </select>
+          <div>
+            <form className="panelpad" onSubmit={scoreTranscript}>
+              <div className="coachbar" style={{ marginBottom: 12 }}>
+                <div className="field" style={{ maxWidth: 320, marginBottom: 0, flex: '1 1 240px' }}>
+                  <label htmlFor="score-scenario">{t('coach.scenario')}</label>
+                  <select id="score-scenario" value={scoreScenario} onChange={(e) => setScoreScenario(e.target.value as Scenario | '')}>
+                    <option value="">—</option>
+                    {SCENARIOS.map((s) => (
+                      <option key={s} value={s}>{t(`coach.scenario.${s}`)}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field" style={{ maxWidth: 220, marginBottom: 0 }}>
+                  <label htmlFor="score-difficulty">{t('coach.difficulty')}</label>
+                  <select id="score-difficulty" value={difficulty} onChange={(e) => setDifficulty(e.target.value as Difficulty)}>
+                    {DIFFICULTIES.map((d) => (
+                      <option key={d} value={d}>{t(`coach.diff.${d}`)}</option>
+                    ))}
+                  </select>
+                </div>
               </div>
-              <div className="field" style={{ maxWidth: 220, marginBottom: 0 }}>
-                <label htmlFor="score-difficulty">{t('coach.difficulty')}</label>
-                <select id="score-difficulty" value={difficulty} onChange={(e) => setDifficulty(e.target.value as Difficulty)}>
-                  {DIFFICULTIES.map((d) => (
-                    <option key={d} value={d}>{t(`coach.diff.${d}`)}</option>
-                  ))}
-                </select>
+              <div className="field">
+                <label htmlFor="score-transcript">{t('coach.transcript')}</label>
+                <textarea
+                  id="score-transcript"
+                  value={transcript}
+                  onChange={(e) => setTranscript(e.target.value)}
+                  placeholder={t('coach.transcriptPlaceholder')}
+                  style={{ minHeight: 180 }}
+                  maxLength={10000}
+                />
               </div>
-            </div>
-            <div className="field">
-              <label htmlFor="score-transcript">{t('coach.transcript')}</label>
-              <textarea
-                id="score-transcript"
-                value={transcript}
-                onChange={(e) => setTranscript(e.target.value)}
-                placeholder={t('coach.transcriptPlaceholder')}
-                style={{ minHeight: 180 }}
-                maxLength={10000}
-              />
-            </div>
-            {pasteError && <div className="form-error">{t('coach.scoreError')}</div>}
-            <button type="submit" className="btn primary" disabled={pasteBusy || transcript.trim().length < 10}>
-              {pasteBusy ? t('coach.scoring') : t('coach.scoreBtn')}
-            </button>
-            {pasteScore && (
-              <div style={{ marginTop: 14 }}>
-                <ScorePanel score={pasteScore} onPractice={practice} />
-              </div>
-            )}
-          </form>
+              {pasteError && <div className="form-error">{t('coach.scoreError')}</div>}
+              <button type="submit" className="btn primary" disabled={pasteBusy || transcript.trim().length < 10}>
+                {pasteBusy ? t('coach.scoring') : t('coach.scoreBtn')}
+              </button>
+              {pasteScore && (
+                <div style={{ marginTop: 14 }}>
+                  <ScorePanel score={pasteScore} onPractice={practice} />
+                </div>
+              )}
+            </form>
+            <LineCoachPanel modelChoice={modelChoice} langCode={langCode} />
+          </div>
         )}
 
         {tab === 'case' && <CasePanel modelChoice={modelChoice} />}
-        {tab === 'progress' && <ProgressPanel onPractice={practice} />}
+        {tab === 'progress' && <ProgressPanel onPractice={practice} modelChoice={modelChoice} langCode={langCode} />}
         {tab === 'study' && <StudyPanel modelChoice={modelChoice} />}
         {tab === 'knowledge' && <KnowledgePanel />}
       </div>

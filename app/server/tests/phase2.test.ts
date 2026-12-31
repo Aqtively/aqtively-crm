@@ -251,7 +251,16 @@ describe('reports', () => {
 describe('AI assistant, reply draft, coach and call scoring', () => {
   it('reports AI as not configured and returns 503 without a key', async () => {
     const status = await app.inject({ method: 'GET', url: '/api/ai/status', headers: { cookie } });
-    expect(status.json()).toEqual({ configured: false, model: null, models: [], free_count: 0 });
+    expect(status.json()).toEqual({
+      configured: false,
+      model: null,
+      models: [],
+      free_count: 0,
+      providers: expect.arrayContaining([
+        expect.objectContaining({ key: 'openrouter', env: 'OPENROUTER_API_KEY', configured: false }),
+        expect.objectContaining({ key: 'custom', env: 'AI_API_KEY', configured: false }),
+      ]),
+    });
 
     const ask = await app.inject({
       method: 'POST',

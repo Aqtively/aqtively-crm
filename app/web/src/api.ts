@@ -479,11 +479,19 @@ export interface AiModelInfo {
   free: boolean;
 }
 
+export interface AiProviderStatus {
+  key: string;
+  label: string;
+  env: string;
+  configured: boolean;
+}
+
 export interface AiStatus {
   configured: boolean;
   model: string | null;
   models: AiModelInfo[];
   free_count: number;
+  providers?: AiProviderStatus[];
 }
 
 export type CallOutcome =
@@ -610,6 +618,57 @@ export interface CoachProgress {
   drills: { scenario: string; skill: string; score: number | null }[];
   trend: CoachSessionSummary[];
   recent: CoachSessionSummary[];
+}
+
+export interface CoachPersona {
+  name: string;
+  age: number | null;
+  occupation: string;
+  location: string;
+  family: string;
+  situation: string;
+  goal: string;
+  main_objection: string;
+  opening_line: string;
+}
+
+export interface CoachGeneratedScenario {
+  persona: CoachPersona;
+  summary: string;
+  difficulty: string;
+  model: string;
+  model_id: string;
+}
+
+export interface CoachScenarioPreset {
+  id: string;
+  name: string;
+  scenario: string;
+  difficulty: string | null;
+  persona: CoachPersona | null;
+  created_at: string;
+}
+
+export interface CoachLineFeedback {
+  score: number;
+  verdict: string;
+  strengths: string[];
+  fixes: string[];
+  stronger_lines: string[];
+  why: string;
+  model: string;
+  model_id: string;
+}
+
+export interface CoachPlan {
+  headline: string;
+  summary: string;
+  focus: { skill: string; why: string; drill: string; action: string }[];
+  week: { day: string; task: string }[];
+  metrics: string[];
+  note: string;
+  model: string;
+  model_id: string;
 }
 
 export interface KbDocument {
@@ -1290,6 +1349,47 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   coachProgress: () => request<CoachProgress>('/api/coach/progress'),
+  coachScenarioGenerate: (payload: {
+    idea: string;
+    difficulty?: string | null;
+    product?: string | null;
+    language?: 'en' | 'es' | null;
+    model?: string | null;
+  }) =>
+    request<CoachGeneratedScenario>('/api/coach/scenarios/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  coachScenarios: () => request<{ scenarios: CoachScenarioPreset[] }>('/api/coach/scenarios'),
+  saveCoachScenario: (payload: {
+    name: string;
+    scenario: string;
+    difficulty?: string | null;
+    persona?: CoachPersona | null;
+  }) =>
+    request<{ scenario: CoachScenarioPreset }>('/api/coach/scenarios', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteCoachScenario: (id: string) =>
+    request<{ ok: boolean }>(`/api/coach/scenarios/${id}`, { method: 'DELETE' }),
+  coachLine: (payload: {
+    line: string;
+    context?: string | null;
+    scenario?: string | null;
+    custom_scenario?: string | null;
+    language?: 'en' | 'es' | null;
+    model?: string | null;
+  }) =>
+    request<CoachLineFeedback>('/api/coach/line', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  coachPlan: (payload: { focus?: string | null; language?: 'en' | 'es' | null; model?: string | null }) =>
+    request<CoachPlan>('/api/coach/plan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   aiCase: (payload: CaseReviewInput) =>
     request<CaseReview>('/api/ai/case', {
       method: 'POST',

@@ -579,3 +579,231 @@ describe('case assistant', () => {
     expect(missingLead.statusCode).toBe(404);
   });
 });
+
+describe('coach studio: scenario builder, saved scenarios, line coach and plan', () => {
+  it('builds a prospect with AI, saves, lists and deletes saved scenarios per agent', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    let sentBody: { messages: { role: string; content: string }[] } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        sentBody = JSON.parse(String(init?.body));
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  name: 'Ray Carter',
+                  age: 58,
+                  occupation: 'Truck driver',
+                  location: 'Tampa, FL',
+                  family: 'Married, two adult children',
+                  situation: 'Ray wants to cover funeral costs so his children do not pay.',
+                  goal: 'Cover funeral costs',
+                  main_objection: 'Says every policy costs too much',
+                  opening_line: 'Who is this? I am on the road right now.',
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    const generated = await app.inject({
+      method: 'POST',
+      url: '/api/coach/scenarios/generate',
+      headers: { cookie },
+      payload: { idea: 'Truck driver, 58, wants funeral cover but says it costs too much', difficulty: 'hard', product: 'final_expense' },
+    });
+    expect(generated.statusCode).toBe(200);
+    const gen = generated.json();
+    expect(gen.persona).toMatchObject({ name: 'Ray Carter', age: 58, occupation: 'Truck driver', main_objection: 'Says every policy costs too much' });
+    expect(gen.summary).toContain('Ray Carter, 58, Truck driver');
+    expect(gen.summary.length).toBeLessThanOrEqual(500);
+    expect(gen.difficulty).toBe('hard');
+    expect(gen.model).toBe('gpt-4o-mini');
+    expect(sentBody).not.toBeNull();
+    expect(sentBody!.messages[1].content).toContain('Truck driver, 58');
+    expect(sentBody!.messages[0].content).toContain('Write in English');
+
+    const saved = await app.inject({
+      method: 'POST',
+      url: '/api/coach/scenarios',
+      headers: { cookie },
+      payload: {
+        name: 'Truck driver price objection',
+        scenario: gen.summary,
+        difficulty: 'hard',
+        persona: gen.persona,
+      },
+    });
+    expect(saved.statusCode).toBe(201);
+    const preset = saved.json().scenario;
+    expect(preset).toMatchObject({ name: 'Truck driver price objection', difficulty: 'hard' });
+    expect(preset.persona.name).toBe('Ray Carter');
+
+    const list = await app.inject({ method: 'GET', url: '/api/coach/scenarios', headers: { cookie } });
+    expect(list.json().scenarios).toHaveLength(1);
+    expect(list.json().scenarios[0].id).toBe(preset.id);
+
+    // Another agent sees no saved scenarios and cannot delete this one.
+    const otherEmail = 'agent3@test.local';
+    await db.query(
+      `INSERT INTO users (id, tenant_id, email, email_normalized, password_hash, full_name, role)
+       VALUES ($1, $2, $3, $3, $4, 'Agent Three', 'agent')`,
+      [uuid(), TENANT_A, otherEmail, await hashPassword(OWNER_PASSWORD)],
+    );
+    const otherLogin = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: otherEmail, password: OWNER_PASSWORD } });
+    const raw = otherLogin.headers['set-cookie'];
+    const otherCookie = (Array.isArray(raw) ? raw[0] : String(raw)).split(';')[0];
+    const otherList = await app.inject({ method: 'GET', url: '/api/coach/scenarios', headers: { cookie: otherCookie } });
+    expect(otherList.json().scenarios).toHaveLength(0);
+    const otherDel = await app.inject({ method: 'DELETE', url: `/api/coach/scenarios/${preset.id}`, headers: { cookie: otherCookie } });
+    expect(otherDel.statusCode).toBe(404);
+
+    const del = await app.inject({ method: 'DELETE', url: `/api/coach/scenarios/${preset.id}`, headers: { cookie } });
+    expect(del.statusCode).toBe(200);
+    expect(del.json()).toEqual({ ok: true });
+    const after = await app.inject({ method: 'GET', url: '/api/coach/scenarios', headers: { cookie } });
+    expect(after.json().scenarios).toHaveLength(0);
+
+    const audit = await db.query("select action from audit_events where action like 'coach.scenario_%' order by action");
+    expect(audit.rows.map((r) => r.action)).toEqual(['coach.scenario_deleted', 'coach.scenario_saved']);
+
+    expect((await app.inject({ method: 'GET', url: '/api/coach/scenarios' })).statusCode).toBe(401);
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/api/coach/scenarios',
+      headers: { cookie },
+      payload: { name: '', scenario: 'short' },
+    });
+    expect(bad.statusCode).toBe(422);
+  });
+
+  it('coaches one line with compliance-aware stronger options', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    let sentBody: { messages: { role: string; content: string }[] } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        sentBody = JSON.parse(String(init?.body));
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  score: 4,
+                  verdict: 'Clear ask, but the urgency is not true and it may pressure the client.',
+                  strengths: ['Names the product'],
+                  fixes: ['Remove the false deadline'],
+                  stronger_lines: [
+                    'Before we talk price, can I ask what monthly amount feels comfortable?',
+                    'I can send you two options today so you can compare them with your wife.',
+                  ],
+                  why: 'It replaces pressure with a question and a clear next step.',
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/coach/line',
+      headers: { cookie },
+      payload: {
+        line: 'You need to buy this policy today or the price goes up.',
+        context: 'I need to talk to my wife first.',
+        language: 'es',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ score: 4, model: 'gpt-4o-mini' });
+    expect(res.json().stronger_lines).toHaveLength(2);
+    expect(res.json().fixes).toEqual(['Remove the false deadline']);
+    expect(sentBody).not.toBeNull();
+    expect(sentBody!.messages[0].content).toContain('compliance risk');
+    expect(sentBody!.messages[0].content).toContain('Write in Spanish');
+    expect(sentBody!.messages[1].content).toContain('I need to talk to my wife first.');
+    expect(sentBody!.messages[1].content).toContain('buy this policy today');
+
+    expect((await app.inject({ method: 'POST', url: '/api/coach/line', payload: { line: 'Hello there' } })).statusCode).toBe(401);
+    const short = await app.inject({ method: 'POST', url: '/api/coach/line', headers: { cookie }, payload: { line: 'Hi' } });
+    expect(short.statusCode).toBe(422);
+  });
+
+  it('builds a personal coaching plan from saved sessions and audits it', async () => {
+    process.env.AI_API_KEY = 'test-key';
+    const userRes = await db.query('select id from users where tenant_id = $1 and email_normalized = $2', [TENANT_A, OWNER_EMAIL]);
+    const userId = userRes.rows[0].id as string;
+    await db.query(
+      `INSERT INTO coach_sessions (id, tenant_id, user_id, source, scenario, difficulty, score, summary, rubric, compliance_flags, created_at)
+       VALUES ($1, $2, $3, 'roleplay', 'final_expense', 'normal', 78, 'Good call, weak discovery.', $4, '[]', $5)`,
+      [
+        uuid(),
+        TENANT_A,
+        userId,
+        JSON.stringify([
+          { key: 'opening', score: 8, note: 'Clear intro.' },
+          { key: 'discovery', score: 5, note: 'Skipped budget questions.' },
+        ]),
+        new Date().toISOString(),
+      ],
+    );
+
+    let sentBody: { messages: { role: string; content: string }[] } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        sentBody = JSON.parse(String(init?.body));
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  headline: 'Sharpen discovery in three calls',
+                  summary: 'You open well. Ask about budget before you present.',
+                  focus: [
+                    { skill: 'discovery', why: 'Average 5/10.', drill: 'policy_review', action: 'Ask the monthly budget question in the first two minutes.' },
+                  ],
+                  week: [
+                    { day: 'Day 1', task: 'Run one policy review drill.' },
+                    { day: 'Day 3', task: 'Score a real call.' },
+                  ],
+                  metrics: ['Discovery average above 7', 'Last 5 calls average above 80'],
+                  note: 'Small daily reps win.',
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/coach/plan',
+      headers: { cookie },
+      payload: { focus: 'Ask better discovery questions' },
+    });
+    expect(res.statusCode).toBe(200);
+    const plan = res.json();
+    expect(plan).toMatchObject({ headline: 'Sharpen discovery in three calls', model: 'gpt-4o-mini' });
+    expect(plan.focus[0]).toMatchObject({ skill: 'discovery', drill: 'policy_review' });
+    expect(plan.week).toHaveLength(2);
+    expect(plan.metrics).toHaveLength(2);
+    expect(sentBody).not.toBeNull();
+    const userContent = sentBody!.messages[1].content;
+    expect(userContent).toContain('"sessions":1');
+    expect(userContent).toContain('discovery');
+    expect(userContent).toContain('Ask better discovery questions');
+
+    const audit = await db.query("select 1 from audit_events where action = 'ai.coach_plan'");
+    expect(audit.rowCount).toBe(1);
+
+    expect((await app.inject({ method: 'POST', url: '/api/coach/plan', payload: {} })).statusCode).toBe(401);
+  });
+});

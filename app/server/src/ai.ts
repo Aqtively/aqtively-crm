@@ -5,9 +5,13 @@ import type {
   AiAssistantInput,
   AiCaseInput,
   AiCoachInput,
+  AiCoachLineInput,
+  AiCoachPlanInput,
+  AiCoachScenarioInput,
   AiLiveInput,
   AiScoreInput,
   AiStudyInput,
+  CoachScenarioSaveInput,
   MediaScriptAssistInput,
   CoachDifficulty,
   CoachScenario,
@@ -42,12 +46,30 @@ export interface AiModelInfo {
   free: boolean;
 }
 
+export interface AiProviderStatus {
+  key: string;
+  label: string;
+  env: string;
+  configured: boolean;
+}
+
 export interface AiStatus {
   configured: boolean;
   model: string | null;
   models: AiModelInfo[];
   free_count: number;
+  providers: AiProviderStatus[];
 }
+
+// Provider keys shown as connection cards in the AI Coach Studio.
+const PROVIDER_ENV: { key: string; label: string; env: string }[] = [
+  { key: 'openrouter', label: 'OpenRouter', env: 'OPENROUTER_API_KEY' },
+  { key: 'groq', label: 'Groq', env: 'GROQ_API_KEY' },
+  { key: 'gemini', label: 'Google Gemini', env: 'GEMINI_API_KEY' },
+  { key: 'anthropic', label: 'Anthropic Claude', env: 'ANTHROPIC_API_KEY' },
+  { key: 'deepseek', label: 'DeepSeek', env: 'DEEPSEEK_API_KEY' },
+  { key: 'custom', label: 'Custom endpoint', env: 'AI_API_KEY' },
+];
 
 interface ModelSpec {
   model: string;
@@ -282,6 +304,7 @@ export async function aiStatus(): Promise<AiStatus> {
     model: nextModelLabel(entries),
     models,
     free_count: models.filter((m) => m.free).length,
+    providers: PROVIDER_ENV.map((p) => ({ ...p, configured: Boolean(env(p.env)) })),
   };
 }
 
@@ -626,7 +649,8 @@ export async function coachReply(
           `Difficulty: ${difficulty}. ${DIFFICULTY_GUIDE[difficulty]} ` +
           'Stay in character as the prospect. Reply like a real person on a phone call: 1 to 3 short sentences. ' +
           'Share realistic details when asked (age, family, budget, goals) and raise natural concerns or objections. ' +
-          'Never break character, never give insurance advice, never approve or sell a policy. Do not mention that you are an AI.' +
+          'Never break character, never give insurance advice, never approve or sell a policy. Do not mention that you are an AI. ' +
+          'Reply in the language the agent uses (English or Spanish).' +
           kbSection,
       },
       ...history,
@@ -966,6 +990,363 @@ export async function coachProgress(client: Db, tenantId: string, userId: string
     trend: rows.slice(0, 12).reverse().map(toSummary),
     recent: rows.slice(0, 10).map(toSummary),
   };
+}
+
+// ---------- AI Coach Studio: scenario builder, saved scenarios, line coach and plan ----------
+export interface CoachPersona {
+  name: string;
+  age: number | null;
+  occupation: string;
+  location: string;
+  family: string;
+  situation: string;
+  goal: string;
+  main_objection: string;
+  opening_line: string;
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> {
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new DomainError('ai_bad_response', 502, 'The AI answer could not be read.');
+  try {
+    return JSON.parse(raw.slice(start, end + 1)) as Record<string, unknown>;
+  } catch {
+    throw new DomainError('ai_bad_response', 502, 'The AI answer could not be read.');
+  }
+}
+
+function strOf(v: unknown, max: number): string {
+  return typeof v === 'string' ? v.trim().slice(0, max) : '';
+}
+
+function listOf(v: unknown, maxItems = 4, maxChars = 400): string[] {
+  return Array.isArray(v)
+    ? v
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => x.trim().slice(0, maxChars))
+        .slice(0, maxItems)
+    : [];
+}
+
+function toPersona(obj: Record<string, unknown>): CoachPersona {
+  const ageRaw = Number(obj.age);
+  return {
+    name: strOf(obj.name, 80),
+    age: Number.isFinite(ageRaw) && ageRaw > 0 ? Math.max(18, Math.min(100, Math.round(ageRaw))) : null,
+    occupation: strOf(obj.occupation, 120),
+    location: strOf(obj.location, 120),
+    family: strOf(obj.family, 300),
+    situation: strOf(obj.situation, 600),
+    goal: strOf(obj.goal, 300),
+    main_objection: strOf(obj.main_objection ?? obj.objection, 300),
+    opening_line: strOf(obj.opening_line, 500),
+  };
+}
+
+function coachLanguageRule(lang: 'en' | 'es' | null | undefined): string {
+  return lang === 'es' ? ' Write in Spanish.' : ' Write in English.';
+}
+
+/** Build a realistic prospect profile for role-play from one short agent idea. */
+export async function coachGenerateScenario(input: AiCoachScenarioInput): Promise<{
+  persona: CoachPersona;
+  summary: string;
+  difficulty: CoachDifficulty;
+  model: string;
+  model_id: string;
+}> {
+  const difficulty: CoachDifficulty = input.difficulty ?? 'normal';
+  const result = await chat(
+    [
+      {
+        role: 'system',
+        content:
+          'You build realistic life insurance sales practice scenarios for licensed agents in the United States. ' +
+          'Create ONE realistic prospective client from the agent idea. Use a common fictional name; never describe a real person. ' +
+          'Never promise approval or invent carrier names, rates or policy terms. ' +
+          'Return ONLY a JSON object with this exact shape: ' +
+          '{"name": string, "age": number (18 to 100), "occupation": string, "location": string (US city and state), ' +
+          '"family": string, "situation": string (2 or 3 sentences), "goal": string, "main_objection": string, ' +
+          '"opening_line": string (the first line the prospect says on the call)}. ' +
+          'Keep every value short and concrete. Do not add extra keys.' +
+          coachLanguageRule(input.language),
+      },
+      {
+        role: 'user',
+        content:
+          `Agent idea: ${input.idea}` +
+          `${input.product ? `\nProduct focus: ${input.product.replace(/_/g, ' ')}` : ''}` +
+          `\nDifficulty: ${difficulty}. ${DIFFICULTY_GUIDE[difficulty]}`,
+      },
+    ],
+    { temperature: 0.8, maxTokens: 600, modelId: input.model ?? null },
+  );
+  const persona = toPersona(parseJsonObject(result.text));
+  const summary = [
+    persona.name ? `${persona.name}${persona.age ? `, ${persona.age}` : ''}${persona.occupation ? `, ${persona.occupation}` : ''}.` : '',
+    persona.situation,
+    persona.goal ? `Goal: ${persona.goal}` : '',
+    persona.main_objection ? `Main objection: ${persona.main_objection}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .slice(0, 500);
+  return { persona, summary, difficulty, model: result.model, model_id: result.modelId };
+}
+
+export interface CoachLineFeedback {
+  score: number;
+  verdict: string;
+  strengths: string[];
+  fixes: string[];
+  stronger_lines: string[];
+  why: string;
+  model: string;
+  model_id: string;
+}
+
+/** Grade one line the agent said or plans to say, with stronger compliant options. */
+export async function coachLineFeedback(input: AiCoachLineInput): Promise<CoachLineFeedback> {
+  let scenarioLine = '';
+  try {
+    if ((input.custom_scenario ?? '').trim() || input.scenario) scenarioLine = `Scenario: ${resolveScenario(input)}\n`;
+  } catch {
+    scenarioLine = '';
+  }
+  const result = await chat(
+    [
+      {
+        role: 'system',
+        content:
+          `${BASE_RULES}\n\nYou are an elite sales coach for licensed life insurance agents. ` +
+          'The agent gives you ONE line they said or plan to say. Grade that line from 0 to 10 for impact, clarity and compliance. ' +
+          'Point out what works and what to fix. Give 2 or 3 stronger lines that sound natural out loud and stay compliant. ' +
+          'Never suggest pressure, false urgency, guaranteed returns or approval, misleading claims, or legal, tax or medical advice. ' +
+          'If the line has a compliance risk, say it clearly in fixes. ' +
+          'Return ONLY a JSON object with this exact shape: ' +
+          '{"score": number, "verdict": string, "strengths": string[], "fixes": string[], "stronger_lines": string[], "why": string}. ' +
+          'Use at most 3 short items per list. "why" explains in 1 or 2 sentences how the stronger lines work.' +
+          coachLanguageRule(input.language),
+      },
+      {
+        role: 'user',
+        content: `${scenarioLine}${input.context ? `Prospect said: ${input.context}\n` : ''}Agent line: ${input.line}`,
+      },
+    ],
+    { temperature: 0.3, maxTokens: 700, modelId: input.model ?? null },
+  );
+  const obj = parseJsonObject(result.text);
+  const scoreRaw = Number(obj.score);
+  return {
+    score: Number.isFinite(scoreRaw) ? Math.max(0, Math.min(10, Math.round(scoreRaw))) : 0,
+    verdict: strOf(obj.verdict, 600),
+    strengths: listOf(obj.strengths, 3, 300),
+    fixes: listOf(obj.fixes, 3, 300),
+    stronger_lines: listOf(obj.stronger_lines, 3, 500),
+    why: strOf(obj.why, 600),
+    model: result.model,
+    model_id: result.modelId,
+  };
+}
+
+export interface CoachPlanFocus {
+  skill: string;
+  why: string;
+  drill: string;
+  action: string;
+}
+
+export interface CoachPlanWeek {
+  day: string;
+  task: string;
+}
+
+export interface CoachPlan {
+  headline: string;
+  summary: string;
+  focus: CoachPlanFocus[];
+  week: CoachPlanWeek[];
+  metrics: string[];
+  note: string;
+  model: string;
+  model_id: string;
+}
+
+/** Personal coaching plan built from the agent's saved coach sessions. */
+export async function coachPlan(
+  client: Db,
+  tenantId: string,
+  userId: string,
+  input: AiCoachPlanInput,
+  ip?: string | null,
+): Promise<CoachPlan> {
+  const progress = await coachProgress(client, tenantId, userId);
+  const data = {
+    totals: progress.totals,
+    readiness: progress.readiness,
+    skills: progress.skills,
+    drills: progress.drills,
+    recent: progress.recent.map((r) => ({
+      score: r.score,
+      scenario: r.scenario,
+      difficulty: r.difficulty,
+      source: r.source,
+      date: String(r.created_at).slice(0, 10),
+      summary: r.summary,
+    })),
+  };
+  const drillOptions = Object.entries(SKILL_TO_SCENARIO)
+    .map(([skill, scenario]) => `${skill}: ${scenario}`)
+    .join(', ');
+  const result = await chat(
+    [
+      {
+        role: 'system',
+        content:
+          `${BASE_RULES}\n\nYou are an elite sales coach for licensed life insurance agents. ` +
+          'Build a short, practical coaching plan from the agent progress data below. Use only this data. ' +
+          'If the agent has no scored calls yet, give a starter plan for a new agent. ' +
+          'Rubric skill keys are: opening, discovery, accuracy, objections, compliance, next_step. ' +
+          `Recommended drill ids by skill: ${drillOptions}. ` +
+          'Never promise results or approval, and never advise pressure or misleading claims. ' +
+          'Return ONLY a JSON object with this exact shape: ' +
+          '{"headline": string, "summary": string, "focus": [{"skill": string, "why": string, "drill": string, "action": string}], ' +
+          '"week": [{"day": string, "task": string}], "metrics": string[], "note": string}. ' +
+          'focus: 2 or 3 items; use a rubric skill key in "skill"; "drill" names a practice drill (use the recommended drill id when it fits); ' +
+          '"action" is one concrete habit to use on the next live call. ' +
+          'week: 4 to 6 short tasks across the next 7 days (day like "Day 1" or "Monday"). ' +
+          'metrics: 2 or 3 numbers to watch from the Progress tab. note: one short motivational sentence.' +
+          coachLanguageRule(input.language),
+      },
+      {
+        role: 'user',
+        content: `Agent progress data (JSON):\n${JSON.stringify(data)}${input.focus ? `\nAgent focus request: ${input.focus}` : ''}`,
+      },
+    ],
+    { temperature: 0.4, maxTokens: 900, modelId: input.model ?? null },
+  );
+  const obj = parseJsonObject(result.text);
+  const focus: CoachPlanFocus[] = [];
+  if (Array.isArray(obj.focus)) {
+    for (const item of obj.focus.slice(0, 3)) {
+      if (!item || typeof item !== 'object') continue;
+      const f = item as Record<string, unknown>;
+      const skill = strOf(f.skill, 40);
+      if (!skill) continue;
+      focus.push({ skill, why: strOf(f.why, 400), drill: strOf(f.drill, 200), action: strOf(f.action, 400) });
+    }
+  }
+  const week: CoachPlanWeek[] = [];
+  if (Array.isArray(obj.week)) {
+    for (const item of obj.week.slice(0, 7)) {
+      if (!item || typeof item !== 'object') continue;
+      const w = item as Record<string, unknown>;
+      const task = strOf(w.task, 300);
+      if (!task) continue;
+      week.push({ day: strOf(w.day, 40), task });
+    }
+  }
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'ai.coach_plan', 'user', $2, $3, $4)`,
+    [tenantId, userId, JSON.stringify({ readiness: progress.readiness, sessions: progress.totals.sessions, model_id: result.modelId }), ip ?? null],
+  );
+  return {
+    headline: strOf(obj.headline, 160),
+    summary: strOf(obj.summary, 1200),
+    focus,
+    week,
+    metrics: listOf(obj.metrics, 3, 200),
+    note: strOf(obj.note, 400),
+    model: result.model,
+    model_id: result.modelId,
+  };
+}
+
+export interface CoachScenarioPreset {
+  id: string;
+  name: string;
+  scenario: string;
+  difficulty: string | null;
+  persona: CoachPersona | null;
+  created_at: string;
+}
+
+function personaFromDb(raw: string | null): CoachPersona | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return toPersona(parsed as Record<string, unknown>);
+  } catch {
+    return null;
+  }
+}
+
+export async function listCoachScenarios(client: Db, tenantId: string, userId: string): Promise<CoachScenarioPreset[]> {
+  const res = await client.query(
+    `select id, name, scenario, difficulty, persona, created_at
+       from coach_scenarios
+      where tenant_id = $1 and user_id = $2
+      order by created_at desc limit 50`,
+    [tenantId, userId],
+  );
+  return (
+    res.rows as { id: string; name: string; scenario: string; difficulty: string | null; persona: string | null; created_at: string }[]
+  ).map((r) => ({
+    id: r.id,
+    name: r.name,
+    scenario: r.scenario,
+    difficulty: r.difficulty ?? null,
+    persona: personaFromDb(r.persona),
+    created_at: r.created_at,
+  }));
+}
+
+export async function saveCoachScenario(
+  client: Db,
+  tenantId: string,
+  userId: string,
+  input: CoachScenarioSaveInput,
+  ip?: string | null,
+): Promise<CoachScenarioPreset> {
+  const id = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
+  const personaBuilt = input.persona ? toPersona(input.persona as unknown as Record<string, unknown>) : null;
+  const hasPersona = personaBuilt !== null && Object.values(personaBuilt).some((v) => v !== '' && v !== null);
+  const persona = hasPersona ? personaBuilt : null;
+  await client.query(
+    `insert into coach_scenarios (id, tenant_id, user_id, name, scenario, difficulty, persona, created_at)
+     values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [id, tenantId, userId, input.name, input.scenario, input.difficulty ?? null, persona ? JSON.stringify(persona) : null, createdAt],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'coach.scenario_saved', 'coach_scenario', $3, $4, $5)`,
+    [tenantId, userId, id, JSON.stringify({ name: input.name, difficulty: input.difficulty ?? null }), ip ?? null],
+  );
+  return { id, name: input.name, scenario: input.scenario, difficulty: input.difficulty ?? null, persona, created_at: createdAt };
+}
+
+export async function deleteCoachScenario(
+  client: Db,
+  tenantId: string,
+  userId: string,
+  id: string,
+  ip?: string | null,
+): Promise<{ ok: true }> {
+  const res = await client.query(
+    `delete from coach_scenarios where id = $1 and tenant_id = $2 and user_id = $3 returning id, name`,
+    [id, tenantId, userId],
+  );
+  if (res.rowCount === 0) throw new DomainError('not_found', 404, 'Scenario not found.');
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'coach.scenario_deleted', 'coach_scenario', $3, $4, $5)`,
+    [tenantId, userId, id, JSON.stringify({ name: (res.rows[0] as { name: string }).name }), ip ?? null],
+  );
+  return { ok: true };
 }
 
 interface SourceRef {

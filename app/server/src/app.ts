@@ -12,7 +12,7 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaVoiceImportSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, mediaPhotoAvatarSchema, mediaProjectSchema, mediaProjectUpdateSchema, mediaScriptAssistSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
+import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, coachScenarioGenSchema, coachScenarioSaveSchema, coachLineSchema, coachPlanSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaVoiceImportSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, mediaPhotoAvatarSchema, mediaProjectSchema, mediaProjectUpdateSchema, mediaScriptAssistSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
   dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema,
   contactUpdateSchema, leadEmailSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
@@ -45,7 +45,10 @@ import {
 import { agentReply, getConversation, listConversations, startChat, visitorMessages, visitorSend } from './inbox.js';
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
-import { aiStatus, assistantAsk, caseReview, coachProgress, coachReply, liveSuggest, scoreCall, studioScript, studyAnswer, suggestReply } from './ai.js';
+import {
+  aiStatus, assistantAsk, caseReview, coachGenerateScenario, coachLineFeedback, coachPlan, coachProgress, coachReply, deleteCoachScenario,
+  listCoachScenarios, liveSuggest, saveCoachScenario, scoreCall, studioScript, studyAnswer, suggestReply,
+} from './ai.js';
 import { addDocument, deleteDocument, listDocuments } from './knowledge.js';
 import {
   claimJob, completeJob, createAvatarVideoJob, createPhotoAvatar, createProject, createSpeechJob, createVoiceClone, deleteProject,
@@ -1048,7 +1051,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     try {
       return await coachReply(pool, config.tenantId, parsed.data);
     } catch (e) {
-      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
   });
@@ -1062,7 +1065,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     try {
       return await scoreCall(parsed.data, pool, config.tenantId, user.id);
     } catch (e) {
-      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
   });
@@ -1087,7 +1090,84 @@ export async function buildApp(): Promise<FastifyInstance> {
     try {
       return await coachProgress(pool, config.tenantId, user.id);
     } catch (e) {
-      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  // ---------- AI Coach Studio: scenario builder, saved scenarios, line coach and plan ----------
+  app.post('/api/coach/scenarios/generate', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = coachScenarioGenSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await coachGenerateScenario(parsed.data);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.get('/api/coach/scenarios', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const scenarios = await withTenant(config.tenantId, (c) => listCoachScenarios(c, config.tenantId, user.id));
+    return { scenarios };
+  });
+
+  app.post('/api/coach/scenarios', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = coachScenarioSaveSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const scenario = await withTenant(config.tenantId, (c) => saveCoachScenario(c, config.tenantId, user.id, parsed.data, req.ip));
+      return reply.code(201).send({ scenario });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.delete('/api/coach/scenarios/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteCoachScenario(c, config.tenantId, user.id, id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.post('/api/coach/line', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = coachLineSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await coachLineFeedback(parsed.data);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.post('/api/coach/plan', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = coachPlanSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => coachPlan(c, config.tenantId, user.id, parsed.data, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
   });
