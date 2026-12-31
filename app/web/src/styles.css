@@ -816,6 +816,19 @@ body:has(.dialbar) .queuebar{bottom:140px}
 .coach-cue{font-size:12.5px;font-weight:600;margin:0}
 .coach-line-result{margin-top:14px}
 .coach-micbtn.on{background:#b23b3b;color:#fff;border-color:#b23b3b}
+.coach-livebar{margin:10px 0 0;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--soft)}
+.coach-livebar.on{border-color:#2563eb;background:rgba(37,99,235,.06)}
+.coach-livebtn{width:100%;justify-content:center;font-weight:700}
+.coach-live-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.coach-live-state{display:inline-flex;align-items:center;gap:8px;font-weight:700;font-size:13px;margin-right:auto}
+.coach-live-dot{width:9px;height:9px;border-radius:50%;background:#2563eb;display:inline-block;animation:coachLivePulse 1.2s ease-in-out infinite}
+.coach-live-state.listening .coach-live-dot{background:#16a34a}
+.coach-live-state.speaking .coach-live-dot{background:#2563eb}
+.coach-live-state.thinking .coach-live-dot{background:#b07d1a}
+@keyframes coachLivePulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
+.chatmsg.live .bubble{border-style:dashed;opacity:.9}
+.coach-live-caret{display:inline-block;width:7px;height:14px;margin-left:4px;vertical-align:-2px;background:currentColor;opacity:.6;animation:coachLivePulse 1s steps(2) infinite}
+@media (prefers-reduced-motion:reduce){.coach-live-dot,.coach-live-caret{animation:none}}
 @media (max-width:980px){.coach-studio-grid{grid-template-columns:1fr}}
 .jdi-table{width:100%;border-collapse:collapse;font-size:12.5px;min-width:680px}
 .jdi-table th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);padding:6px 8px;border-bottom:1px solid var(--line)}

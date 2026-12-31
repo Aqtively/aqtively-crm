@@ -188,6 +188,8 @@ function env(name: string): string {
 }
 
 // Live model list for any OpenAI-compatible provider. Cached for one hour; empty on failure.
+// A failed lookup is cached for 5 minutes, so a wrong base URL cannot slow down every AI call.
+const MODEL_LIST_RETRY_MS = 5 * 60 * 1000;
 const modelListCache = new Map<string, { at: number; models: string[] }>();
 async function openAiModelList(baseUrl: string, apiKey: string): Promise<string[]> {
   const hit = modelListCache.get(baseUrl);
@@ -197,16 +199,66 @@ async function openAiModelList(baseUrl: string, apiKey: string): Promise<string[
       headers: { Accept: 'application/json', Authorization: `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(5_000),
     });
-    if (!res.ok) return hit?.models ?? [];
+    if (!res.ok) throw new Error(`http_${res.status}`);
     const data = (await res.json()) as { data?: { id?: string }[] };
     const models = (data.data ?? [])
       .map((m) => (typeof m.id === 'string' ? m.id.trim() : ''))
       .filter((id) => id.length > 0 && !/embed|rerank|whisper|tts|moderation|image|audio/i.test(id))
       .slice(0, 12);
-    if (models.length > 0) modelListCache.set(baseUrl, { at: Date.now(), models });
+    if (models.length === 0) throw new Error('empty_catalog');
+    modelListCache.set(baseUrl, { at: Date.now(), models });
     return models;
   } catch {
+    modelListCache.set(baseUrl, { at: Date.now() - (60 * 60 * 1000 - MODEL_LIST_RETRY_MS), models: hit?.models ?? [] });
     return hit?.models ?? [];
+  }
+}
+
+// Free Gemini models. Google retires old model names, so the list is read live and
+// only falls back to these names when the lookup fails.
+const GEMINI_FALLBACK_MODELS: ModelSpec[] = [
+  { model: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Google free)', free: true },
+  { model: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite (Google free)', free: true },
+  { model: 'gemini-flash-latest', label: 'Gemini Flash Latest (Google free)', free: true },
+];
+let geminiCache: { at: number; models: ModelSpec[] } | null = null;
+function geminiRank(id: string): number {
+  const lower = id.toLowerCase();
+  // Newest stable version first, then the fastest family: flash-lite, flash, pro.
+  const v = lower.match(/gemini-(\d+)(?:\.(\d+))?/);
+  const version = v ? Number(v[1]) * 100 + Number(v[2] ?? 0) : 0;
+  const family = lower.includes('flash-lite') ? 0 : lower.includes('flash') ? 1 : lower.includes('pro') ? 2 : 3;
+  const preview = lower.includes('preview') ? 1 : 0;
+  return -version * 10 + family + preview * 5;
+}
+async function geminiFreeModels(apiKey: string): Promise<ModelSpec[]> {
+  if (geminiCache && Date.now() - geminiCache.at < 60 * 60 * 1000) return geminiCache.models;
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) throw new Error(`http_${res.status}`);
+    const data = (await res.json()) as { models?: { name?: string; supportedGenerationMethods?: string[] }[] };
+    const models = (data.models ?? [])
+      .filter((m) => {
+        const name = (m.name ?? '').replace(/^models\//, '');
+        if (!name.startsWith('gemini-')) return false;
+        if (/tts|image|audio|embed|live|native|computer|robotics|deep-research/i.test(name)) return false;
+        const methods = m.supportedGenerationMethods;
+        return !Array.isArray(methods) || methods.includes('generateContent');
+      })
+      .map((m) => (m.name ?? '').replace(/^models\//, ''))
+      .sort((a, b) => geminiRank(a) - geminiRank(b) || a.localeCompare(b))
+      .slice(0, 4)
+      .map((model) => ({ model, label: prettyModel('Gemini', model), free: true }));
+    if (models.length === 0) throw new Error('empty_catalog');
+    geminiCache = { at: Date.now(), models };
+    return models;
+  } catch {
+    const fallback = geminiCache?.models ?? GEMINI_FALLBACK_MODELS;
+    geminiCache = { at: Date.now() - (60 * 60 * 1000 - MODEL_LIST_RETRY_MS), models: fallback };
+    return fallback;
   }
 }
 
@@ -267,17 +319,15 @@ async function configuredProviders(): Promise<ProviderDef[]> {
   const geminiKey = env('GEMINI_API_KEY');
   if (geminiKey) {
     const custom = envModels('GEMINI_MODELS');
-    const defaults: ModelSpec[] = [
-      { model: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Google free)', free: true },
-      { model: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Google free)', free: true },
-    ];
     out.push({
       key: 'gemini',
       label: 'Google Gemini',
       baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
       apiKey: geminiKey,
       kind: 'openai',
-      models: custom ? custom.map((m) => ({ model: m, label: prettyModel('Gemini', m), free: true })) : defaults,
+      models: custom
+        ? custom.map((m) => ({ model: m, label: prettyModel('Gemini', m), free: true }))
+        : await geminiFreeModels(geminiKey),
     });
   }
 
@@ -558,18 +608,26 @@ async function chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<Ch
     throw new DomainError('ai_not_configured', 503, 'Add a free AI key to turn on AI.');
   }
   const free = entries.filter((e) => e.info.free);
+  const paid = entries.filter((e) => !e.info.free);
   const pool = free.length > 0 ? free : entries;
 
   const pinned = opts.modelId ? entries.find((e) => e.info.id === opts.modelId) : undefined;
   const start = cursor % pool.length;
   const rotated = [...pool.slice(start), ...pool.slice(0, start)];
-  const candidates = pinned ? [pinned, ...rotated.filter((e) => e.info.id !== pinned.info.id)] : rotated;
   const now = Date.now();
   const cooling = (e: ModelEntry) => (failureCooldown.get(e.info.id) ?? 0) > now;
-  // Healthy models keep their order; recently failed ones move to the back (a pinned model stays first).
-  const ordered = pinned
-    ? [candidates[0], ...candidates.slice(1).sort((a, b) => Number(cooling(a)) - Number(cooling(b)))]
-    : [...candidates].sort((a, b) => Number(cooling(a)) - Number(cooling(b)));
+  // Healthy models keep their order; recently failed ones move to the back.
+  const healthyFirst = (list: ModelEntry[]) => [...list].sort((a, b) => Number(cooling(a)) - Number(cooling(b)));
+  // Free models stay first. When free models fail or hit their daily limit, paid models
+  // that are configured (Claude, OpenAI, GlobalGPT and others) answer instead of an error.
+  // Up to 4 free models are tried first, so a broken free pool cannot eat the whole time budget.
+  const auto = free.length > 0
+    ? [...healthyFirst(rotated).slice(0, 4), ...healthyFirst(paid)]
+    : healthyFirst(entries);
+  const candidates = pinned
+    ? [pinned, ...auto.filter((e) => e.info.id !== pinned.info.id)]
+    : auto;
+  const ordered = candidates.filter((e, i) => candidates.findIndex((x) => x.info.id === e.info.id) === i);
 
   // Try up to 8 models; stop at the first answer or when the total budget is used.
   const budgetMs = opts.budgetMs ?? TOTAL_BUDGET_MS;
@@ -602,7 +660,7 @@ async function chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<Ch
   throw new DomainError(
     'ai_unavailable',
     502,
-    'No AI model could answer. All configured models failed or hit their free limit. Free OpenRouter models allow 50 requests a day. Add GROQ_API_KEY or GEMINI_API_KEY in Render → Environment, or buy $10 of OpenRouter credits for 1,000 free requests a day.',
+    'No AI model could answer. All configured models failed, hit their free limit, or have no credits. Check the provider keys in Render → Environment, add credits, or add GROQ_API_KEY or GEMINI_API_KEY for free models.',
   );
 }
 

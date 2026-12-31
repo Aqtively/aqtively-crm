@@ -106,7 +106,8 @@ afterAll(async () => {
 const AI_ENV_KEYS = [
   'AI_API_KEY', 'AI_BASE_URL', 'AI_MODEL',
   'OPENROUTER_API_KEY', 'GROQ_API_KEY', 'GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'DEEPSEEK_API_KEY',
-  'OPENROUTER_MODELS', 'GROQ_MODELS', 'GEMINI_MODELS', 'ANTHROPIC_MODELS', 'DEEPSEEK_MODELS',
+  'OPENAI_API_KEY', 'POE_API_KEY', 'GLOBALGPT_API_KEY',
+  'OPENROUTER_MODELS', 'GROQ_MODELS', 'GEMINI_MODELS', 'ANTHROPIC_MODELS', 'DEEPSEEK_MODELS', 'GLOBALGPT_MODELS',
 ];
 
 function clearAiEnv() {
@@ -455,6 +456,30 @@ describe('AI assistant, reply draft, coach and call scoring', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ answer: 'Claude here.', model: 'Claude Sonnet 5', model_id: 'anthropic:claude-sonnet-5' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to a paid model when every free model is limited', async () => {
+    process.env.OPENROUTER_API_KEY = 'or-key';
+    process.env.OPENROUTER_MODELS = 'vendor/fallback:free';
+    process.env.ANTHROPIC_API_KEY = 'ant-key';
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('openrouter.ai')) {
+        return jsonResponse({ error: { message: 'rate limit' } }, 429);
+      }
+      return jsonResponse({ content: [{ type: 'text', text: 'Paid fallback answer.' }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/ai/coach',
+      headers: { cookie },
+      payload: { scenario: 'final_expense', message: 'Hello there.', history: [] },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().reply).toBe('Paid fallback answer.');
+    expect(String(res.json().model_id)).toMatch(/^anthropic:/);
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('openrouter.ai'))).toBe(true);
   });
 
   it('returns a clear error when the AI provider fails', async () => {

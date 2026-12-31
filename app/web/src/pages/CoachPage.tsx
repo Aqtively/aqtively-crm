@@ -110,6 +110,8 @@ const DIFFICULTIES = ['easy', 'normal', 'hard'] as const;
 type Difficulty = (typeof DIFFICULTIES)[number];
 
 type Turn = { role: 'user' | 'assistant'; content: string; model?: string };
+type LivePhase = 'idle' | 'listening' | 'thinking' | 'speaking';
+type LiveConfig = { scenario: Scenario | null; custom_scenario: string | null; difficulty: Difficulty; model: string | null };
 
 // Minimal web speech recognition types (Chrome / Edge) for voice input in the Studio.
 interface SpeechResultLike {
@@ -1521,6 +1523,11 @@ export function CoachPage({
   const [micMessage, setMicMessage] = useState<string | null>(null);
   const [elapsed, setElapsed] = useState(0);
 
+  // Live voice call: the prospect speaks, the mic opens again after each answer.
+  const [liveOn, setLiveOn] = useState(false);
+  const [livePhase, setLivePhase] = useState<LivePhase>('idle');
+  const [interim, setInterim] = useState('');
+
   // Scenario builder and saved scenarios
   const [idea, setIdea] = useState('');
   const [builderProduct, setBuilderProduct] = useState('');
@@ -1534,6 +1541,14 @@ export function CoachPage({
 
   const chatRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const turnsRef = useRef<Turn[]>([]);
+  const liveRef = useRef(false);
+  const liveConfigRef = useRef<LiveConfig | null>(null);
+  const liveHeardRef = useRef('');
+  const liveSpeechSeqRef = useRef(0);
+  const liveSilenceRef = useRef<number | null>(null);
+  const liveRetryRef = useRef<number | null>(null);
+  const liveSpeakGuardRef = useRef<number | null>(null);
 
   // Score a pasted transcript
   const [transcript, setTranscript] = useState('');
@@ -1560,6 +1575,10 @@ export function CoachPage({
     window.speechSynthesis.addEventListener('voiceschanged', load);
     return () => {
       window.speechSynthesis.removeEventListener('voiceschanged', load);
+      liveRef.current = false;
+      if (liveSilenceRef.current) window.clearTimeout(liveSilenceRef.current);
+      if (liveRetryRef.current) window.clearTimeout(liveRetryRef.current);
+      if (liveSpeakGuardRef.current) window.clearTimeout(liveSpeakGuardRef.current);
       recognitionRef.current?.stop();
       window.speechSynthesis.cancel();
     };
@@ -1580,18 +1599,58 @@ export function CoachPage({
     setAiModel(id || null);
   }
 
-  function say(text: string) {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  function updateTurns(updater: (prev: Turn[]) => Turn[]) {
+    const next = updater(turnsRef.current);
+    turnsRef.current = next;
+    setTurns(next);
+  }
+
+  function clearLiveTimers() {
+    if (liveSilenceRef.current) { window.clearTimeout(liveSilenceRef.current); liveSilenceRef.current = null; }
+    if (liveRetryRef.current) { window.clearTimeout(liveRetryRef.current); liveRetryRef.current = null; }
+    if (liveSpeakGuardRef.current) { window.clearTimeout(liveSpeakGuardRef.current); liveSpeakGuardRef.current = null; }
+  }
+
+  function pickVoice(): SpeechSynthesisVoice | undefined {
+    if (voiceName) {
+      const picked = voices.find((v) => v.name === voiceName);
+      if (picked) return picked;
+    }
+    const code = (lang === 'es' ? 'es' : 'en').toLowerCase();
+    const same = voices.filter((v) => v.lang.toLowerCase().startsWith(code));
+    return same.find((v) => /natural|google|samantha|aria|jenny|online/i.test(v.name)) ?? same[0] ?? voices[0];
+  }
+
+  function say(text: string, onDone?: () => void) {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      onDone?.();
+      return;
+    }
     try {
       window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(text);
       u.lang = lang === 'es' ? 'es-US' : 'en-US';
-      const picked = voices.find((v) => v.name === voiceName);
+      const picked = pickVoice();
       if (picked) u.voice = picked;
       u.rate = rate;
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (liveSpeakGuardRef.current) { window.clearTimeout(liveSpeakGuardRef.current); liveSpeakGuardRef.current = null; }
+        onDone?.();
+      };
+      u.onend = finish;
+      u.onerror = finish;
+      if (onDone) {
+        // Some mobile browsers do not fire onend. Continue the call after a safe wait.
+        const wait = Math.max(4000, text.split(/\s+/).length * 420 + 2500);
+        liveSpeakGuardRef.current = window.setTimeout(finish, wait);
+      }
       window.speechSynthesis.speak(u);
+      window.speechSynthesis.resume?.();
     } catch {
-      // speech is optional
+      onDone?.();
     }
   }
 
@@ -1617,7 +1676,8 @@ export function CoachPage({
   }
 
   function reset() {
-    setTurns([]);
+    if (liveRef.current) stopLive(false);
+    updateTurns(() => []);
     setInput('');
     setFeedback(null);
     setScoreError(null);
@@ -1627,6 +1687,219 @@ export function CoachPage({
     setMicMessage(null);
     stopListening();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+  }
+
+  function liveSupported(): boolean {
+    if (typeof window === 'undefined') return false;
+    const w = window as unknown as { SpeechRecognition?: SpeechRecognitionCtor; webkitSpeechRecognition?: SpeechRecognitionCtor };
+    return Boolean(w.SpeechRecognition ?? w.webkitSpeechRecognition);
+  }
+
+  function cancelLiveListen() {
+    if (liveSilenceRef.current) { window.clearTimeout(liveSilenceRef.current); liveSilenceRef.current = null; }
+    if (liveRetryRef.current) { window.clearTimeout(liveRetryRef.current); liveRetryRef.current = null; }
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try { rec.stop(); } catch { /* ignore */ }
+    }
+    liveHeardRef.current = '';
+    setInterim('');
+    setListening(false);
+  }
+
+  function stopLive(score: boolean) {
+    const wasLive = liveRef.current;
+    liveRef.current = false;
+    liveSpeechSeqRef.current += 1;
+    setLiveOn(false);
+    setLivePhase('idle');
+    liveHeardRef.current = '';
+    setInterim('');
+    cancelLiveListen();
+    clearLiveTimers();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+    if (wasLive && score && turnsRef.current.length >= 2) void getFeedback();
+  }
+
+  function startLiveListenAfter(ms: number) {
+    if (liveRetryRef.current) window.clearTimeout(liveRetryRef.current);
+    liveRetryRef.current = window.setTimeout(() => {
+      liveRetryRef.current = null;
+      if (liveRef.current) startLiveListen();
+    }, ms);
+  }
+
+  function startLiveListen() {
+    if (!liveRef.current) return;
+    clearLiveTimers();
+    liveHeardRef.current = '';
+    setInterim('');
+    const w = window as unknown as { SpeechRecognition?: SpeechRecognitionCtor; webkitSpeechRecognition?: SpeechRecognitionCtor };
+    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    if (!Ctor) {
+      setMicMessage(t('coach.liveUnsupported'));
+      stopLive(false);
+      return;
+    }
+    const rec = new Ctor();
+    rec.lang = lang === 'es' ? 'es-US' : 'en-US';
+    rec.interimResults = true;
+    rec.continuous = true;
+    let ended = false;
+    rec.onresult = (e) => {
+      let heard = '';
+      for (let i = 0; i < e.results.length; i += 1) heard += e.results[i][0].transcript;
+      liveHeardRef.current = heard.trim();
+      setInterim(liveHeardRef.current);
+      if (liveSilenceRef.current) window.clearTimeout(liveSilenceRef.current);
+      liveSilenceRef.current = null;
+      if (liveHeardRef.current) {
+        // Send the agent's turn after a short pause in speech.
+        liveSilenceRef.current = window.setTimeout(() => finishLiveTurn(), 1100);
+      }
+    };
+    rec.onerror = (ev) => {
+      const code = String((ev as { error?: string } | null)?.error ?? '');
+      if (code === 'aborted' || code === 'no-speech') return;
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        setMicMessage(t('coach.liveNoMic'));
+        stopLive(false);
+        return;
+      }
+      setMicMessage(t('coach.liveNetwork'));
+      ended = true;
+      if (recognitionRef.current === rec) recognitionRef.current = null;
+      setListening(false);
+      startLiveListenAfter(700);
+    };
+    rec.onend = () => {
+      if (ended) return;
+      ended = true;
+      if (recognitionRef.current === rec) recognitionRef.current = null;
+      setListening(false);
+      if (!liveRef.current) return;
+      if (liveSilenceRef.current !== null) return; // the silence timer sends the turn
+      if (liveHeardRef.current.trim()) {
+        void finishLiveTurn();
+        return;
+      }
+      // The browser closed the mic after silence. Open it again.
+      startLiveListenAfter(350);
+    };
+    recognitionRef.current = rec;
+    try {
+      rec.start();
+      setListening(true);
+      setLivePhase('listening');
+    } catch {
+      startLiveListenAfter(500);
+    }
+  }
+
+  function finishLiveTurn() {
+    if (!liveRef.current) return;
+    const text = liveHeardRef.current.trim();
+    cancelLiveListen();
+    if (!text) {
+      startLiveListenAfter(300);
+      return;
+    }
+    void sendLiveTurn(text);
+  }
+
+  async function sendLiveTurn(text: string) {
+    const cfg = liveConfigRef.current;
+    if (!liveRef.current || !cfg) return;
+    setAskError(false);
+    setLivePhase('thinking');
+    const history = turnsRef.current.slice(-20).map((m) => ({ role: m.role, content: m.content }));
+    updateTurns((prev) => [...prev, { role: 'user', content: text }]);
+    try {
+      const res = await api.aiCoach({
+        scenario: cfg.scenario,
+        custom_scenario: cfg.custom_scenario,
+        difficulty: cfg.difficulty,
+        message: text,
+        history,
+        model: cfg.model,
+      });
+      if (!liveRef.current) return;
+      updateTurns((prev) => [...prev, { role: 'assistant', content: res.reply, model: res.model }]);
+      setLivePhase('speaking');
+      const seq = liveSpeechSeqRef.current + 1;
+      liveSpeechSeqRef.current = seq;
+      say(res.reply, () => {
+        if (liveRef.current && liveSpeechSeqRef.current === seq) startLiveListen();
+      });
+    } catch {
+      if (liveRef.current) {
+        setAskError(true);
+        stopLive(false);
+      }
+    }
+  }
+
+  function interruptLive() {
+    if (!liveRef.current) return;
+    liveSpeechSeqRef.current += 1;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+    clearLiveTimers();
+    setLivePhase('listening');
+    startLiveListenAfter(150);
+  }
+
+  async function startLive() {
+    if (liveRef.current) return;
+    if (scenario === 'custom' && customScenario.trim().length < 5) {
+      setAskError(true);
+      return;
+    }
+    if (!liveSupported()) {
+      setMicMessage(t('coach.liveUnsupported'));
+      return;
+    }
+    setAskError(false);
+    setScoreError(null);
+    setFeedback(null);
+    setHint(null);
+    setHintError(false);
+    setMicMessage(null);
+    stopListening();
+    clearLiveTimers();
+    updateTurns(() => []);
+    liveHeardRef.current = '';
+    setInterim('');
+    liveSpeechSeqRef.current += 1;
+    liveConfigRef.current = { ...scenarioPayload(), difficulty, model: modelChoice || null };
+    liveRef.current = true;
+    setLiveOn(true);
+    setLivePhase('thinking');
+    try {
+      const res = await api.aiCoach({
+        ...liveConfigRef.current,
+        message: '[The agent calls you now. Answer the phone in character.]',
+        history: [],
+      });
+      if (!liveRef.current) return;
+      updateTurns(() => [{ role: 'assistant', content: res.reply, model: res.model }]);
+      setLivePhase('speaking');
+      const seq = liveSpeechSeqRef.current + 1;
+      liveSpeechSeqRef.current = seq;
+      say(res.reply, () => {
+        if (liveRef.current && liveSpeechSeqRef.current === seq) startLiveListen();
+      });
+    } catch {
+      if (liveRef.current) {
+        liveRef.current = false;
+        setLiveOn(false);
+        setLivePhase('idle');
+        setAskError(true);
+      }
+    }
   }
 
   function toggleTalk() {
@@ -1680,15 +1953,29 @@ export function CoachPage({
     setHint(null);
     setHintError(false);
     setBusy(true);
-    const history = turns.slice(-20).map((m) => ({ role: m.role, content: m.content }));
-    setTurns((prev) => [...prev, { role: 'user', content: text }]);
+    if (liveRef.current) {
+      cancelLiveListen();
+      setLivePhase('thinking');
+    }
+    const history = turnsRef.current.slice(-20).map((m) => ({ role: m.role, content: m.content }));
+    updateTurns((prev) => [...prev, { role: 'user', content: text }]);
     setInput('');
     try {
       const res = await api.aiCoach({ ...scenarioPayload(), difficulty, message: text, history, model: modelChoice || null });
-      setTurns((prev) => [...prev, { role: 'assistant', content: res.reply, model: res.model }]);
-      if (speak) say(res.reply);
+      updateTurns((prev) => [...prev, { role: 'assistant', content: res.reply, model: res.model }]);
+      if (liveRef.current) {
+        setLivePhase('speaking');
+        const seq = liveSpeechSeqRef.current + 1;
+        liveSpeechSeqRef.current = seq;
+        say(res.reply, () => {
+          if (liveRef.current && liveSpeechSeqRef.current === seq) startLiveListen();
+        });
+      } else if (speak) {
+        say(res.reply);
+      }
     } catch {
       setAskError(true);
+      if (liveRef.current) stopLive(false);
     } finally {
       setBusy(false);
     }
@@ -1768,7 +2055,7 @@ export function CoachPage({
       setSaveName(res.persona.name || '');
       const opening = res.persona.opening_line;
       if (opening) {
-        setTurns([{ role: 'assistant', content: opening, model: res.model }]);
+        updateTurns(() => [{ role: 'assistant', content: opening, model: res.model }]);
         if (speak) say(opening);
       }
     } catch {
@@ -1936,6 +2223,7 @@ export function CoachPage({
                   <select
                     id="coach-scenario"
                     value={scenario}
+                    disabled={liveOn}
                     onChange={(e) => {
                       setScenario(e.target.value as Scenario | 'custom');
                       reset();
@@ -1962,12 +2250,43 @@ export function CoachPage({
                   </div>
                 )}
 
+                <div className={`coach-livebar${liveOn ? ' on' : ''}`}>
+                  {!liveOn ? (
+                    <>
+                      <button type="button" className="btn primary coach-livebtn" onClick={() => void startLive()} disabled={busy}>
+                        {t('coach.liveStart')}
+                      </button>
+                      <p className="helper" style={{ margin: '6px 0 0' }}>{t('coach.liveHint')}</p>
+                    </>
+                  ) : (
+                    <div className="coach-live-row">
+                      <span className={`coach-live-state ${livePhase}`} role="status" aria-live="polite">
+                        <i className="coach-live-dot" />
+                        {livePhase === 'listening'
+                          ? t('coach.liveListening')
+                          : livePhase === 'speaking'
+                            ? t('coach.liveSpeaking')
+                            : t('coach.liveThinking')}
+                      </span>
+                      {livePhase === 'speaking' && (
+                        <button type="button" className="btn sm" onClick={interruptLive}>
+                          {t('coach.liveInterrupt')}
+                        </button>
+                      )}
+                      <button type="button" className="btn sm primary" onClick={() => stopLive(true)}>
+                        {t('coach.liveEnd')}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
                 <div className="coach-callbar">
                   <label htmlFor="coach-difficulty">
                     {t('coach.difficulty')}
                     <select
                       id="coach-difficulty"
                       value={difficulty}
+                      disabled={liveOn}
                       onChange={(e) => setDifficulty(e.target.value as Difficulty)}
                     >
                       {DIFFICULTIES.map((d) => (
@@ -1986,7 +2305,7 @@ export function CoachPage({
                   </button>
                 </div>
 
-                {speak && (
+                {(speak || liveOn) && (
                   <div className="coach-callbar">
                     <label htmlFor="coach-voice">
                       {t('coach.voice')}
@@ -2029,7 +2348,18 @@ export function CoachPage({
                       </small>
                     </div>
                   ))}
-                  {busy && <div className="chatmsg in"><div className="bubble">{t('coach.thinking')}</div></div>}
+                  {(busy || (liveOn && livePhase === 'thinking')) && (
+                    <div className="chatmsg in"><div className="bubble">{t('coach.thinking')}</div></div>
+                  )}
+                  {liveOn && livePhase === 'listening' && (
+                    <div className="chatmsg out live">
+                      <div className="bubble">
+                        {interim || t('coach.liveHearing')}
+                        <span className="coach-live-caret" />
+                      </div>
+                      <small>{t('coach.you')}</small>
+                    </div>
+                  )}
                 </div>
 
                 {hintError && <div className="form-error" style={{ marginTop: 10 }}>{t('coach.hintError')}</div>}
@@ -2063,19 +2393,21 @@ export function CoachPage({
                     <button type="submit" className="btn primary sm" disabled={busy || !input.trim()}>
                       {busy ? t('coach.thinking') : t('coach.send')}
                     </button>
-                    <button
-                      type="button"
-                      className={`btn sm coach-micbtn${listening ? ' on' : ''}`}
-                      aria-pressed={listening}
-                      onClick={toggleTalk}
-                    >
-                      {listening ? t('coach.listening') : t('coach.talk')}
-                    </button>
+                    {!liveOn && (
+                      <button
+                        type="button"
+                        className={`btn sm coach-micbtn${listening ? ' on' : ''}`}
+                        aria-pressed={listening}
+                        onClick={toggleTalk}
+                      >
+                        {listening ? t('coach.listening') : t('coach.talk')}
+                      </button>
+                    )}
                     <span className="coach-actions" style={{ marginLeft: 'auto' }}>
-                      <button type="button" className="btn sm" onClick={() => void getHint()} disabled={hintBusy || busy || turns.length === 0}>
+                      <button type="button" className="btn sm" onClick={() => void getHint()} disabled={hintBusy || busy || livePhase === 'thinking' || turns.length === 0}>
                         {hintBusy ? t('coach.hinting') : t('coach.hint')}
                       </button>
-                      <button type="button" className="btn sm" onClick={getFeedback} disabled={scoring || busy || turns.length === 0}>
+                      <button type="button" className="btn sm" onClick={getFeedback} disabled={scoring || busy || liveOn || turns.length === 0}>
                         {scoring ? t('coach.scoring') : t('coach.feedback')}
                       </button>
                       <button type="button" className="btn sm" onClick={reset} disabled={busy || turns.length === 0}>
