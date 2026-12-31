@@ -389,6 +389,12 @@ export async function createLead(
   } catch {
     // Automatic JDI trigger is best effort; the lead must still be created.
   }
+  try {
+    const { afterLeadCreated } = await import('./automations.js');
+    await afterLeadCreated(client, tenantId, { leadId, score, language: input.language ?? 'en', assignedUserId: ownerUserId });
+  } catch {
+    // Prospecting automations are best effort; the lead must still be created.
+  }
   return { leadId, personId, score, created: true, idempotent: false, possibleDuplicate, doNotContact };
 }
 
@@ -710,6 +716,13 @@ export async function updateLead(
     } catch {
       // Automatic JDI trigger is best effort; the stage change must still save.
     }
+  }
+  try {
+    const { routeLeadByLanguage, afterAppointmentCompleted } = await import('./automations.js');
+    if (languageChanged) await routeLeadByLanguage(client, tenantId, leadId, userId, { force: true });
+    if (stageChanged && nextStatus === 'appointment_completed') await afterAppointmentCompleted(client, tenantId, leadId, userId);
+  } catch {
+    // Prospecting automations are best effort; the lead update must still save.
   }
   return { lead_id: leadId, status: nextStatus, language: nextLanguage, not_interested: Boolean(nextNotInterested), next_step_label: nextLabel, next_step_at: nextAt };
 }

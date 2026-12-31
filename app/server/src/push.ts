@@ -10,7 +10,7 @@ import { DomainError } from './errors.js';
  * - Alerts are queued in push_outbox and sent by flushPushOutbox in the background.
  */
 
-export type PushKind = 'new_lead' | 'new_message';
+export type PushKind = 'new_lead' | 'new_message' | 'hot_lead' | 'assessment';
 
 export interface VapidKeys {
   publicKey: string;
@@ -33,9 +33,11 @@ export interface PushMessage {
 
 export interface OutboxPayload {
   lead_id?: string;
+  business_id?: string;
   name?: string | null;
   source?: string | null;
   preview?: string;
+  score?: number | null;
 }
 
 const b64url = (buf: Buffer | string): string => Buffer.from(buf).toString('base64url');
@@ -238,6 +240,26 @@ export function buildPushMessage(kind: PushKind, payload: OutboxPayload, locale:
       tag: payload.lead_id ? `lead-${payload.lead_id}` : 'new-lead',
     };
   }
+  if (kind === 'hot_lead') {
+    const name = payload.name?.trim() || (es ? 'Prospecto' : 'Lead');
+    const score = payload.score != null ? ` · ${es ? 'puntaje' : 'score'} ${payload.score}` : '';
+    return {
+      title: es ? 'Prospecto caliente' : 'Hot lead',
+      body: `${name}${score}`,
+      url: payload.lead_id ? `/#/leads?lead=${payload.lead_id}` : '/#/leads',
+      tag: payload.lead_id ? `hot-${payload.lead_id}` : 'hot-lead',
+    };
+  }
+  if (kind === 'assessment') {
+    const name = payload.name?.trim() || (es ? 'Negocio' : 'Business');
+    const score = payload.score != null ? ` · ${payload.score}/100` : '';
+    return {
+      title: es ? 'Nueva evaluación de negocio' : 'New business assessment',
+      body: `${name}${score}`,
+      url: payload.business_id ? `/#/business?business=${payload.business_id}` : '/#/business',
+      tag: payload.business_id ? `biz-${payload.business_id}` : 'assessment',
+    };
+  }
   const name = payload.name?.trim() || (es ? 'Visitante' : 'Visitor');
   return {
     title: es ? 'Nuevo mensaje' : 'New message',
@@ -258,6 +280,18 @@ export async function enqueueNewLeadPush(
   await client.query(
     'insert into push_outbox (id, tenant_id, kind, payload) values ($1, $2, $3, $4)',
     [crypto.randomUUID(), tenantId, 'new_lead', JSON.stringify(payload)],
+  );
+}
+
+export async function enqueueAutomationPush(
+  client: Db,
+  tenantId: string,
+  kind: 'hot_lead' | 'assessment',
+  payload: OutboxPayload,
+): Promise<void> {
+  await client.query(
+    'insert into push_outbox (id, tenant_id, kind, payload) values ($1, $2, $3, $4)',
+    [crypto.randomUUID(), tenantId, kind, JSON.stringify(payload)],
   );
 }
 
@@ -318,7 +352,7 @@ export async function flushPushOutbox(): Promise<FlushResult> {
           where s.tenant_id = $1
             and u.is_active = 1
             and p.enabled = 1
-            and (($2 = 'new_lead' and p.new_leads = 1) or ($2 = 'new_message' and p.new_messages = 1))`,
+            and (($2 in ('new_lead', 'hot_lead', 'assessment') and p.new_leads = 1) or ($2 = 'new_message' and p.new_messages = 1))`,
         [tenantId, kind],
       );
 

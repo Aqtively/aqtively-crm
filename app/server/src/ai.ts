@@ -77,6 +77,7 @@ const PROVIDER_ENV: { key: string; label: string; env: string }[] = [
   { key: 'openai', label: 'OpenAI', env: 'OPENAI_API_KEY' },
   { key: 'deepseek', label: 'DeepSeek', env: 'DEEPSEEK_API_KEY' },
   { key: 'poe', label: 'Poe', env: 'POE_API_KEY' },
+  { key: 'globalgpt', label: 'GlobalGPT', env: 'GLOBALGPT_API_KEY' },
   { key: 'custom', label: 'Custom endpoint', env: 'AI_API_KEY' },
 ];
 
@@ -184,6 +185,29 @@ async function openRouterFreeModels(): Promise<ModelSpec[]> {
 
 function env(name: string): string {
   return (process.env[name] ?? '').trim();
+}
+
+// Live model list for any OpenAI-compatible provider. Cached for one hour; empty on failure.
+const modelListCache = new Map<string, { at: number; models: string[] }>();
+async function openAiModelList(baseUrl: string, apiKey: string): Promise<string[]> {
+  const hit = modelListCache.get(baseUrl);
+  if (hit && Date.now() - hit.at < 60 * 60 * 1000) return hit.models;
+  try {
+    const res = await fetch(`${baseUrl}/models`, {
+      headers: { Accept: 'application/json', Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) return hit?.models ?? [];
+    const data = (await res.json()) as { data?: { id?: string }[] };
+    const models = (data.data ?? [])
+      .map((m) => (typeof m.id === 'string' ? m.id.trim() : ''))
+      .filter((id) => id.length > 0 && !/embed|rerank|whisper|tts|moderation|image|audio/i.test(id))
+      .slice(0, 12);
+    if (models.length > 0) modelListCache.set(baseUrl, { at: Date.now(), models });
+    return models;
+  } catch {
+    return hit?.models ?? [];
+  }
 }
 
 function envModels(name: string): string[] | null {
@@ -327,6 +351,27 @@ async function configuredProviders(): Promise<ProviderDef[]> {
       kind: 'openai',
       models: custom ? custom.map((m) => ({ model: m, label: prettyModel('Poe', m), free: false })) : defaults,
     });
+  }
+
+  const globalgptKey = env('GLOBALGPT_API_KEY');
+  if (globalgptKey) {
+    // OpenAI-compatible endpoint. Set GLOBALGPT_BASE_URL if the account uses another base URL,
+    // and GLOBALGPT_MODELS (comma separated) to skip the live /models lookup.
+    const baseUrl = (env('GLOBALGPT_BASE_URL') || 'https://api.globalgpt.com/v1').replace(/\/+$/, '');
+    const custom = envModels('GLOBALGPT_MODELS');
+    const models: ModelSpec[] = custom
+      ? custom.map((m) => ({ model: m, label: prettyModel('GlobalGPT', m), free: false }))
+      : (await openAiModelList(baseUrl, globalgptKey)).map((m) => ({ model: m, label: prettyModel('GlobalGPT', m), free: false }));
+    if (models.length > 0) {
+      out.push({
+        key: 'globalgpt',
+        label: 'GlobalGPT',
+        baseUrl,
+        apiKey: globalgptKey,
+        kind: 'openai',
+        models,
+      });
+    }
   }
 
   const customKey = env('AI_API_KEY');
@@ -2498,4 +2543,46 @@ export async function studioScript(input: MediaScriptAssistInput): Promise<{ tex
     .trim()
     .slice(0, 5000);
   return { text, model: result.model, model_id: result.modelId };
+}
+
+/** Draft an advisor brief for a new Business Protection assessment. Returns plain text. */
+export async function advisorBrief(input: {
+  business_name: string;
+  industry?: string | null;
+  readiness_score: number;
+  readiness_band: string;
+  answers: Record<string, unknown>;
+  estimates?: unknown[];
+  recommended?: string[];
+  language?: string | null;
+}): Promise<{ brief: string; model: string; model_id: string }> {
+  const es = input.language === 'es';
+  const result = await chat(
+    [
+      {
+        role: 'system',
+        content:
+          `${BASE_RULES}\n\nYou write short internal advisor briefs for a licensed life insurance agent. ` +
+          'A business owner just completed an online Business Protection assessment. ' +
+          'Write 4 short sections with plain headings: Snapshot, Main risks, Questions to ask on the call, Suggested next step. ' +
+          'Use only the data given. Do not invent numbers, rates, carriers, laws or policy terms. ' +
+          'Say clearly that all estimates come from the owner answers and are not a quote. ' +
+          `Write in ${es ? 'Spanish' : 'English'}. Plain text only, no markdown, max 220 words.`,
+      },
+      {
+        role: 'user',
+        content: JSON.stringify({
+          business: input.business_name,
+          industry: input.industry ?? null,
+          readiness_score: input.readiness_score,
+          readiness_band: input.readiness_band,
+          answers: input.answers,
+          estimates: input.estimates ?? [],
+          recommended_focus: input.recommended ?? [],
+        }),
+      },
+    ],
+    { temperature: 0.3, maxTokens: 500 },
+  );
+  return { brief: result.text, model: result.model, model_id: result.modelId };
 }

@@ -251,7 +251,7 @@ export async function queueDialerJobs(
                            where s.tenant_id = l.tenant_id and s.kind = 'phone' and s.value_normalized = p.phone_e164)
           and not exists (select 1 from dialer_jobs j
                            where j.tenant_id = l.tenant_id and j.lead_id = l.id and j.status in ('queued', 'claimed'))
-        order by l.score desc, l.first_seen_at asc
+        order by l.priority desc, l.score desc, l.first_seen_at asc
         limit $2`,
       [tenantId, limit],
     );

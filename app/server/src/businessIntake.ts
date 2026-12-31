@@ -138,6 +138,28 @@ export async function ingestBusinessAssessment(
     );
   }
 
+  if (!lead.idempotent) {
+    try {
+      const { afterAssessmentIntake } = await import('./automations.js');
+      await afterAssessmentIntake(client, tenantId, {
+        leadId: lead.leadId,
+        businessId,
+        personId: lead.personId,
+        businessName: (b.name && b.name.trim()) || `${input.first_name} ${input.last_name}`.trim(),
+        language: input.language === 'es' ? 'es' : 'en',
+        readinessScore: assessment.readiness_score,
+        readinessBand: assessment.readiness_band,
+        answers: input.answers as unknown as Record<string, unknown>,
+        estimates: assessment.results?.estimates as unknown as Record<string, unknown>[],
+        recommended: (assessment.results?.recommendations ?? []).map((r) => r.key),
+        state: b.state ?? input.state ?? null,
+        industry: b.industry ?? null,
+      });
+    } catch {
+      // Prospecting automations are best effort; the intake must still save.
+    }
+  }
+
   return {
     leadId: lead.leadId,
     personId: lead.personId,

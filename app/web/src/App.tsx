@@ -8,6 +8,7 @@ import { PipelinePage } from './pages/PipelinePage';
 import { DashboardPage } from './pages/DashboardPage';
 import { BookingsPage } from './pages/BookingsPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { AutomationsPage } from './pages/AutomationsPage';
 import { InboxPage } from './pages/InboxPage';
 import { CallsPage } from './pages/CallsPage';
 import { ReportsPage } from './pages/ReportsPage';
@@ -689,6 +690,7 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           )}
           {view === 'media' && <MediaStudioPage />}
           {view === 'reports' && <ReportsPage />}
+          {view === 'automations' && <AutomationsPage role={user.role} />}
           {view === 'settings' && <SettingsPage role={user.role} />}
           {view === 'soon' && <SoonPage feature={params.get('feature') ?? 'applications'} onBack={() => go('leads')} />}
         </div>

@@ -84,6 +84,11 @@ import {
   emailWorkerAuthorized, getEmailOverview, getEmailSettings, listEmailCampaigns, listEmailMailboxes, recordEmailEvent,
   sendLeadEmail, unsubscribeByToken, updateEmailMailbox, updateEmailSettings,
 } from './email.js';
+import {
+  automationUpdateSchema, listAutomations, listFollowupDue, listLeadTasks, listRuns, previewReactivation,
+  reactivationPreviewSchema, reactivationSendSchema, runAutomationNow, runScheduledAutomations, sendReactivation,
+  sendWeeklyDigest, updateAutomation, updateLeadTaskStatus,
+} from './automations.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -2631,6 +2636,99 @@ export async function buildApp(): Promise<FastifyInstance> {
   });
 
   // ---------- Web push notifications (phone alerts for new leads and new messages) ----------
+  // ---------- Prospecting automations (off until the owner turns each one on) ----------
+  app.get('/api/automations', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, async (c) => ({ automations: await listAutomations(c, config.tenantId) }));
+  });
+
+  app.get('/api/automations/runs', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const q = req.query as { key?: string };
+    return withTenant(config.tenantId, async (c) => ({ runs: await listRuns(c, config.tenantId, q.key ?? null) }));
+  });
+
+  app.get('/api/automations/followups', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, async (c) => ({ due: await listFollowupDue(c, config.tenantId) }));
+  });
+
+  app.post('/api/automations/reactivation/preview', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = reactivationPreviewSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    return withTenant(config.tenantId, (c) => previewReactivation(c, config.tenantId, parsed.data));
+  });
+
+  app.post('/api/automations/reactivation/send', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = reactivationSendSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    return withTenant(config.tenantId, async (c) => sendReactivation(c, config.tenantId, parsed.data, user.id));
+  });
+
+  app.get('/api/automations/digest/preview', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const q = req.query as { locale?: string };
+    return withTenant(config.tenantId, async (c) => {
+      const res = await sendWeeklyDigest(c, config.tenantId, user.id, { previewLocale: q.locale === 'es' ? 'es' : 'en' });
+      return { text: res.text };
+    });
+  });
+
+  app.post('/api/automations/digest/send', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, async (c) => {
+      const res = await sendWeeklyDigest(c, config.tenantId, user.id);
+      return { sent: res.sent, reason: res.reason ?? null, text: res.text };
+    });
+  });
+
+  app.post('/api/automations/:key/run', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { key } = req.params as { key: string };
+    return withTenant(config.tenantId, async (c) => ({ result: await runAutomationNow(c, config.tenantId, key, user.id) }));
+  });
+
+  app.patch('/api/automations/:key', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { key } = req.params as { key: string };
+    const parsed = automationUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    return withTenant(config.tenantId, async (c) => ({
+      automation: await updateAutomation(c, config.tenantId, key, parsed.data, user.id, req.ip ?? null),
+    }));
+  });
+
+  // Lead tasks (created by automations; the agent marks them done or dismissed).
+  app.get('/api/leads/:id/tasks', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    return withTenant(config.tenantId, async (c) => ({ tasks: await listLeadTasks(c, config.tenantId, id) }));
+  });
+
+  app.patch('/api/leads/:id/tasks/:taskId', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { taskId } = req.params as { id: string; taskId: string };
+    const status = (req.body as { status?: string } | null)?.status;
+    if (!UUID_RE.test(taskId) || (status !== 'open' && status !== 'done' && status !== 'dismissed')) {
+      return reply.code(422).send({ error: 'validation_error' });
+    }
+    return withTenant(config.tenantId, async (c) => ({ task: await updateLeadTaskStatus(c, config.tenantId, taskId, status) }));
+  });
+
   app.get('/api/push/settings', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
@@ -2727,7 +2825,12 @@ export async function buildApp(): Promise<FastifyInstance> {
   // Process due appointment reminders and queued phone alerts in the background while the server is awake.
   let alertTimer: NodeJS.Timeout | null = null;
   let pushTimer: NodeJS.Timeout | null = null;
+  let automationTimer: NodeJS.Timeout | null = null;
   app.addHook('onReady', async () => {
+    automationTimer = setInterval(() => {
+      withTenant(config.tenantId, (c) => runScheduledAutomations(c, config.tenantId)).catch(() => {});
+    }, 5 * 60_000);
+    automationTimer.unref?.();
     alertTimer = setInterval(() => {
       withTenant(config.tenantId, async (c) => {
         await processDueAppointmentAlerts(c, config.tenantId);
@@ -2749,6 +2852,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.addHook('onClose', async () => {
     if (alertTimer) clearInterval(alertTimer);
     if (pushTimer) clearInterval(pushTimer);
+    if (automationTimer) clearInterval(automationTimer);
   });
 
   return app;

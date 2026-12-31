@@ -21,6 +21,7 @@ import { DIAL_PROVIDERS, LEAD_DIALED_EVENT, getDialProvider, prettyPhone, setDia
 import { callWindowOpen, localTimeLabel, useNow, type LeadSort } from '../callWindow';
 import { DialButton } from '../components/DialButton';
 import { EmailLeadModal } from '../components/EmailLeadModal';
+import { LeadTasks } from '../components/LeadTasks';
 
 const TABS = ['all', 'new', 'hot', 'followup', 'appointment', 'not_interested'] as const;
 const STAGE_KEYS = [
@@ -1455,6 +1456,7 @@ function LeadRecord({
                       </>
                     )}
                   </dl>
+                  <LeadTasks leadId={lead.id} />
                   <ContactEditor
                     key={`${lead.id}:${localRefresh}`}
                     detail={detail}

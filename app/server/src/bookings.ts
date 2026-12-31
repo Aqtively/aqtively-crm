@@ -294,6 +294,14 @@ async function applyBookingToLead(
       leadId, label, b.startTime, tenantId,
     ]);
   }
+  if (nextStage === 'appointment_completed' && current !== 'appointment_completed') {
+    try {
+      const { afterAppointmentCompleted } = await import('./automations.js');
+      await afterAppointmentCompleted(client, tenantId, leadId);
+    } catch {
+      // Prospecting automations are best effort; the booking must still save.
+    }
+  }
 
   if (b.status === 'booked' || b.status === 'rescheduled') {
     if (nextStage === 'appointment_scheduled' || current === 'appointment_scheduled') {

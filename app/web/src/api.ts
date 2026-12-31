@@ -1973,4 +1973,89 @@ export const api = {
     request<JdiSendResult>('/api/jdi/send', { method: 'POST', body: JSON.stringify(payload) }),
   jdiSendAction: (id: string, action: 'pause' | 'resume' | 'stop') =>
     request<{ ok: boolean; status: string }>(`/api/jdi/sends/${id}/action`, { method: 'POST', body: JSON.stringify({ action }) }),
+  automations: () => request<{ automations: AutomationSetting[] }>('/api/automations'),
+  updateAutomation: (key: string, payload: { enabled?: boolean; config?: Record<string, unknown> }) =>
+    request<{ automation: AutomationSetting }>(`/api/automations/${encodeURIComponent(key)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  runAutomation: (key: string) =>
+    request<{ result: Record<string, unknown> }>(`/api/automations/${encodeURIComponent(key)}/run`, { method: 'POST' }),
+  automationRuns: (key?: string) =>
+    request<{ runs: AutomationRun[] }>(`/api/automations/runs${key ? `?key=${encodeURIComponent(key)}` : ''}`),
+  automationFollowups: () => request<{ due: FollowupDue[] }>('/api/automations/followups'),
+  reactivationPreview: (payload: { stage?: string; language?: 'en' | 'es' | 'any'; state?: string; days?: number }) =>
+    request<{ leads: ReactivationLead[]; script_en: string; script_es: string }>('/api/automations/reactivation/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  reactivationSend: (payload: { lead_ids: string[]; channel: 'email' | 'voicemail' }) =>
+    request<{ queued: string[]; skipped: { lead_id: string; reason: string }[] }>('/api/automations/reactivation/send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  digestPreview: (locale: 'en' | 'es') =>
+    request<{ text: string }>(`/api/automations/digest/preview?locale=${locale}`),
+  digestSend: () => request<{ sent: number; reason: string | null; text: string }>('/api/automations/digest/send', { method: 'POST' }),
+  leadTasks: (leadId: string) => request<{ tasks: LeadTask[] }>(`/api/leads/${leadId}/tasks`),
+  updateLeadTask: (leadId: string, taskId: string, status: 'open' | 'done' | 'dismissed') =>
+    request<{ task: LeadTask }>(`/api/leads/${leadId}/tasks/${taskId}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
 };
+
+export interface AutomationSetting {
+  key: string;
+  enabled: boolean;
+  config: Record<string, unknown>;
+  updated_at: string | null;
+  last_run_at: string | null;
+  last_status: string | null;
+}
+
+export interface AutomationRun {
+  id: string;
+  key: string;
+  status: string;
+  entity_type: string | null;
+  entity_id: string | null;
+  summary: string;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface FollowupDue {
+  id: string;
+  first_name: string;
+  last_name: string;
+  status: string;
+  score: number;
+  language: string;
+  email: string | null;
+  phone_e164: string | null;
+  touched_at: string;
+}
+
+export interface ReactivationLead {
+  id: string;
+  first_name: string;
+  last_name: string;
+  email: string | null;
+  phone_e164: string | null;
+  language: string;
+  status: string;
+  city: string | null;
+  state: string | null;
+  last_touch: string;
+}
+
+export interface LeadTask {
+  id: string;
+  lead_id: string;
+  title: string;
+  notes: string | null;
+  due_at: string | null;
+  status: 'open' | 'done' | 'dismissed';
+  source: string;
+  automation_key: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
