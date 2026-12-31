@@ -679,14 +679,14 @@ function Shell({ user, onLogout, dim, onToggleDim }: { user: SessionUser; onLogo
           {view === 'dashboard' && <DashboardPage user={user} go={go} />}
           {view === 'inbox' && <InboxPage />}
           {view === 'calls' && <CallsPage />}
-          {view === 'live' && <LiveCallPage />}
+          {view === 'live' && <LiveCallPage initialLeadId={params.get('lead')} />}
           {view === 'voice' && <VoiceCallsPage onOpenBookings={() => go('bookings')} />}
           {view === 'dialer' && <DialerPage />}
           {view === 'jdi' && <JdiPage role={user.role} />}
           {view === 'email' && <EmailPage />}
           {view === 'assistant' && <AssistantPage />}
           {view === 'coach' && (
-            <CoachPage role={user.role} initialTab={params.get('tab')} onTabChange={coachTabChange} />
+            <CoachPage role={user.role} initialTab={params.get('tab')} onTabChange={coachTabChange} initialLeadId={params.get('lead')} />
           )}
           {view === 'media' && <MediaStudioPage />}
           {view === 'reports' && <ReportsPage />}

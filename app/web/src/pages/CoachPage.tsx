@@ -1473,14 +1473,17 @@ export function CoachPage({
   role,
   initialTab,
   onTabChange,
+  initialLeadId,
 }: {
   role: string;
   initialTab?: string | null;
   onTabChange?: (tab: string) => void;
+  initialLeadId?: string | null;
 }) {
   const { t, lang } = useI18n();
   const isAdmin = role === 'owner' || role === 'admin';
   const langCode: 'en' | 'es' = lang === 'es' ? 'es' : 'en';
+  const [practiceName, setPracticeName] = useState<string | null>(null);
   const [status, setStatus] = useState<AiStatus | null>(null);
   const [tab, setTab] = useState<CoachTab>(() =>
     initialTab && (COACH_TABS as readonly string[]).includes(initialTab) ? (initialTab as CoachTab) : 'roleplay',
@@ -1497,6 +1500,48 @@ export function CoachPage({
     if (initialTab === 'team' && !isAdmin) return;
     setTab(initialTab as CoachTab);
   }, [initialTab, isAdmin]);
+
+  // Deep link: #/coach?lead=<id> builds a role-play from a real lead record.
+  useEffect(() => {
+    if (!initialLeadId) return;
+    let alive = true;
+    api
+      .leadDetail(initialLeadId)
+      .then((res) => {
+        if (!alive) return;
+        const l = res.lead;
+        const name = `${l.first_name} ${l.last_name}`.trim() || 'the prospect';
+        const place = [l.city, l.state].filter(Boolean).join(', ');
+        const product = l.product_interest ? t(`product.${l.product_interest}`) : '';
+        const stage = t(`stage.${l.status}`);
+        const parts: string[] = [`A life insurance prospect named ${name}${place ? ` from ${place}` : ''}.`];
+        if (product && !product.startsWith('product.')) parts.push(`Asked about ${product}.`);
+        if (stage && !stage.startsWith('stage.')) parts.push(`Lead stage: ${stage}.`);
+        if (l.source_label) parts.push(`Lead source: ${l.source_label}.`);
+        const lastCall = [...(res.activities ?? [])].reverse().find((a) => a.type === 'call' && a.body);
+        if (lastCall?.body) parts.push(`Note from the last call: ${lastCall.body.replace(/\s+/g, ' ').slice(0, 240)}`);
+        if (l.next_step_label) parts.push(`The agent planned this next step: ${l.next_step_label}.`);
+        parts.push('React like a real person from this lead record. Do not mention this record.');
+        updateTurns(() => []);
+        setFeedback(null);
+        setScoreError(null);
+        setAskError(false);
+        setHint(null);
+        setPersona(null);
+        setCustomScenario(parts.join(' '));
+        setScenario('custom');
+        setPracticeName(name);
+        changeTab('roleplay');
+      })
+      .catch(() => {
+        if (alive) setPracticeName(null);
+      });
+    return () => {
+      alive = false;
+    };
+    // Run once for each lead deep link.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialLeadId]);
   const [modelChoice, setModelChoice] = useState<string>(() => getAiModel() ?? '');
 
   // Studio (role-play)
@@ -2218,6 +2263,9 @@ export function CoachPage({
           <div className="panelpad">
             <div className="coach-studio-grid">
               <div className="coach-main">
+                {practiceName && (
+                  <p className="helper" style={{ margin: '0 0 8px' }}>{t('coach.practiceFrom', { name: practiceName })}</p>
+                )}
                 <div className="field" style={{ marginBottom: 0 }}>
                   <label htmlFor="coach-scenario">{t('coach.scenario')}</label>
                   <select

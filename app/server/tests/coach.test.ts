@@ -248,7 +248,7 @@ describe('live call copilot', () => {
             {
               message: {
                 content:
-                  '{"suggest":"Maria, final expense is a small whole life policy, and premiums stay level.","objection":"Price","next_question":"What monthly amount feels comfortable?","why":"She asked what it costs."}',
+                  '{"cue":"Ask about her monthly budget","suggest":"Maria, final expense is a small whole life policy, and premiums stay level.","objection":"Price","next_question":"What monthly amount feels comfortable?","why":"She asked what it costs."}',
               },
             },
           ],
@@ -270,6 +270,7 @@ describe('live call copilot', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({
+      cue: 'Ask about her monthly budget',
       suggest: 'Maria, final expense is a small whole life policy, and premiums stay level.',
       objection: 'Price',
       next_question: 'What monthly amount feels comfortable?',
@@ -299,6 +300,7 @@ describe('live call copilot', () => {
     expect(plain.statusCode).toBe(200);
     expect(plain.json().suggest).toBe('Ask about her monthly budget.');
     expect(plain.json().objection).toBe('');
+    expect(plain.json().cue).toBe('');
   });
 
   it('validates input, lead ownership and login', async () => {

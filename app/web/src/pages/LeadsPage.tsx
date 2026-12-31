@@ -1304,6 +1304,8 @@ function LeadRecord({
             </div>
             <div className="actions">
               <button type="button" className="btn amber" disabled title={t('detail.phase2Title')}>{t('detail.call')}</button>
+              <a className="btn" href={`#/live?lead=${encodeURIComponent(lead.id)}`}>{t('live.hints')}</a>
+              <a className="btn" href={`#/coach?lead=${encodeURIComponent(lead.id)}`}>{t('leads.practice')}</a>
               <button type="button" className="btn" onClick={openText}>{t('detail.text')}</button>
               <button type="button" className="btn" onClick={() => setEmailOpen(true)}>{t('detail.emailBtn')}</button>
               <button type="button" className="btn" onClick={() => noteRef.current?.focus()}>{t('detail.note')}</button>

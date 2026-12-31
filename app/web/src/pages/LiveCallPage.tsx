@@ -33,13 +33,22 @@ function getSpeechCtor(): SpeechCtor | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
+function formatTime(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+/** Minimum time between automatic hint requests. Hints stay quiet and controlled. */
+const MIN_HINT_GAP_MS = 4500;
+
 type Turn = { speaker: 'agent' | 'client' | 'unknown'; text: string };
 
-export function LiveCallPage() {
+export function LiveCallPage({ initialLeadId }: { initialLeadId?: string | null }) {
   const { t, lang } = useI18n();
   const now = useNow();
   const [leads, setLeads] = useState<CallLeadItem[]>([]);
-  const [leadId, setLeadId] = useState('');
+  const [leadId, setLeadId] = useState(initialLeadId ?? '');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [interim, setInterim] = useState('');
   const [listening, setListening] = useState(false);
@@ -47,19 +56,33 @@ export function LiveCallPage() {
   const [typed, setTyped] = useState('');
   const [suggestion, setSuggestion] = useState<LiveSuggestion | null>(null);
   const [suggesting, setSuggesting] = useState(false);
+  const [hintAt, setHintAt] = useState<number | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [hintError, setHintError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [startedAt, setStartedAt] = useState<number | null>(null);
+  const [elapsed, setElapsed] = useState(0);
 
   const turnsRef = useRef<Turn[]>([]);
-  const leadIdRef = useRef('');
+  const leadIdRef = useRef(leadId);
+  const pausedRef = useRef(false);
   const listeningRef = useRef(false);
   const recRef = useRef<SpeechRecognitionLike | null>(null);
-  const debounceRef = useRef<number | null>(null);
+  const trailingRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const suggestSeqRef = useRef(0);
+  const lastSuggestAtRef = useRef(0);
   const endRef = useRef<HTMLDivElement | null>(null);
 
   leadIdRef.current = leadId;
+
+  useEffect(() => {
+    if (initialLeadId) setLeadId(initialLeadId);
+  }, [initialLeadId]);
 
   useEffect(() => {
     setSupported(Boolean(getSpeechCtor()));
@@ -70,14 +93,19 @@ export function LiveCallPage() {
   }, []);
 
   useEffect(() => {
-    if (lang === 'es') {
-      /* language change takes effect on the next Start */
-    }
-  }, [lang]);
-
-  useEffect(() => {
     endRef.current?.scrollIntoView({ block: 'end' });
   }, [turns.length, interim, suggesting]);
+
+  useEffect(() => {
+    if (startedAt === null) {
+      setElapsed(0);
+      return;
+    }
+    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [startedAt]);
 
   useEffect(
     () => () => {
@@ -87,34 +115,53 @@ export function LiveCallPage() {
       } catch {
         // ignore
       }
-      if (debounceRef.current) window.clearTimeout(debounceRef.current);
+      if (trailingRef.current) window.clearTimeout(trailingRef.current);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     },
     [],
   );
 
-  const suggestFor = useCallback(async (nextTurns: Turn[]) => {
-    if (nextTurns.length === 0) return;
-    setSuggesting(true);
-    setError(null);
-    try {
-      const res = await api.aiLiveSuggest({
-        lead_id: leadIdRef.current || null,
-        transcript: nextTurns.slice(-30),
-        model: getAiModel(),
-      });
-      setSuggestion(res);
-    } catch {
-      setError(t('live.suggestError'));
-    } finally {
-      setSuggesting(false);
-    }
-  }, [t]);
+  const runSuggest = useCallback(
+    async (nextTurns: Turn[]) => {
+      if (nextTurns.length === 0) return;
+      const seq = suggestSeqRef.current + 1;
+      suggestSeqRef.current = seq;
+      lastSuggestAtRef.current = Date.now();
+      setSuggesting(true);
+      setHintError(null);
+      try {
+        const res = await api.aiLiveSuggest({
+          lead_id: leadIdRef.current || null,
+          transcript: nextTurns.slice(-30),
+          model: getAiModel(),
+        });
+        // A newer request was sent while this one was running. Keep the newer hint.
+        if (seq !== suggestSeqRef.current) return;
+        setSuggestion(res);
+        setHintAt(Date.now());
+        setCopied(false);
+      } catch {
+        // Keep the last good hint on screen. A quiet note shows that refresh failed.
+        if (seq === suggestSeqRef.current) setHintError(t('live.suggestErrorQuiet'));
+      } finally {
+        if (seq === suggestSeqRef.current) setSuggesting(false);
+      }
+    },
+    [t],
+  );
 
   function queueSuggest(nextTurns: Turn[]) {
-    if (debounceRef.current) window.clearTimeout(debounceRef.current);
-    debounceRef.current = window.setTimeout(() => {
-      void suggestFor(nextTurns);
-    }, 800);
+    if (pausedRef.current) return;
+    if (trailingRef.current) {
+      window.clearTimeout(trailingRef.current);
+      trailingRef.current = null;
+    }
+    const wait = Math.max(900, MIN_HINT_GAP_MS - (Date.now() - lastSuggestAtRef.current));
+    trailingRef.current = window.setTimeout(() => {
+      trailingRef.current = null;
+      if (pausedRef.current) return;
+      void runSuggest(nextTurns);
+    }, wait);
   }
 
   function addTurn(text: string, speaker: Turn['speaker'] = 'unknown') {
@@ -151,10 +198,13 @@ export function LiveCallPage() {
       setInterim(interimText);
     };
     rec.onerror = (e) => {
-      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      const code = e.error ?? '';
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
         listeningRef.current = false;
         setListening(false);
         setError(t('live.micDenied'));
+      } else if (code !== 'no-speech' && code !== 'aborted') {
+        setError(t('live.micError'));
       }
     };
     rec.onend = () => {
@@ -170,6 +220,7 @@ export function LiveCallPage() {
     listeningRef.current = true;
     setListening(true);
     setError(null);
+    setStartedAt((prev) => prev ?? Date.now());
     try {
       rec.start();
     } catch {
@@ -191,14 +242,41 @@ export function LiveCallPage() {
   }
 
   function clearAll() {
-    if (debounceRef.current) window.clearTimeout(debounceRef.current);
+    if (trailingRef.current) {
+      window.clearTimeout(trailingRef.current);
+      trailingRef.current = null;
+    }
+    suggestSeqRef.current += 1;
+    lastSuggestAtRef.current = 0;
     turnsRef.current = [];
     setTurns([]);
     setInterim('');
     setSuggestion(null);
+    setSuggesting(false);
+    setHintAt(null);
+    setHintError(null);
+    setCopied(false);
     setError(null);
     setSavedMsg(null);
     setSaveError(null);
+    setStartedAt(listeningRef.current ? Date.now() : null);
+  }
+
+  function togglePause() {
+    const next = !pausedRef.current;
+    pausedRef.current = next;
+    setPaused(next);
+    if (next) {
+      if (trailingRef.current) {
+        window.clearTimeout(trailingRef.current);
+        trailingRef.current = null;
+      }
+      suggestSeqRef.current += 1;
+      setSuggesting(false);
+      setHintError(null);
+    } else if (turnsRef.current.length > 0) {
+      void runSuggest(turnsRef.current);
+    }
   }
 
   function submitTyped(e: FormEvent) {
@@ -209,7 +287,23 @@ export function LiveCallPage() {
 
   function suggestNow() {
     if (turnsRef.current.length === 0) return;
-    void suggestFor(turnsRef.current);
+    if (trailingRef.current) {
+      window.clearTimeout(trailingRef.current);
+      trailingRef.current = null;
+    }
+    void runSuggest(turnsRef.current);
+  }
+
+  async function copyLine() {
+    if (!suggestion) return;
+    try {
+      await navigator.clipboard.writeText(suggestion.suggest);
+      setCopied(true);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Clipboard may be blocked; the line stays on screen.
+    }
   }
 
   async function saveNotes() {
@@ -233,6 +327,10 @@ export function LiveCallPage() {
   }
 
   const selectedLead = leads.find((l) => l.lead_id === leadId) ?? null;
+  const cue = suggestion ? suggestion.cue || suggestion.next_question || suggestion.objection || '' : '';
+  const updatedLabel = hintAt
+    ? new Date(hintAt).toLocaleTimeString(lang === 'es' ? 'es-US' : 'en-US', { hour: 'numeric', minute: '2-digit' })
+    : '';
 
   return (
     <>
@@ -251,7 +349,7 @@ export function LiveCallPage() {
         <div className="coachbar">
           <div className="field" style={{ marginBottom: 0, minWidth: 260, flex: '1 1 300px' }}>
             <label htmlFor="live-lead">{t('live.lead')}</label>
-            <select id="live-lead" value={leadId} onChange={(e) => setLeadId(e.target.value)}>
+            <select id="live-lead" value={leadId} disabled={listening} onChange={(e) => setLeadId(e.target.value)}>
               <option value="">{t('live.noLead')}</option>
               {leads.map((l) => (
                 <option key={l.lead_id} value={l.lead_id}>
@@ -291,12 +389,71 @@ export function LiveCallPage() {
           </div>
         </div>
         <p className="helper" style={{ marginTop: 10, marginBottom: 0 }}>
-          {listening ? `${t('live.listening')} · ${t('live.autoNote')}` : supported ? t('live.autoNote') : t('live.notSupported')}
+          {listening
+            ? `${t('live.listening')} · ${t('live.callTime')} ${formatTime(elapsed)} · ${t('live.autoNote')}`
+            : supported
+              ? t('live.setupHint')
+              : t('live.notSupported')}
         </p>
       </div>
 
-      <div className="leads" style={{ alignItems: 'start' }}>
-        <div className="panel" style={{ maxWidth: 980 }}>
+      <div className={`whisper${suggestion ? ' has' : ''}${paused ? ' paused' : ''}`} aria-live="polite">
+        <div className="whisper-head">
+          <span className="whisper-label">
+            <i className="whisper-dot" /> {t('live.hintTitle')}
+          </span>
+          {cue && <span className="whisper-cue">{cue}</span>}
+          <span className="whisper-tools">
+            {paused && <span className="whisper-tag">{t('live.hintsPaused')}</span>}
+            {suggesting && <span className="whisper-tag">{t('live.suggestingShort')}</span>}
+            {hintAt && !suggesting && !paused && (
+              <span className="whisper-tag">{t('live.updatedAt', { time: updatedLabel })}</span>
+            )}
+            <button type="button" className="btn sm" onClick={togglePause}>
+              {paused ? t('live.resumeHints') : t('live.pauseHints')}
+            </button>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={suggestNow}
+              disabled={suggesting || paused || turns.length === 0}
+            >
+              {t('live.getSuggestion')}
+            </button>
+          </span>
+        </div>
+
+        {suggestion ? (
+          <>
+            <p className="whisper-line">{suggestion.suggest}</p>
+            {(suggestion.objection || suggestion.next_question || suggestion.why) && (
+              <div className="whisper-meta">
+                {suggestion.objection && (
+                  <span><b>{t('live.objection')}:</b> {suggestion.objection}</span>
+                )}
+                {suggestion.next_question && (
+                  <span><b>{t('live.nextQuestion')}:</b> {suggestion.next_question}</span>
+                )}
+                {suggestion.why && <span className="whisper-why">{suggestion.why}</span>}
+              </div>
+            )}
+            <div className="whisper-foot">
+              <button type="button" className="btn sm" onClick={() => void copyLine()}>
+                {copied ? t('live.copied') : t('live.copyLine')}
+              </button>
+              {suggestion.model && <span className="helper">{t('ai.via', { model: suggestion.model })}</span>}
+            </div>
+          </>
+        ) : (
+          <p className="helper whisper-empty">
+            {paused ? t('live.hintsPausedHint') : suggesting ? t('live.suggesting') : t('live.noSuggestion')}
+          </p>
+        )}
+        {hintError && <p className="whisper-err">{hintError}</p>}
+      </div>
+
+      <div className="leads" style={{ alignItems: 'start', maxWidth: 980 }}>
+        <div className="panel">
           <div className="tabs">
             <span className="tab on" style={{ cursor: 'default' }}>{t('live.transcript')}</span>
           </div>
@@ -338,52 +495,25 @@ export function LiveCallPage() {
           </div>
         </div>
 
-        <aside className="panel detail" style={{ maxWidth: 980 }}>
+        <aside className="panel detail">
           <div className="panelpad">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 10 }}>
-              <h3 style={{ margin: 0 }}>{t('live.suggest')}</h3>
-              <button type="button" className="btn sm" onClick={suggestNow} disabled={suggesting || turns.length === 0}>
-                {suggesting ? t('live.suggesting') : t('live.getSuggestion')}
-              </button>
-            </div>
-
-            {suggestion ? (
-              <div className="scorepanel">
-                <p style={{ margin: 0, fontSize: 17, lineHeight: 1.45, fontWeight: 600 }}>{suggestion.suggest}</p>
-                {suggestion.objection && (
-                  <>
-                    <div className="section-title">{t('live.objection')}</div>
-                    <p style={{ margin: 0, fontSize: 13 }}>{suggestion.objection}</p>
-                  </>
-                )}
-                {suggestion.next_question && (
-                  <>
-                    <div className="section-title">{t('live.nextQuestion')}</div>
-                    <p style={{ margin: 0, fontSize: 13 }}>{suggestion.next_question}</p>
-                  </>
-                )}
-                {suggestion.why && (
-                  <>
-                    <div className="section-title">{t('live.why')}</div>
-                    <p style={{ margin: 0, fontSize: 13 }}>{suggestion.why}</p>
-                  </>
-                )}
-                {suggestion.sources.length > 0 && (
-                  <>
-                    <div className="section-title">{t('live.sources')}</div>
-                    <p style={{ margin: 0, fontSize: 12 }} className="muted">
-                      {suggestion.sources.map((s) => s.title).join(' · ')}
-                    </p>
-                  </>
-                )}
-                {suggestion.model && <p className="helper" style={{ marginTop: 10 }}>{t('ai.via', { model: suggestion.model })}</p>}
-              </div>
+            <h3 style={{ margin: '0 0 8px' }}>{t('live.notesTitle')}</h3>
+            <div className="section-title" style={{ marginTop: 0 }}>{t('live.sources')}</div>
+            {suggestion && suggestion.sources.length > 0 ? (
+              <p style={{ margin: 0, fontSize: 12.5 }} className="muted">
+                {suggestion.sources.map((s) => s.title).join(' · ')}
+              </p>
             ) : (
-              <p className="helper">{suggesting ? t('live.suggesting') : t('live.noSuggestion')}</p>
+              <p className="helper" style={{ margin: 0 }}>{t('live.noSources')}</p>
             )}
-
+            <p className="helper" style={{ margin: '10px 0 0' }}>{t('live.speakerTip')}</p>
             <div className="row" style={{ marginTop: 12, alignItems: 'center' }}>
-              <button type="button" className="btn primary sm" onClick={() => void saveNotes()} disabled={saving || turns.length === 0}>
+              <button
+                type="button"
+                className="btn primary sm"
+                onClick={() => void saveNotes()}
+                disabled={saving || turns.length === 0}
+              >
                 {saving ? t('live.saving') : t('live.saveNotes')}
               </button>
               {savedMsg && <span className="savedmsg">{savedMsg}</span>}

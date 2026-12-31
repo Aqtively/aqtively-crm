@@ -2142,6 +2142,7 @@ export async function liveSuggest(
   userId: string,
   ip?: string | null,
 ): Promise<{
+  cue: string;
   suggest: string;
   objection: string;
   next_question: string;
@@ -2188,9 +2189,10 @@ export async function liveSuggest(
           `${BASE_RULES}\n\nYou help a licensed life insurance agent during a LIVE call. ` +
           'The transcript comes from a microphone in the room, so it can include both the agent and the client. Infer who is who from context. ' +
           "Suggest the agent's next line: 2 or 3 short, natural sentences the agent can say out loud now. " +
+          'Also give a quiet cue: 2 to 6 words that name the single next move, like "Ask about her monthly budget". ' +
           'Name any objection you hear, the next question to ask, and a short reason. Reply in the language of the conversation. ' +
           'Return ONLY a JSON object with this exact shape: ' +
-          '{"suggest": string, "objection": string, "next_question": string, "why": string}.' +
+          '{"cue": string, "suggest": string, "objection": string, "next_question": string, "why": string}.' +
           kbSection,
       },
       { role: 'user', content: `${leadLine}\n\nLIVE TRANSCRIPT (oldest first):\n${transcriptText}` },
@@ -2198,7 +2200,7 @@ export async function liveSuggest(
     { temperature: 0.4, maxTokens: 450, modelId: input.model ?? null },
   );
 
-  let obj: { suggest?: unknown; objection?: unknown; next_question?: unknown; why?: unknown } = {};
+  let obj: { cue?: unknown; suggest?: unknown; objection?: unknown; next_question?: unknown; why?: unknown } = {};
   const start = result.text.indexOf('{');
   const end = result.text.lastIndexOf('}');
   if (start >= 0 && end > start) {
@@ -2224,6 +2226,7 @@ export async function liveSuggest(
     ],
   );
   return {
+    cue: textOf(obj.cue, 140),
     suggest,
     objection: textOf(obj.objection, 300),
     next_question: textOf(obj.next_question, 400),

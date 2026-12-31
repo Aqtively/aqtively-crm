@@ -203,6 +203,7 @@ export function CallsPage() {
                       {t('calls.callNow')}
                     </button>
                   )}
+                  <a className="btn" href={`#/live?lead=${encodeURIComponent(selected.lead_id)}`}>{t('calls.liveHints')}</a>
                   <span className={`helper`} style={{ color: selected.has_call_consent ? 'var(--green)' : 'var(--red)' }}>
                     {selected.has_call_consent ? t('calls.consent') : t('calls.noConsent')}
                   </span>

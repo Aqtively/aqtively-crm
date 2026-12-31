@@ -791,6 +791,7 @@ export interface KbSource {
 }
 
 export interface LiveSuggestion {
+  cue: string;
   suggest: string;
   objection: string;
   next_question: string;
