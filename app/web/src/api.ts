@@ -946,8 +946,19 @@ export interface MediaProviderInfo {
   configured: boolean;
 }
 
+export interface MediaEngineInfo {
+  key: string;
+  provider: string;
+  kind: 'voice' | 'avatar';
+  tier: 'free' | 'paid';
+  open_source: boolean;
+  clone: boolean;
+  configured: boolean;
+}
+
 export interface MediaStatus {
   providers: MediaProviderInfo[];
+  engines?: MediaEngineInfo[];
   planned: { key: string; label: string; kinds: string[] }[];
   jobs: Record<string, number>;
   voices: Record<string, number>;
@@ -2109,7 +2120,7 @@ export const api = {
     }),
   mediaStatus: () => request<MediaStatus>('/api/media/status'),
   mediaVoices: () => request<{ voices: MediaVoice[] }>('/api/media/voices'),
-  createVoiceClone: (payload: { name: string; consent: true; sample_mime: string; sample_audio: string; description?: string | null; language?: 'en' | 'es' | null; provider?: string | null }) =>
+  createVoiceClone: (payload: { name: string; consent: true; sample_mime: string; sample_audio: string; description?: string | null; language?: 'en' | 'es' | null; provider?: string | null; engine?: string | null }) =>
     request<{ voice: MediaVoice; job: MediaJob }>('/api/media/voices', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -2130,6 +2141,7 @@ export const api = {
     voice_id: string;
     text: string;
     provider?: string | null;
+    engine?: string | null;
     title?: string | null;
     model?: string | null;
     tone?: string | null;
@@ -2147,6 +2159,7 @@ export const api = {
     avatar_image?: string | null;
     avatar_id?: string | null;
     provider?: string | null;
+    engine?: string | null;
     title?: string | null;
     tone?: string | null;
     language?: 'en' | 'es' | null;

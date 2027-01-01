@@ -6,6 +6,7 @@ import { ScriptLibrary } from '../components/ScriptLibrary';
 import { CallSettings } from '../components/CallSettings';
 import { TeamSettings } from '../components/TeamSettings';
 import { PushNotifications } from '../components/PushSettings';
+import { Hint } from '../components/Hint';
 
 const PRESETS: { key: string; color_primary: string; color_accent: string; color_bg: string }[] = [
   { key: 'default', color_primary: '#0f1e3d', color_accent: '#f0a020', color_bg: '#f4f6fb' },
@@ -197,7 +198,7 @@ export function SettingsPage({ role }: { role: string }) {
 
       <div className="settings">
         <div className="panel panelpad">
-          <h3>{t('settings.branding')}</h3>
+          <h3>{t('settings.branding')} <Hint title={t('settings.hintTitle')} text={t('settings.hint.branding')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
           <div className="sub">{t('settings.brandingSub')}</div>
           {error && <div className="form-error" role="alert">{error}</div>}
 
@@ -309,7 +310,7 @@ export function SettingsPage({ role }: { role: string }) {
         </div>
 
         <div className="panel panelpad">
-          <h3>{t('settings.calendar')}</h3>
+          <h3>{t('settings.calendar')} <Hint title={t('settings.hintTitle')} text={t('settings.hint.calendar')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
           <div className="sub">{t('settings.calendarSub')}</div>
           <p className="helper" style={{ marginBottom: 12 }}>{t('settings.anyCalendar')}</p>
 
@@ -376,13 +377,13 @@ export function SettingsPage({ role }: { role: string }) {
         </div>
 
         <div className="panel panelpad">
-          <h3>{t('dial.settingsTitle')}</h3>
+          <h3>{t('dial.settingsTitle')} <Hint title={t('settings.hintTitle')} text={t('settings.hint.call')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
           <div className="sub">{t('dial.settingsSub')}</div>
           <CallSettings />
         </div>
 
         <div className="panel panelpad">
-          <h3>{t('settings.chatWidget')}</h3>
+          <h3>{t('settings.chatWidget')} <Hint title={t('settings.hintTitle')} text={t('settings.hint.chatWidget')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
           <div className="sub">{t('settings.chatWidgetSub')}</div>
           <div className="section-title">{t('settings.chatWidgetCode')}</div>
           <div className="copyrow">
@@ -399,7 +400,7 @@ export function SettingsPage({ role }: { role: string }) {
         </div>
 
         <div className="panel panelpad">
-          <h3>{t('settings.ai')}</h3>
+          <h3>{t('settings.ai')} <Hint title={t('settings.hintTitle')} text={t('settings.hint.ai')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
           <div className="sub">{t('settings.aiSub')}</div>
           {integrations?.ai.configured ? (
             <>
@@ -422,14 +423,14 @@ export function SettingsPage({ role }: { role: string }) {
 
         {isAdmin && (
           <div className="panel panelpad">
-            <h3>{t('team.title')}</h3>
+            <h3>{t('team.title')} <Hint title={t('settings.hintTitle')} text={t('settings.hint.team')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
             <div className="sub">{t('team.sub')}</div>
             <TeamSettings />
           </div>
         )}
 
         <div className="panel panelpad">
-          <h3>{t('push.title')}</h3>
+          <h3>{t('push.title')} <Hint title={t('settings.hintTitle')} text={t('settings.hint.push')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
           <div className="sub">{t('push.sub')}</div>
           <PushNotifications />
         </div>

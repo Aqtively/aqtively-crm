@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ChangeEvent } from 'react';
 import { api, ApiError, type JdiSettings, type JdiStatus } from '../api';
 import { useI18n } from '../i18nContext';
+import { Hint } from '../components/Hint';
 
 const STAGES = [
   'new', 'contact_attempted', 'contacted', 'appointment_scheduled', 'appointment_completed',
@@ -187,7 +188,13 @@ export function JdiPage({ role }: { role: string }) {
       <div className="pagehead">
         <div>
           <h1>{t('jdi.title')}</h1>
-          <p>{t('jdi.subtitle')}</p>
+          <p>
+            {t('jdi.subtitle')}{' '}
+            <Hint title={t('jdi.activateTitle')} text={t('jdi.activateHow')}>
+              <span className="hint-q" aria-hidden="true">?</span>
+              <span className="hint-link">{t('media.engine.howLink')}</span>
+            </Hint>
+          </p>
         </div>
         <div className="head-actions">
           <button type="button" className="btn" onClick={() => void load()}>

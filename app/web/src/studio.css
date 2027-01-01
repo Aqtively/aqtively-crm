@@ -62,6 +62,16 @@
 .ai-tabs .tab:hover{background:var(--hover);color:var(--ink)}
 .ai-tabs .tab.on,.ai-tabs .tab.on:hover,html.dim .ai-tabs .tab.on,html.dim .ai-tabs .tab.on:hover{background:linear-gradient(135deg,#1d4ed8,#6d3fd6);color:#fff;box-shadow:0 10px 20px -12px rgba(37,99,235,.9)}
 
+/* Hover popups: how to activate or use a feature (portal, fixed position) */
+.hint{display:inline-flex;align-items:center;gap:5px;cursor:help;max-width:100%}
+.hint-q{width:17px;height:17px;border-radius:50%;display:inline-grid;place-items:center;font-size:11px;font-weight:750;line-height:1;background:var(--bluebg);color:var(--blue);border:1px solid var(--line);flex:0 0 auto}
+.hint.on .hint-q,.hint:hover .hint-q{border-color:#4f6fe0;color:#2447b8}
+.hint-link{font-size:11.5px;font-weight:600;color:var(--blue);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:2px;white-space:nowrap}
+.hint-pop{position:fixed;z-index:9999;display:block;padding:10px 12px;border-radius:12px;background:#0f1a33;color:#e7edfb;border:1px solid rgba(255,255,255,.12);box-shadow:0 22px 46px -18px rgba(4,10,26,.75);font-size:12px;line-height:1.5;font-weight:500;text-align:left;white-space:normal;pointer-events:none;animation:hintin .14s ease-out}
+.hint-pop b{display:block;color:#fff;font-size:12.5px;margin-bottom:3px}
+@keyframes hintin{from{opacity:0}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){.hint-pop{animation:none}}
+
 /* ---------- Media Studio ---------- */
 .mediapage .media-format{flex-direction:row;align-items:flex-start;gap:11px;border-radius:16px;padding:15px;background:linear-gradient(180deg,var(--panel),var(--bg));transition:transform var(--dur) var(--ease),border-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease)}
 .mediapage .media-format:hover{border-color:#b9c8e6;transform:translateY(-1px)}

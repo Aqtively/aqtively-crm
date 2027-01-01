@@ -93,6 +93,55 @@ const PROVIDERS: MediaProviderDef[] = [
   },
 ];
 
+export interface MediaEngineDef {
+  key: string;
+  provider: 'self_hosted' | 'elevenlabs' | 'heygen';
+  kind: 'voice' | 'avatar';
+  tier: MediaProviderTier;
+  open_source: boolean;
+  clone: boolean;
+  configured: () => boolean;
+}
+
+/** Voice engines, highest quality open source first, paid cloud last. */
+export const VOICE_ENGINES: MediaEngineDef[] = [
+  { key: 'qwen3-tts', provider: 'self_hosted', kind: 'voice', tier: 'free', open_source: true, clone: true, configured: () => Boolean(workerToken()) },
+  { key: 'chatterbox-multilingual', provider: 'self_hosted', kind: 'voice', tier: 'free', open_source: true, clone: true, configured: () => Boolean(workerToken()) },
+  { key: 'chatterbox', provider: 'self_hosted', kind: 'voice', tier: 'free', open_source: true, clone: true, configured: () => Boolean(workerToken()) },
+  { key: 'kokoro', provider: 'self_hosted', kind: 'voice', tier: 'free', open_source: true, clone: false, configured: () => Boolean(workerToken()) },
+  { key: 'piper', provider: 'self_hosted', kind: 'voice', tier: 'free', open_source: true, clone: false, configured: () => Boolean(workerToken()) },
+  { key: 'elevenlabs', provider: 'elevenlabs', kind: 'voice', tier: 'paid', open_source: false, clone: true, configured: () => Boolean(elevenKey()) },
+];
+
+/** Avatar (lip sync) engines, highest quality open source first, paid cloud last. */
+export const AVATAR_ENGINES: MediaEngineDef[] = [
+  { key: 'echomimic-v3', provider: 'self_hosted', kind: 'avatar', tier: 'free', open_source: true, clone: false, configured: () => Boolean(workerToken()) },
+  { key: 'infinitetalk', provider: 'self_hosted', kind: 'avatar', tier: 'free', open_source: true, clone: false, configured: () => Boolean(workerToken()) },
+  { key: 'musetalk', provider: 'self_hosted', kind: 'avatar', tier: 'free', open_source: true, clone: false, configured: () => Boolean(workerToken()) },
+  { key: 'sadtalker', provider: 'self_hosted', kind: 'avatar', tier: 'free', open_source: true, clone: false, configured: () => Boolean(workerToken()) },
+  { key: 'heygen', provider: 'heygen', kind: 'avatar', tier: 'paid', open_source: false, clone: false, configured: () => Boolean(heygenKey()) },
+];
+
+function findEngine(key: string | null | undefined): MediaEngineDef | null {
+  const k = (key ?? '').trim();
+  if (!k) return null;
+  return [...VOICE_ENGINES, ...AVATAR_ENGINES].find((e) => e.key === k) ?? null;
+}
+
+/** Turn a chosen engine into the provider the job router uses. */
+function resolveEngine(
+  kind: 'voice' | 'avatar',
+  requestedProvider: string | null | undefined,
+  engineKey: string | null | undefined,
+): { provider: string | null | undefined; engine: string | null } {
+  if (!(engineKey ?? '').trim()) return { provider: requestedProvider, engine: null };
+  const def = findEngine(engineKey);
+  if (!def || def.kind !== kind) {
+    throw new DomainError('media_provider_unknown', 422, 'Unknown media engine for this job.');
+  }
+  return { provider: def.provider, engine: def.key };
+}
+
 export const PLANNED_PROVIDERS: { key: string; label: string; kinds: MediaKind[] }[] = [];
 
 export const MEDIA_AUDIO_MIMES = [
@@ -528,6 +577,15 @@ export async function mediaStatus(client: Db, tenantId: string) {
     open_source: p.open_source,
     configured: p.configured(),
   }));
+  const engines = [...VOICE_ENGINES, ...AVATAR_ENGINES].map((e) => ({
+    key: e.key,
+    provider: e.provider,
+    kind: e.kind,
+    tier: e.tier,
+    open_source: e.open_source,
+    clone: e.clone,
+    configured: e.configured(),
+  }));
   const jobsRes = await client.query('select status, count(*) as n from media_jobs where tenant_id = $1 group by status', [tenantId]);
   const jobCounts: Record<string, number> = { queued: 0, running: 0, done: 0, failed: 0, canceled: 0 };
   for (const r of jobsRes.rows) jobCounts[String(r.status)] = Number(r.n);
@@ -536,6 +594,7 @@ export async function mediaStatus(client: Db, tenantId: string) {
   for (const r of voicesRes.rows) voiceCounts[String(r.status)] = Number(r.n);
   return {
     providers,
+    engines,
     planned: PLANNED_PROVIDERS,
     jobs: jobCounts,
     voices: voiceCounts,
@@ -605,7 +664,11 @@ export async function createVoiceClone(
     throw new DomainError('sample_invalid', 422, 'Use an MP3, WAV, M4A, OGG, WEBM or FLAC audio file.');
   }
   const sample = decodeAudio(input.sample_audio, MAX_SAMPLE_BYTES, 'sample_too_large', 'sample_invalid');
-  const provider = chooseProvider('voice_clone', input.provider ?? null);
+  const resolved = resolveEngine('voice', input.provider ?? null, input.engine ?? null);
+  if (resolved.engine && !findEngine(resolved.engine)?.clone) {
+    throw new DomainError('media_engine_no_clone', 422, 'This engine uses preset voices and cannot clone a voice. Pick a cloning engine.');
+  }
+  const provider = chooseProvider('voice_clone', resolved.provider ?? null);
   const now = new Date().toISOString();
   const voiceId = crypto.randomUUID();
   const jobId = crypto.randomUUID();
@@ -615,9 +678,9 @@ export async function createVoiceClone(
     [voiceId, tenantId, input.name, provider, mime, sample, userId, now],
   );
   await client.query(
-    `insert into media_jobs (id, tenant_id, kind, status, provider, title, voice_id, created_by, created_at, updated_at)
-     values ($1, $2, 'voice_clone', 'queued', $3, $4, $5, $6, $7, $7)`,
-    [jobId, tenantId, provider, input.name, voiceId, userId, now],
+    `insert into media_jobs (id, tenant_id, kind, status, provider, title, voice_id, input_json, created_by, created_at, updated_at)
+     values ($1, $2, 'voice_clone', 'queued', $3, $4, $5, $6, $7, $8, $8)`,
+    [jobId, tenantId, provider, input.name, voiceId, resolved.engine ? JSON.stringify({ engine: resolved.engine }) : null, userId, now],
   );
 
   if (provider === 'elevenlabs') {
@@ -693,8 +756,10 @@ export async function createSpeechJob(
   const voice = voiceRes.rows[0];
   if (!voice) throw new DomainError('not_found', 404, 'Voice not found.');
   if (voice.status !== 'ready') throw new DomainError('voice_not_ready', 422, 'This voice is not ready yet.');
-  const provider = chooseProvider('speech', input.provider ?? null, voice.provider === 'elevenlabs' ? 'elevenlabs' : null);
+  const resolved = resolveEngine('voice', input.provider ?? null, input.engine ?? null);
+  const provider = chooseProvider('speech', resolved.provider ?? null, voice.provider === 'elevenlabs' ? 'elevenlabs' : null);
   const options = {
+    engine: resolved.engine,
     model: input.model ?? null,
     tone: input.tone ?? null,
     language: input.language ?? null,
@@ -753,8 +818,10 @@ export async function createAvatarVideoJob(
   const hasPhoto = Boolean(input.avatar_image);
   const preferred =
     input.avatar_id && heygenKey() ? 'heygen' : hasPhoto && workerToken() ? 'self_hosted' : heygenKey() ? 'heygen' : null;
-  const provider = chooseProvider('avatar_video', input.provider ?? null, preferred);
+  const resolved = resolveEngine('avatar', input.provider ?? null, input.engine ?? null);
+  const provider = chooseProvider('avatar_video', resolved.provider ?? null, preferred);
   const options = {
+    engine: resolved.engine,
     tone: input.tone ?? null,
     language: input.language ?? null,
     model: input.model ?? null,

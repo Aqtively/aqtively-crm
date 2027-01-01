@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
-  api, ApiError, type MediaCatalog, type MediaCatalogAvatar, type MediaCatalogVoice, type MediaJob, type MediaProject,
+  api, ApiError, type MediaCatalog, type MediaCatalogAvatar, type MediaCatalogVoice, type MediaEngineInfo, type MediaJob, type MediaProject,
   type MediaStatus, type MediaVoice,
 } from '../api';
 import { useI18n } from '../i18nContext';
 import { Icon } from '../components/Icon';
+import { Hint } from '../components/Hint';
 
 const MAX_SAMPLE_BYTES = 8 * 1024 * 1024;
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
@@ -81,7 +82,7 @@ export function MediaStudioPage() {
   // Voices & avatars state
   const [cloneName, setCloneName] = useState('');
   const [cloneDesc, setCloneDesc] = useState('');
-  const [cloneProvider, setCloneProvider] = useState('elevenlabs');
+  const [cloneProvider, setCloneProvider] = useState('auto');
   const [consent, setConsent] = useState(false);
   const [sampleFile, setSampleFile] = useState<File | null>(null);
   const [cloning, setCloning] = useState(false);
@@ -140,42 +141,55 @@ export function MediaStudioPage() {
     setVoiceId(availableVoices[0]?.id ?? '');
   }, [availableVoices, voiceId]);
 
-  useEffect(() => {
-    const provider = status?.providers.find((p) => p.key === 'elevenlabs');
-    if (cloneProvider === 'elevenlabs' && provider && !provider.configured) {
-      const worker = status?.providers.find((p) => p.key === 'self_hosted');
-      if (worker?.configured) setCloneProvider('self_hosted');
-    }
-  }, [status, cloneProvider]);
-
   const elevenConfigured = Boolean(status?.providers.find((p) => p.key === 'elevenlabs')?.configured);
   const heygenConfigured = Boolean(status?.providers.find((p) => p.key === 'heygen')?.configured);
   const workerConfigured = Boolean(status?.providers.find((p) => p.key === 'self_hosted')?.configured);
 
+  // Engine lists from the server: highest quality open source first, paid cloud last.
+  const allEngines = useMemo<MediaEngineInfo[]>(() => status?.engines ?? [], [status]);
+  const voiceEngines = useMemo(() => allEngines.filter((e) => e.kind === 'voice'), [allEngines]);
+  const avatarEngines = useMemo(() => allEngines.filter((e) => e.kind === 'avatar'), [allEngines]);
+  const cloneEngines = useMemo(() => voiceEngines.filter((e) => e.clone), [voiceEngines]);
+
+  function engineLabel(e: MediaEngineInfo): string {
+    const key = `media.engine.${e.key}`;
+    const label = t(key);
+    const name = label === key ? e.key : label;
+    return e.configured ? name : `${name} · ${t('media.engine.notSetUp')}`;
+  }
+
+  function engineHow(engineKey: string): string {
+    const key = `media.engine.${engineKey}.how`;
+    const text = t(key);
+    return text === key ? t('media.engine.how.auto') : text;
+  }
+
+  function engineProvider(engineKey: string): string {
+    return allEngines.find((e) => e.key === engineKey)?.provider ?? '';
+  }
+
   const selectedVoice = availableVoices.find((v) => v.id === voiceId);
-  useEffect(() => {
-    if (format !== 'voiceover' || voiceEngine === 'auto') return;
-    if (voiceEngine === 'elevenlabs' && selectedVoice?.provider !== 'elevenlabs') setVoiceEngine('auto');
-    if (voiceEngine === 'self_hosted' && !workerConfigured) setVoiceEngine('auto');
-  }, [format, voiceEngine, selectedVoice, workerConfigured]);
   const heygenVoices = readyVoices.filter((v) => v.provider === 'heygen');
   const elevenVoices = readyVoices.filter((v) => v.provider === 'elevenlabs');
   const selfVoices = readyVoices.filter((v) => v.provider === 'self_hosted');
   const voiceIsEleven = selectedVoice?.provider === 'elevenlabs';
+  const chosenVoiceEngine = format === 'voiceover' ? voiceEngine : avatarEngine;
+  const voiceEngineMismatch =
+    format === 'voiceover' && voiceEngine !== 'auto' && selectedVoice && engineProvider(voiceEngine)
+      ? selectedVoice.provider !== engineProvider(voiceEngine)
+      : false;
   const effectiveAvatarProvider =
-    avatarEngine === 'heygen'
-      ? 'heygen'
-      : avatarEngine === 'self_hosted'
-        ? 'self_hosted'
-        : avatarId && heygenConfigured
-          ? 'heygen'
-          : avatarPhoto && workerConfigured
-            ? 'self_hosted'
-            : heygenConfigured
-              ? 'heygen'
-              : workerConfigured
-                ? 'self_hosted'
-                : '';
+    avatarEngine !== 'auto'
+      ? engineProvider(avatarEngine)
+      : avatarId && heygenConfigured
+        ? 'heygen'
+        : avatarPhoto && workerConfigured
+          ? 'self_hosted'
+          : heygenConfigured
+            ? 'heygen'
+            : workerConfigured
+              ? 'self_hosted'
+              : '';
   const avatarVoiceCompatible =
     effectiveAvatarProvider === 'heygen'
       ? selectedVoice?.provider === 'heygen' || selectedVoice?.provider === 'elevenlabs'
@@ -185,7 +199,9 @@ export function MediaStudioPage() {
     if (err instanceof ApiError) {
       if (err.code === 'media_provider_error' && err.detail) return err.detail;
       if (err.code === 'ai_not_configured') return t('media.studio.aiNoKey');
-      if (err.code === 'media_not_configured' || err.code === 'media_provider_unavailable') return t('media.error.notConfigured');
+      if (err.code === 'media_engine_no_clone' && err.detail) return err.detail;
+      if (err.code === 'media_provider_unknown' && err.detail) return err.detail;
+      if (err.code === 'media_not_configured' || err.code === 'media_provider_unavailable') return err.detail || t('media.error.notConfigured');
       if (err.code === 'sample_invalid') return t('media.error.sampleInvalid');
       if (err.code === 'sample_too_large') return t('media.error.sampleTooLarge');
       if (err.code === 'voice_not_ready') return t('media.error.voiceNotReady');
@@ -211,7 +227,7 @@ export function MediaStudioPage() {
           voice_id: voiceId,
           text: script.trim(),
           title: title.trim() || null,
-          provider: voiceEngine === 'auto' ? null : voiceEngine,
+          engine: voiceEngine === 'auto' ? null : voiceEngine,
           model,
           tone,
           language,
@@ -239,7 +255,7 @@ export function MediaStudioPage() {
           voice_id: voiceId,
           text: script.trim(),
           title: title.trim() || null,
-          provider: avatarEngine === 'auto' ? null : avatarEngine,
+          engine: avatarEngine === 'auto' ? null : avatarEngine,
           avatar_id: effectiveAvatarProvider === 'heygen' ? avatarId : null,
           avatar_mime,
           avatar_image,
@@ -339,7 +355,7 @@ export function MediaStudioPage() {
         sample_mime: sampleFile.type || 'audio/mpeg',
         sample_audio,
         description: cloneDesc.trim() || null,
-        provider: cloneProvider,
+        engine: cloneProvider === 'auto' ? null : cloneProvider,
       });
       setCloneName('');
       setCloneDesc('');
@@ -518,16 +534,18 @@ export function MediaStudioPage() {
         {(status?.providers ?? []).length > 0 && (
           <div className="aihero-stats">
             {(status?.providers ?? []).map((p) => (
-              <span key={p.key} className={`aihero-stat${p.configured ? ' on' : ''}`}>
-                <span className="aihero-dot" />
-                <span>
-                  <b>{t(`media.provider.${p.key}`) || p.label}</b>
-                  <small>{p.configured ? t('media.providerOn') : t('media.providerOff')}</small>
+              <Hint key={p.key} title={t('media.engine.hintTitle')} text={t(`media.provider.${p.key}.how`)}>
+                <span className={`aihero-stat${p.configured ? ' on' : ''}`}>
+                  <span className="aihero-dot" />
+                  <span>
+                    <b>{t(`media.provider.${p.key}`) || p.label}</b>
+                    <small>{p.configured ? t('media.providerOn') : t('media.providerOff')}</small>
+                  </span>
+                  <span className={`aihero-tier ${p.tier === 'paid' ? 'paid' : 'free'}`}>
+                    {t(p.tier === 'paid' ? 'media.tier.paid' : 'media.tier.free')}
+                  </span>
                 </span>
-                <span className={`aihero-tier ${p.tier === 'paid' ? 'paid' : 'free'}`}>
-                  {t(p.tier === 'paid' ? 'media.tier.paid' : 'media.tier.free')}
-                </span>
-              </span>
+              </Hint>
             ))}
           </div>
         )}
@@ -657,25 +675,24 @@ export function MediaStudioPage() {
                 </select>
               </div>
               <div className="field">
-                <label htmlFor="media-engine">{format === 'voiceover' ? t('media.studio.engine') : t('media.studio.avatarSource')}</label>
+                <div className="media-label-row">
+                  <label htmlFor="media-engine">{format === 'voiceover' ? t('media.studio.engine') : t('media.studio.avatarSource')}</label>
+                  <Hint title={t('media.engine.hintTitle')} text={engineHow(chosenVoiceEngine)} align="right">
+                    <span className="hint-q" aria-hidden="true">?</span>
+                    <span className="hint-link">{t('media.engine.howLink')}</span>
+                  </Hint>
+                </div>
                 <select
                   id="media-engine"
                   value={format === 'voiceover' ? voiceEngine : avatarEngine}
                   onChange={(e) => (format === 'voiceover' ? setVoiceEngine(e.target.value) : setAvatarEngine(e.target.value))}
                 >
                   <option value="auto">{t('media.studio.auto')}</option>
-                  {format === 'voiceover' ? (
-                    <>
-                      {elevenConfigured && selectedVoice?.provider === 'elevenlabs' && <option value="elevenlabs">ElevenLabs</option>}
-                      {workerConfigured && <option value="self_hosted">{t('media.provider.self_hosted')}</option>}
-                    </>
-                  ) : (
-                    <>
-                      {heygenConfigured && <option value="heygen">HeyGen</option>}
-                      {workerConfigured && <option value="self_hosted">{t('media.provider.self_hosted')}</option>}
-                    </>
-                  )}
+                  {(format === 'voiceover' ? voiceEngines : avatarEngines).map((e) => (
+                    <option key={e.key} value={e.key}>{engineLabel(e)}</option>
+                  ))}
                 </select>
+                {voiceEngineMismatch && <p className="helper media-warn">{t('media.engine.mismatch')}</p>}
               </div>
             </div>
 
@@ -811,11 +828,18 @@ export function MediaStudioPage() {
                   <input id="media-voice-name" value={cloneName} maxLength={80} placeholder={t('media.voiceNamePlaceholder')} onChange={(e) => setCloneName(e.target.value)} />
                 </div>
                 <div className="field">
-                  <label htmlFor="media-clone-provider">{t('media.cloneProvider')}</label>
+                  <div className="media-label-row">
+                    <label htmlFor="media-clone-provider">{t('media.cloneProvider')}</label>
+                    <Hint title={t('media.engine.hintTitle')} text={engineHow(cloneProvider === 'auto' ? 'auto' : cloneProvider)} align="right">
+                      <span className="hint-q" aria-hidden="true">?</span>
+                      <span className="hint-link">{t('media.engine.howLink')}</span>
+                    </Hint>
+                  </div>
                   <select id="media-clone-provider" value={cloneProvider} onChange={(e) => setCloneProvider(e.target.value)}>
-                    {elevenConfigured && <option value="elevenlabs">ElevenLabs</option>}
-                    {workerConfigured && <option value="self_hosted">{t('media.provider.self_hosted')}</option>}
-                    {!elevenConfigured && !workerConfigured && <option value="elevenlabs">ElevenLabs</option>}
+                    <option value="auto">{t('media.cloneAuto')}</option>
+                    {cloneEngines.map((e) => (
+                      <option key={e.key} value={e.key}>{engineLabel(e)}</option>
+                    ))}
                   </select>
                 </div>
               </div>

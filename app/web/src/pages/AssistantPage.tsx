@@ -4,6 +4,7 @@ import { useI18n } from '../i18nContext';
 import { getAiModel, setAiModel } from '../aiModel';
 import { ModelSelect } from '../ModelSelect';
 import { Icon } from '../components/Icon';
+import { Hint } from '../components/Hint';
 
 type Msg = { role: 'user' | 'assistant'; content: string; model?: string };
 
@@ -71,13 +72,15 @@ export function AssistantPage() {
             <p>{t('ai.subtitle')}</p>
           </div>
           <div className="aihero-actions">
-            <span className={`aihero-stat${status.configured ? ' on' : ''}`}>
-              <span className="aihero-dot" />
-              <span>
-                <b>{status.configured ? t('ai.connected') : t('coach.providerOff')}</b>
-                <small>{t('ai.modelsReady', { n: status.models.length })}</small>
+            <Hint title={t('ai.howTitle')} text={t('ai.provider.how')} align="right">
+              <span className={`aihero-stat${status.configured ? ' on' : ''}`}>
+                <span className="aihero-dot" />
+                <span>
+                  <b>{status.configured ? t('ai.connected') : t('coach.providerOff')}</b>
+                  <small>{t('ai.modelsReady', { n: status.models.length })}</small>
+                </span>
               </span>
-            </span>
+            </Hint>
           </div>
         </div>
       </div>
@@ -97,6 +100,9 @@ export function AssistantPage() {
             <span className="aichat-status">
               <i />
               {t('ai.connected')} · {t('ai.modelsReady', { n: status.models.length })}
+              <Hint title={t('ai.howTitle')} text={t('ai.provider.how')} align="right">
+                <span className="hint-q" aria-hidden="true">?</span>
+              </Hint>
             </span>
           </div>
 

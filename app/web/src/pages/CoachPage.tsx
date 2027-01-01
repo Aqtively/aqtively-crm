@@ -28,6 +28,7 @@ import { reasonLabel } from '../components/CarrierMatchApp';
 import { getAiModel, setAiModel } from '../aiModel';
 import { ModelSelect } from '../ModelSelect';
 import { Icon } from '../components/Icon';
+import { Hint } from '../components/Hint';
 
 const EMPTY_STATUS: AiStatus = { configured: false, model: null, models: [], free_count: 0, providers: [] };
 
@@ -2952,13 +2953,15 @@ export function CoachPage({
         {(status.providers ?? []).length > 0 && (
           <div className="aihero-stats">
             {(status.providers ?? []).map((p) => (
-              <span key={p.key} className={`aihero-stat${p.configured ? ' on' : ''}`}>
-                <span className="aihero-dot" />
-                <span>
-                  <b>{p.label}</b>
-                  <small>{p.configured ? t('coach.providerOn') : t('coach.providerOff')}</small>
+              <Hint key={p.key} title={t('ai.howTitle')} text={t('ai.provider.how')}>
+                <span className={`aihero-stat${p.configured ? ' on' : ''}`}>
+                  <span className="aihero-dot" />
+                  <span>
+                    <b>{p.label}</b>
+                    <small>{p.configured ? t('coach.providerOn') : t('coach.providerOff')}</small>
+                  </span>
                 </span>
-              </span>
+              </Hint>
             ))}
           </div>
         )}
@@ -2977,6 +2980,10 @@ export function CoachPage({
       <div className="panel">
         <div className="coach-modelbar">
           <ModelSelect models={status.models} value={modelChoice} onChange={chooseModel} />
+          <Hint title={t('ai.howTitle')} text={t('ai.provider.how')}>
+            <span className="hint-q" aria-hidden="true">?</span>
+            <span className="hint-link">{t('media.engine.howLink')}</span>
+          </Hint>
         </div>
         <div className="tabs ai-tabs" role="tablist">
           {(

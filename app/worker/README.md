@@ -64,13 +64,20 @@ weights (XTTS-v2, F5-TTS, ChatTTS) for paid work. Get written consent before you
 clone a voice. Some reports say Chatterbox is no longer maintained, so test it and
 keep the option to move to Qwen3-TTS or VoxCPM2.
 
-This worker includes two voice engines:
+This worker includes five voice engines. The CRM sends the engine chosen in the
+Media Studio dropdown with each job. When a job has no engine, `VOICE_ENGINE` is used.
 
-- `VOICE_ENGINE=kokoro` uses the preset voice `KOKORO_VOICE` (default `af_heart`).
-  Set `KOKORO_LANG_CODE` to `a` (English US), `b` (English UK) or `e` (Spanish).
-  It does not clone a voice; the uploaded sample is kept for reference only.
-- `VOICE_ENGINE=chatterbox` (default) or `chatterbox-multilingual` clones from the
-  uploaded sample. Set `VOICE_LANGUAGE=es` for Spanish in multilingual mode.
+- `qwen3-tts` — install Qwen3-TTS and set `QWEN_TTS_COMMAND` to a shell command with
+  `{text_file}` (UTF-8 text) and `{out}` (WAV file). Clones from the sample.
+- `chatterbox-multilingual` — `pip install chatterbox-tts torch torchaudio`. Clones
+  from the sample. Set `VOICE_LANGUAGE=es` for Spanish.
+- `chatterbox` (default) — `pip install chatterbox-tts torch torchaudio`. Clones
+  from the sample.
+- `kokoro` — `pip install kokoro soundfile numpy`. Uses the preset voice
+  `KOKORO_VOICE` (default `af_heart`). Set `KOKORO_LANG_CODE` to `a` (English US),
+  `b` (English UK) or `e` (Spanish). No cloning; the sample is kept for reference.
+- `piper` — install Piper and a voice model (.onnx). Set `PIPER_MODEL` to the model
+  file (and `PIPER_BIN` if `piper` is not on PATH). Uses preset voices. No cloning.
 
 You can add another engine in `voice_worker.py` (`load_engine` and `generate_speech`).
 
@@ -151,7 +158,16 @@ The CRM avatar job sends one photo. Start with **SadTalker** (light and simple),
 then move to **EchoMimic V3** or **InfiniteTalk** if you have a strong GPU.
 MuseTalk is the next step when the CRM adds video-clip avatar jobs.
 
-Set `LIPSYNC_COMMAND` to any shell command that reads the photo and the audio and
+Each avatar engine has its own command variable. The worker picks the command for
+the engine chosen in the Media Studio dropdown:
+
+- `ECHOMIMIC_COMMAND` for `echomimic-v3`
+- `INFINITETALK_COMMAND` for `infinitetalk`
+- `MUSETALK_COMMAND` for `musetalk`
+- `SADTALKER_COMMAND` (or `SADTALKER_DIR`) for `sadtalker`
+- `LIPSYNC_COMMAND` is the fallback when the chosen engine has no command set.
+
+Set a command to any shell command that reads the photo and the audio and
 writes an `.mp4` into the output folder. Use these placeholders: `{image}`, `{audio}`,
 `{out}`. The worker quotes each path for you.
 

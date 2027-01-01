@@ -488,6 +488,7 @@ export const mediaVoiceCloneSchema = z.object({
   sample_mime: z.string().trim().min(3).max(60),
   sample_audio: z.string().min(10).max(12_000_000),
   provider: mediaProviderChoice,
+  engine: mediaProviderChoice,
   description: z.string().trim().max(300).optional().nullable(),
   language: z.enum(['en', 'es']).optional().nullable(),
 });
@@ -507,6 +508,7 @@ export const mediaSpeechSchema = z.object({
   voice_id: z.string().trim().min(1).max(64),
   text: z.string().trim().min(1).max(5000),
   provider: mediaProviderChoice,
+  engine: mediaProviderChoice,
   title: z.string().trim().max(120).optional().nullable(),
   model: z.string().trim().max(60).optional().nullable(),
   tone: z.string().trim().max(30).optional().nullable(),
@@ -532,6 +534,7 @@ export const mediaAvatarSchema = z.object({
   avatar_image: z.string().min(10).max(12_000_000).optional().nullable(),
   avatar_id: z.string().trim().min(1).max(200).optional().nullable(),
   provider: mediaProviderChoice,
+  engine: mediaProviderChoice,
   title: z.string().trim().max(120).optional().nullable(),
   tone: z.string().trim().max(30).optional().nullable(),
   language: z.enum(['en', 'es']).optional().nullable(),
