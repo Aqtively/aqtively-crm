@@ -62,8 +62,8 @@ function normalizeConfig(raw) {
   };
 }
 
-/** Parse CSV text with quotes, commas inside quotes and CRLF line ends. */
-export function parseCsv(text) {
+/** Parse delimited text with quotes, delimiters inside quotes and CRLF line ends. */
+function parseDelimited(text, delimiter) {
   const rows = [];
   let row = [];
   let field = '';
@@ -84,7 +84,7 @@ export function parseCsv(text) {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ',') {
+    } else if (ch === delimiter) {
       row.push(field);
       field = '';
     } else if (ch === '\n' || ch === '\r') {
@@ -102,6 +102,16 @@ export function parseCsv(text) {
     if (row.length > 1 || row[0] !== '') rows.push(row);
   }
   return rows;
+}
+
+/** Parse CSV text with quotes, commas inside quotes and CRLF line ends. */
+export function parseCsv(text) {
+  return parseDelimited(text, ',');
+}
+
+/** Parse tab-delimited text (Virginia DPOR regulant lists). */
+export function parseTsv(text) {
+  return parseDelimited(text, '\t');
 }
 
 /** Convert MM/DD/YYYY to YYYY-MM-DD. Returns null for blank or bad dates. */
@@ -406,14 +416,532 @@ function buildOrCandidates(rows, rawConfig, now) {
   return { scanned, candidates: [...fresh, ...longTenure].slice(0, MAX_CANDIDATES) };
 }
 
+const FIRST_SEEN_CAP = 500;
+
+/** Helper for files that share one row shape but may repeat a header row per file. */
+function isHeaderRow(cols, firstCell) {
+  return Array.isArray(cols) && String(cols[0] ?? '').trim().toLowerCase() === firstCell;
+}
+
+// ---------- Virginia DPOR ----------
+
+/** Decode one Virginia DPOR tab-delimited row using the header map. */
+export function decodeVaRow(headerIndex, cols) {
+  if (!Array.isArray(cols)) return null;
+  const get = (name) => {
+    const i = headerIndex.get(name);
+    return i === undefined ? '' : String(cols[i] ?? '').trim();
+  };
+  const license = get('CERTIFICATE #');
+  const businessName = get('BUSINESS NAME') || get('INDIVIDUAL NAME');
+  if (!license || !businessName) return null;
+  return {
+    business_name: businessName,
+    individual_name: get('INDIVIDUAL NAME') || null,
+    license_number: license,
+    occupation_code: get('LICENSE RANK') || get('OCCUPATION'),
+    specialty: get('LICENSE SPECIALTY'),
+    address_line1: get('FIRST LINE ADDRESS') || null,
+    city: get('CITY'),
+    state: get('STATE').toUpperCase(),
+    zip: get('FIVE DIGIT ZIP CODE').slice(0, 10),
+    expiration_date: parseLooseDate(get('EXPIRATION DATE')),
+    original_date: parseLooseDate(get('CERTIFICATION DATE')),
+  };
+}
+
+/** Virginia DPOR Class A, B and C contractor files (tab delimited, current list). */
+function buildVaCandidates(rows, rawConfig, now) {
+  const config = normalizeConfig(rawConfig);
+  const citySet = new Set(config.cities);
+  const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));
+  const occSet = new Set(config.occupation_codes);
+  const hasArea = citySet.size > 0 || zipPrefixes.length > 0;
+  const list = Array.isArray(rows) ? rows : [];
+  const today = isoToday(now);
+  let headerIndex = new Map();
+  let scanned = 0;
+  const fresh = [];
+  const longTenure = [];
+  for (const cols of list) {
+    if (isHeaderRow(cols, 'board')) {
+      headerIndex = new Map(cols.map((h, i) => [String(h ?? '').trim().toUpperCase(), i]));
+      continue;
+    }
+    scanned += 1;
+    if (!hasArea || headerIndex.size === 0) continue;
+    const r = decodeVaRow(headerIndex, cols);
+    if (!r) continue;
+    if (r.state && r.state !== 'VA') continue;
+    if (config.active_only) {
+      if (!r.expiration_date || r.expiration_date < today) continue;
+    }
+    const zip5 = r.zip.slice(0, 5);
+    const areaHit = citySet.has(r.city.toUpperCase()) || zipPrefixes.some((p) => zip5.startsWith(p));
+    if (!areaHit) continue;
+    if (occSet.size > 0 && !occSet.has(r.occupation_code)) continue;
+    if (!r.original_date) continue;
+    const ageDays = daysBetween(r.original_date, now);
+    if (ageDays === null || ageDays < 0) continue;
+    const years = ageDays / 365.25;
+    const typeLabel = r.specialty || r.occupation_code || 'contractor';
+
+    const base = {
+      external_id: r.license_number,
+      business_name: r.business_name,
+      dba: r.business_name,
+      person_name: r.individual_name,
+      occupation_code: r.occupation_code || null,
+      class_code: null,
+      address_line1: r.address_line1,
+      city: r.city || null,
+      state: r.state || 'VA',
+      zip: r.zip || null,
+      county_code: null,
+      license_number: r.license_number,
+      original_date: r.original_date,
+      effective_date: r.original_date,
+      expiration_date: r.expiration_date,
+      primary_status: null,
+      secondary_status: null,
+      event_date: r.original_date,
+      source_url: '',
+      evidence_text: '',
+    };
+
+    if (config.include_new_license && ageDays <= config.new_license_days) {
+      fresh.push({
+        ...base,
+        type: 'license_new',
+        scores: { key_person: 40, buy_sell: 30 },
+        evidence_text:
+          `Virginia DPOR contractor license ${r.license_number} (${typeLabel}) is new (certification date ${r.original_date}). ` +
+          `Business: ${r.business_name}. Licensee: ${r.individual_name || 'not listed'}.`,
+      });
+    }
+    if (config.include_long_tenure && years >= config.min_years_open) {
+      longTenure.push({
+        ...base,
+        type: 'license_long_tenure',
+        scores: { buy_sell: 55, key_person: 40 },
+        evidence_text:
+          `Virginia DPOR contractor business ${r.business_name} is certified since ${r.original_date} (${Math.floor(years)} years). ` +
+          `License ${r.license_number}. Specialty ${typeLabel}. Licensee: ${r.individual_name || 'not listed'}.`,
+      });
+    }
+  }
+  fresh.sort((a, b) => (a.original_date < b.original_date ? 1 : a.original_date > b.original_date ? -1 : 0));
+  longTenure.sort((a, b) => (a.original_date > b.original_date ? 1 : a.original_date < b.original_date ? -1 : 0));
+  return { scanned, candidates: [...fresh, ...longTenure].slice(0, MAX_CANDIDATES) };
+}
+
+// ---------- Texas TDLR (first seen) ----------
+
+const TX_TYPE_CODES = {
+  'ELECTRICAL CONTRACTOR': 'EC',
+  'ELECTRICAL SIGN CONTRACTOR': 'ESC',
+  'ELEVATOR CONTRACTOR': 'ELV',
+  'MOLD REMEDIATION CONTRACTOR': 'MOLD',
+  'RESIDENTIAL APPLIANCE INSTALLER': 'RAI',
+  'RESIDENTIAL APPLIANCE INSTALLATION CONTRACTOR': 'RAIC',
+};
+
+function txTypeCode(value) {
+  const key = String(value ?? '').trim().toUpperCase();
+  return TX_TYPE_CODES[key] || key.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'TX';
+}
+
+function parseCityStateZip(value, fallbackZip = '') {
+  const s = String(value ?? '').trim();
+  let city = s;
+  let state = '';
+  let zip = String(fallbackZip ?? '').trim();
+  const m = s.match(/^(.*?)[,\s]+([A-Z]{2})\s+(\d{5}(?:-\d{4})?)$/i);
+  if (m) {
+    city = m[1].trim();
+    state = m[2].toUpperCase();
+    zip = zip || m[3];
+  }
+  return { city: city.toUpperCase(), state, zip: zip.slice(0, 10) };
+}
+
+/** Decode one Texas TDLR row using the lowercase CSV header map. */
+export function decodeTxRow(headerIndex, cols) {
+  if (!Array.isArray(cols)) return null;
+  const get = (name) => {
+    const i = headerIndex.get(name);
+    return i === undefined ? '' : String(cols[i] ?? '').trim();
+  };
+  const licenseNo = get('license number');
+  const licenseType = get('license type');
+  const name = get('name');
+  const businessName = get('business name') || name;
+  if (!licenseNo || !businessName) return null;
+  const biz = parseCityStateZip(get('business city, state zip'), get('business zip'));
+  const mail = parseCityStateZip(get('mailing address city, state zip'));
+  return {
+    business_name: businessName,
+    licensee_name: name || null,
+    license_number: licenseNo,
+    license_type: licenseType,
+    occupation_code: txTypeCode(licenseType),
+    address_line1: get('business address-line1') || null,
+    city: biz.city || mail.city,
+    state: biz.state || mail.state || 'TX',
+    zip: biz.zip || mail.zip,
+    expiration_date: parseLooseDate(get('license expiration date')),
+    phone: get('phone number') || null,
+  };
+}
+
+/** Texas TDLR contractor files have no original date. Signals are first seen after a baseline. */
+function buildTxCandidates(rows, rawConfig, now) {
+  const config = normalizeConfig(rawConfig);
+  const citySet = new Set(config.cities);
+  const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));
+  const occSet = new Set(config.occupation_codes);
+  const hasArea = citySet.size > 0 || zipPrefixes.length > 0;
+  const list = Array.isArray(rows) ? rows : [];
+  const today = isoToday(now);
+  let headerIndex = new Map();
+  let scanned = 0;
+  const found = [];
+  if (!config.include_new_license) {
+    for (const cols of list) if (!isHeaderRow(cols, 'license type')) scanned += 1;
+    return { scanned, candidates: [] };
+  }
+  for (const cols of list) {
+    if (isHeaderRow(cols, 'license type')) {
+      headerIndex = new Map(cols.map((h, i) => [String(h ?? '').trim().toLowerCase(), i]));
+      continue;
+    }
+    scanned += 1;
+    if (!hasArea || headerIndex.size === 0) continue;
+    const r = decodeTxRow(headerIndex, cols);
+    if (!r) continue;
+    if (r.state && r.state !== 'TX') continue;
+    if (config.active_only) {
+      if (!r.expiration_date || r.expiration_date < today) continue;
+    }
+    const zip5 = r.zip.slice(0, 5);
+    const areaHit = citySet.has(r.city) || zipPrefixes.some((p) => zip5.startsWith(p));
+    if (!areaHit) continue;
+    if (occSet.size > 0 && !occSet.has(r.occupation_code)) continue;
+    found.push({
+      type: 'license_new',
+      first_seen: true,
+      external_id: `${r.license_type}:${r.license_number}`.slice(0, 64),
+      business_name: r.business_name,
+      dba: null,
+      person_name: r.licensee_name && r.licensee_name !== r.business_name ? r.licensee_name : null,
+      occupation_code: r.occupation_code,
+      class_code: null,
+      address_line1: r.address_line1,
+      city: r.city || null,
+      state: r.state || 'TX',
+      zip: r.zip || null,
+      county_code: null,
+      license_number: r.license_number,
+      original_date: null,
+      effective_date: null,
+      expiration_date: r.expiration_date,
+      primary_status: null,
+      secondary_status: null,
+      event_date: today,
+      source_url: '',
+      evidence_text:
+        `Texas TDLR ${r.license_type || 'contractor'} license ${r.license_number} (${r.business_name}) was first seen in the TDLR file on ${today}. ` +
+        `TDLR does not publish an original issue date. Principal: ${r.licensee_name || 'not listed'}.`,
+      scores: { key_person: 40, buy_sell: 30 },
+    });
+  }
+  found.sort((a, b) => Number(String(b.license_number).replace(/\D/g, '')) - Number(String(a.license_number).replace(/\D/g, '')));
+  return { scanned, candidates: found.slice(0, FIRST_SEEN_CAP) };
+}
+
+// ---------- Ohio OCILB (first seen, generated roster) ----------
+
+/** Download the current Ohio OCILB contractor roster. The site needs a form session. */
+async function fetchOhioRoster(fetchImpl = fetch) {
+  const base = 'https://elicense4.com.ohio.gov/Lookup/';
+  const ua = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36';
+  let cookies = '';
+  const saveCookies = (res) => {
+    const list = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+    const arr = list.length ? list : res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : [];
+    for (const c of arr) {
+      const kv = String(c).split(';')[0].trim();
+      if (kv) cookies = cookies ? `${cookies}; ${kv}` : kv;
+    }
+  };
+  const request = async (url, opts = {}) => {
+    const res = await fetchImpl(url, {
+      ...opts,
+      headers: {
+        'user-agent': ua,
+        accept: '*/*',
+        ...(cookies ? { cookie: cookies } : {}),
+        ...(opts.headers || {}),
+      },
+      signal: AbortSignal.timeout(90000),
+    });
+    saveCookies(res);
+    if (!res.ok) throw new Error(`Download failed with HTTP ${res.status}`);
+    return res;
+  };
+  const decode = (s) =>
+    String(s).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+  const page = await (await request(base + 'GenerateRoster.aspx')).text();
+  const hidden = {};
+  for (const tag of page.match(/<input\b[^>]*>/gi) || []) {
+    if (!/type=["']hidden["']/i.test(tag)) continue;
+    const name = (tag.match(/name=["']([^"']*)["']/i) || [])[1];
+    const value = (tag.match(/value=["']([^"']*)["']/i) || [])[1] || '';
+    if (name) hidden[decode(name)] = decode(value);
+  }
+  const form = new URLSearchParams();
+  form.set('__EVENTTARGET', '');
+  form.set('__EVENTARGUMENT', '');
+  form.set('__VIEWSTATE', hidden.__VIEWSTATE || '');
+  form.set('__VIEWSTATEGENERATOR', hidden.__VIEWSTATEGENERATOR || '');
+  form.set('__VIEWSTATEENCRYPTED', hidden.__VIEWSTATEENCRYPTED || '');
+  form.set('ctl00$MainContentPlaceHolder$ckbRoster0', 'on');
+  for (const t of ['63', '64', '65', '66', '67']) {
+    form.append('ctl00$MainContentPlaceHolder$ucSearchCriteria139$lbMultipleCredentialTypePrefix', t);
+  }
+  form.set('ctl00$MainContentPlaceHolder$hfValidPage', '');
+  form.set('ctl00$MainContentPlaceHolder$btnRosterContinue', 'Continue');
+  const listHtml = await (
+    await request(base + 'GenerateRoster.aspx', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    })
+  ).text();
+  const rosterId = (listHtml.match(/OpenFileDownloadWindow\((\d+),/) || [])[1];
+  if (!rosterId) throw new Error('Ohio roster is not ready');
+  return (await request(`${base}FileDownload.aspx?Idnt=${rosterId}&Type=Comma`)).text();
+}
+
+/** Decode one Ohio OCILB roster row using the lowercase header map. */
+export function decodeOhRow(headerIndex, cols) {
+  if (!Array.isArray(cols)) return null;
+  const get = (name) => {
+    const i = headerIndex.get(name);
+    return i === undefined ? '' : String(cols[i] ?? '').trim();
+  };
+  const license = get('formattedcredential');
+  const person = get('name');
+  const company = get('company');
+  const businessName = company || person;
+  if (!license || !businessName) return null;
+  return {
+    business_name: businessName,
+    licensee_name: person || null,
+    license_number: license,
+    license_type: get('type').toUpperCase(),
+    status: get('status').toUpperCase(),
+    address_line1: get('company address') || null,
+    city: get('company city'),
+    state: get('company state').toUpperCase() || get('state').toUpperCase() || 'OH',
+    zip: get('company zip').slice(0, 10),
+    effective_date: parseLooseDate(get('effective date')),
+    expiration_date: parseLooseDate(get('expiration date')),
+  };
+}
+
+/** Ohio roster has no original date. Signals are first seen after a baseline. */
+function buildOhCandidates(rows, rawConfig, now) {
+  const config = normalizeConfig(rawConfig);
+  const citySet = new Set(config.cities);
+  const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));
+  const occSet = new Set(config.occupation_codes);
+  const hasArea = citySet.size > 0 || zipPrefixes.length > 0;
+  const list = Array.isArray(rows) ? rows : [];
+  const today = isoToday(now);
+  let headerIndex = new Map();
+  let scanned = 0;
+  const found = [];
+  if (!config.include_new_license) {
+    for (const cols of list) if (!isHeaderRow(cols, 'formattedcredential')) scanned += 1;
+    return { scanned, candidates: [] };
+  }
+  for (const cols of list) {
+    if (isHeaderRow(cols, 'formattedcredential')) {
+      headerIndex = new Map(cols.map((h, i) => [String(h ?? '').trim().toLowerCase(), i]));
+      continue;
+    }
+    scanned += 1;
+    if (!hasArea || headerIndex.size === 0) continue;
+    const r = decodeOhRow(headerIndex, cols);
+    if (!r) continue;
+    if (r.state && r.state !== 'OH') continue;
+    if (config.active_only && !r.status.startsWith('ACTIVE')) continue;
+    if (config.active_only && r.expiration_date && r.expiration_date < today) continue;
+    const zip5 = r.zip.slice(0, 5);
+    const areaHit = citySet.has(r.city.toUpperCase()) || zipPrefixes.some((p) => zip5.startsWith(p));
+    if (!areaHit) continue;
+    if (occSet.size > 0 && !occSet.has(r.license_type)) continue;
+    found.push({
+      type: 'license_new',
+      first_seen: true,
+      external_id: r.license_number.slice(0, 64),
+      business_name: r.business_name,
+      dba: null,
+      person_name: r.licensee_name,
+      occupation_code: r.license_type || null,
+      class_code: null,
+      address_line1: r.address_line1,
+      city: r.city || null,
+      state: r.state || 'OH',
+      zip: r.zip || null,
+      county_code: null,
+      license_number: r.license_number,
+      original_date: null,
+      effective_date: r.effective_date,
+      expiration_date: r.expiration_date,
+      primary_status: null,
+      secondary_status: null,
+      event_date: today,
+      source_url: '',
+      evidence_text:
+        `Ohio OCILB ${r.license_type || 'contractor'} license ${r.license_number} (${r.status}) was first seen in the Ohio eLicense roster on ${today}. ` +
+        `Ohio lists the license term start (${r.effective_date || 'not listed'}), not the original issue date. ` +
+        `Business: ${r.business_name}. Principal: ${r.licensee_name || 'not listed'}.`,
+      scores: { key_person: 40, buy_sell: 30 },
+    });
+  }
+  found.sort((a, b) => Number(String(b.license_number).replace(/\D/g, '')) - Number(String(a.license_number).replace(/\D/g, '')));
+  return { scanned, candidates: found.slice(0, FIRST_SEEN_CAP) };
+}
+
+// ---------- California CSLB ----------
+
+/** Decode one California CSLB master-list row using the lowercase header map. */
+export function decodeCaRow(headerIndex, cols) {
+  if (!Array.isArray(cols)) return null;
+  const get = (name) => {
+    const i = headerIndex.get(name);
+    return i === undefined ? '' : String(cols[i] ?? '').trim();
+  };
+  const license = get('licenseno');
+  const businessName = get('businessname') || get('fullbusinessname');
+  if (!license || !businessName) return null;
+  const classification = get('classifications(s)').split(/[,;/\s]+/).filter(Boolean)[0] || '';
+  return {
+    business_name: businessName,
+    dba: get('fullbusinessname') && get('fullbusinessname') !== get('businessname') ? get('fullbusinessname') : null,
+    license_number: license,
+    occupation_code: classification.slice(0, 12).toUpperCase() || null,
+    address_line1: get('mailingaddress') || null,
+    city: get('city'),
+    state: get('state').toUpperCase(),
+    zip: get('zipcode').slice(0, 10),
+    business_type: get('businesstype'),
+    primary_status: get('primarystatus').toUpperCase(),
+    issue_date: parseLooseDate(get('issuedate')),
+    expiration_date: parseLooseDate(get('expirationdate')),
+    phone: get('businessphone') || null,
+  };
+}
+
+/** California CSLB master file: original issue date, expiration and status. */
+function buildCaCandidates(rows, rawConfig, now) {
+  const config = normalizeConfig(rawConfig);
+  const citySet = new Set(config.cities);
+  const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));
+  const occSet = new Set(config.occupation_codes);
+  const hasArea = citySet.size > 0 || zipPrefixes.length > 0;
+  const list = Array.isArray(rows) ? rows : [];
+  const today = isoToday(now);
+  const headerRow = list.find((r) => isHeaderRow(r, 'licenseno'));
+  if (!headerRow) return { scanned: list.length, candidates: [] };
+  const headerIndex = new Map(headerRow.map((h, i) => [String(h ?? '').trim().toLowerCase(), i]));
+  if (!hasArea) return { scanned: Math.max(0, list.length - 1), candidates: [] };
+
+  const fresh = [];
+  const longTenure = [];
+  let scanned = 0;
+  for (const cols of list) {
+    if (cols === headerRow) continue;
+    scanned += 1;
+    const r = decodeCaRow(headerIndex, cols);
+    if (!r) continue;
+    if (r.state && r.state !== 'CA') continue;
+    if (config.active_only) {
+      if (r.primary_status !== 'CLEAR') continue;
+      if (!r.expiration_date || r.expiration_date < today) continue;
+    }
+    const zip5 = r.zip.slice(0, 5);
+    const areaHit = citySet.has(r.city.toUpperCase()) || zipPrefixes.some((p) => zip5.startsWith(p));
+    if (!areaHit) continue;
+    if (occSet.size > 0 && !occSet.has(r.occupation_code)) continue;
+    if (!r.issue_date) continue;
+    const ageDays = daysBetween(r.issue_date, now);
+    if (ageDays === null || ageDays < 0) continue;
+    const years = ageDays / 365.25;
+    const typeLabel = r.occupation_code || r.business_type || 'contractor';
+
+    const base = {
+      external_id: r.license_number,
+      business_name: r.business_name,
+      dba: r.dba,
+      person_name: null,
+      occupation_code: r.occupation_code,
+      class_code: null,
+      address_line1: r.address_line1,
+      city: r.city || null,
+      state: r.state || 'CA',
+      zip: r.zip || null,
+      county_code: null,
+      license_number: r.license_number,
+      original_date: r.issue_date,
+      effective_date: r.issue_date,
+      expiration_date: r.expiration_date,
+      primary_status: null,
+      secondary_status: null,
+      event_date: r.issue_date,
+      source_url: '',
+      evidence_text: '',
+    };
+
+    if (config.include_new_license && ageDays <= config.new_license_days) {
+      fresh.push({
+        ...base,
+        type: 'license_new',
+        scores: { key_person: 40, buy_sell: 30 },
+        evidence_text:
+          `California CSLB contractor license ${r.license_number} (${typeLabel}) is new (issue date ${r.issue_date}). ` +
+          `Business: ${r.business_name}. Status CLEAR.`,
+      });
+    }
+    if (config.include_long_tenure && years >= config.min_years_open) {
+      longTenure.push({
+        ...base,
+        type: 'license_long_tenure',
+        scores: { buy_sell: 55, key_person: 40 },
+        evidence_text:
+          `California CSLB contractor business ${r.business_name} is licensed since ${r.issue_date} (${Math.floor(years)} years). ` +
+          `License ${r.license_number}. Classification ${typeLabel}. Status CLEAR.`,
+      });
+    }
+  }
+  fresh.sort((a, b) => (a.original_date < b.original_date ? 1 : a.original_date > b.original_date ? -1 : 0));
+  longTenure.sort((a, b) => (a.original_date > b.original_date ? 1 : a.original_date < b.original_date ? -1 : 0));
+  return { scanned, candidates: [...fresh, ...longTenure].slice(0, MAX_CANDIDATES) };
+}
+
 /**
  * Turn public rows into candidate signals for the agency's target area.
- * FL uses the DBPR construction file, WA uses the L&I contractor file, and
- * OR uses the CCB active license file.
+ * FL DBPR, WA L&I, OR CCB, VA DPOR, TX TDLR, OH OCILB and CA CSLB.
  */
 export function buildCandidates(rows, rawConfig, now = new Date(), sourceKey = 'fl_dbpr_construction') {
   if (sourceKey === 'wa_lni_construction') return buildWaCandidates(rows, rawConfig, now);
   if (sourceKey === 'or_ccb_construction') return buildOrCandidates(rows, rawConfig, now);
+  if (sourceKey === 'va_dpor_construction') return buildVaCandidates(rows, rawConfig, now);
+  if (sourceKey === 'tx_tdlr_construction') return buildTxCandidates(rows, rawConfig, now);
+  if (sourceKey === 'oh_ocilb_construction') return buildOhCandidates(rows, rawConfig, now);
+  if (sourceKey === 'ca_cslb_construction') return buildCaCandidates(rows, rawConfig, now);
   const config = normalizeConfig(rawConfig);
   const citySet = new Set(config.cities);
   const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));
@@ -497,15 +1025,25 @@ export function buildCandidates(rows, rawConfig, now = new Date(), sourceKey = '
   return { scanned, candidates };
 }
 
-/** Download the public file, decode rows, and return the completion payload. */
+/** Download the public file(s), decode rows, and return the completion payload. */
 export async function runJob(job, fetchImpl = fetch, now = new Date()) {
-  const res = await fetchImpl(job.dataset_url, {
-    headers: { accept: 'text/csv,*/*', 'user-agent': 'AqtivelyCRM-SignalWorker/1.0' },
-    signal: AbortSignal.timeout(180000),
-  });
-  if (!res.ok) throw new Error(`Download failed with HTTP ${res.status}`);
-  const text = await res.text();
-  const rows = parseCsv(text);
+  let rows = [];
+  if (job.source_key === 'oh_ocilb_construction') {
+    const text = await fetchOhioRoster(fetchImpl);
+    rows = parseCsv(text);
+  } else {
+    const urls = Array.isArray(job.dataset_urls) && job.dataset_urls.length > 0 ? job.dataset_urls : [job.dataset_url];
+    for (const url of urls) {
+      const res = await fetchImpl(url, {
+        headers: { accept: 'text/csv,*/*', 'user-agent': 'AqtivelyCRM-SignalWorker/1.0' },
+        signal: AbortSignal.timeout(180000),
+      });
+      if (!res.ok) throw new Error(`Download failed with HTTP ${res.status}`);
+      const text = await res.text();
+      const parsed = job.source_key === 'va_dpor_construction' ? parseTsv(text) : parseCsv(text);
+      rows = rows.length === 0 ? parsed : rows.concat(parsed);
+    }
+  }
   const { scanned, candidates } = buildCandidates(rows, job.config, now, job.source_key);
   const sourceUrl = job.dataset_url;
   for (const c of candidates) c.source_url = sourceUrl;

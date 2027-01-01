@@ -54,7 +54,7 @@ import {
 import { ingestBusinessAssessment } from './businessIntake.js';
 import { prepareLeadImport, runLeadImportBatch, IMPORT_BATCH_SIZE, type ImportRowOutcome } from './leadImport.js';
 import {
-  addNote, bulkUpdateLeadLanguage, createLead, createReferral, getDashboard, getLeadDetail, listLeads, softDeleteLeads, updateLead,
+  addNote, bulkDismissLeads, bulkUpdateLeadLanguage, createLead, createReferral, getDashboard, getLeadDetail, listLeads, softDeleteLeads, updateLead,
 } from './leads.js';
 import {
   claimMessageJob, completeMessageJob, createMessageCampaign, getMessageStatus, messageWorkerAuthorized,
@@ -3023,6 +3023,18 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     const result = await withTenant(tenantIdOf(req), (c) =>
       bulkUpdateLeadLanguage(c, tenantIdOf(req), parsed.data.lead_ids, parsed.data.language, user.id, req.ip),
+    );
+    return result;
+  });
+
+  // Dismiss selected leads: mark them not interested (moves them to the Not interested tab).
+  app.post('/api/leads/bulk-dismiss', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = leadIdsSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const result = await withTenant(tenantIdOf(req), (c) =>
+      bulkDismissLeads(c, tenantIdOf(req), parsed.data.lead_ids, user.id, req.ip),
     );
     return result;
   });

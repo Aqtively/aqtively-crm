@@ -560,4 +560,42 @@ describe('calendar booking intake', () => {
     expect(intake.json().ingest_key).toBe(INGEST_KEY);
     expect(intake.json().calendar_booking_path).toBe('/api/v1/calendar/bookings');
   });
+
+  it('dismisses many leads at once and keeps other tenants separate', async () => {
+    const one = await ingest(sampleLead({ email: 'one@example.com', phone: '(813) 555-0101' }));
+    const two = await ingest(sampleLead({ email: 'two@example.com', phone: '(813) 555-0102' }));
+    expect(one.statusCode).toBe(201);
+    expect(two.statusCode).toBe(201);
+    const id1 = one.json().lead_id as string;
+    const id2 = two.json().lead_id as string;
+
+    expect(
+      (await app.inject({ method: 'POST', url: '/api/leads/bulk-dismiss', payload: { lead_ids: [id1] } })).statusCode,
+    ).toBe(401);
+    expect(
+      (await app.inject({ method: 'POST', url: '/api/leads/bulk-dismiss', headers: { cookie }, payload: { lead_ids: [] } })).statusCode,
+    ).toBe(422);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/leads/bulk-dismiss',
+      headers: { cookie },
+      payload: { lead_ids: [id1, id2, bLeadId, 'missing-id'] },
+    });
+    expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
+    expect(res.json().updated).toEqual(expect.arrayContaining([id1, id2]));
+    expect(res.json().not_found).toEqual(expect.arrayContaining([bLeadId, 'missing-id']));
+
+    const rows = await db.query('select id, not_interested from leads where tenant_id = $1 and id in ($2, $3)', [TENANT_A, id1, id2]);
+    expect(rows.rows).toHaveLength(2);
+    expect(rows.rows.every((r) => Number(r.not_interested) === 1)).toBe(true);
+    const other = await db.query('select not_interested from leads where id = $1', [bLeadId]);
+    expect(Number(other.rows[0].not_interested)).toBe(0);
+
+    const again = await app.inject({ method: 'POST', url: '/api/leads/bulk-dismiss', headers: { cookie }, payload: { lead_ids: [id1] } });
+    expect(again.statusCode).toBe(200);
+    expect(again.json().unchanged).toContain(id1);
+    const audit = await db.query("select count(*) as n from audit_events where tenant_id = $1 and action = 'lead.not_interested_updated'", [TENANT_A]);
+    expect(Number(audit.rows[0].n)).toBe(2);
+  });
 });

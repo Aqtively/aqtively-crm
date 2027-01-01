@@ -30,6 +30,10 @@ export interface SignalSourceDef {
   cadence: 'weekly';
   interval_days: number;
   dataset_url: string;
+  /** Extra public files that belong to the same source (for example Virginia Class A, B and C). */
+  dataset_urls?: string[];
+  /** The source has no original license date. New signals mean first seen after a baseline run. */
+  first_seen_only?: boolean;
 }
 
 export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
@@ -66,6 +70,62 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
     interval_days: 7,
     dataset_url: 'https://data.oregon.gov/api/v3/views/g77e-6bhs/export.csv?accessType=DOWNLOAD',
   },
+  {
+    key: 'va_dpor_construction',
+    state: 'VA',
+    state_name: 'Virginia',
+    label: 'Virginia DPOR contractor licenses',
+    description:
+      'Weekly public files of Virginia Class A, B and C contractor licenses from the Department of Professional and Occupational Regulation. Finds new licenses and businesses licensed 15+ years. Active means the expiration date has not passed. License ranks are A, B and C; specialty codes include HIC, RBC, CBC and EMC.',
+    cadence: 'weekly',
+    interval_days: 7,
+    dataset_url: 'https://www.dpor.virginia.gov/sites/default/files/Records%20and%20Documents/Regulant%20List/2705a__crnt.txt',
+    dataset_urls: [
+      'https://www.dpor.virginia.gov/sites/default/files/Records%20and%20Documents/Regulant%20List/2705a__crnt.txt',
+      'https://www.dpor.virginia.gov/sites/default/files/Records%20and%20Documents/Regulant%20List/2705b__crnt.txt',
+      'https://www.dpor.virginia.gov/sites/default/files/Records%20and%20Documents/Regulant%20List/2705c__crnt.txt',
+    ],
+  },
+  {
+    key: 'tx_tdlr_construction',
+    state: 'TX',
+    state_name: 'Texas',
+    label: 'Texas TDLR contractor licenses',
+    description:
+      'Weekly public files of Texas electrical, electrical sign and elevator contractors from the Texas Department of Licensing and Regulation. TDLR files have an expiration date but no original issue date or status. Texas signals show licenses first seen after the first baseline run. Codes: EC (electrical), ESC (electrical sign), ELV (elevator).',
+    cadence: 'weekly',
+    interval_days: 7,
+    dataset_url: 'https://www.tdlr.texas.gov/dbproduction2/Lteecele.csv',
+    dataset_urls: [
+      'https://www.tdlr.texas.gov/dbproduction2/Lteecele.csv',
+      'https://www.tdlr.texas.gov/dbproduction2/Ltescele.csv',
+      'https://www.tdlr.texas.gov/dbproduction2/ltelectr.csv',
+    ],
+    first_seen_only: true,
+  },
+  {
+    key: 'oh_ocilb_construction',
+    state: 'OH',
+    state_name: 'Ohio',
+    label: 'Ohio OCILB contractor licenses',
+    description:
+      'Weekly roster of active Ohio electrical, HVAC, hydronics, plumbing and refrigeration contractors from the Ohio Construction Industry Licensing Board. The roster lists the license term start, not the original issue date. Ohio signals show licenses first seen after the first baseline run. Codes: EL, HV, HY, PL, RE.',
+    cadence: 'weekly',
+    interval_days: 7,
+    dataset_url: 'https://elicense4.com.ohio.gov/Lookup/GenerateRoster.aspx',
+    first_seen_only: true,
+  },
+  {
+    key: 'ca_cslb_construction',
+    state: 'CA',
+    state_name: 'California',
+    label: 'California CSLB contractor licenses',
+    description:
+      'Weekly public master file of California contractor licenses from the Contractors State License Board. Finds new licenses and businesses licensed 15+ years. Active means a CLEAR status and an unexpired license. Classifications include B, C-2, C-6 and C-36.',
+    cadence: 'weekly',
+    interval_days: 7,
+    dataset_url: 'https://cslb.ca.gov/OnlineServices/DataPortal/DownLoadFile.ashx?fName=MasterLicenseData&type=C',
+  },
 ];
 
 export interface SignalSourceCatalogItem {
@@ -77,6 +137,8 @@ export interface SignalSourceCatalogItem {
   cadence: string;
   interval_days: number;
   dataset_url: string;
+  dataset_urls: string[];
+  first_seen_only: boolean;
 }
 
 function catalogItem(def: SignalSourceDef): SignalSourceCatalogItem {
@@ -89,6 +151,8 @@ function catalogItem(def: SignalSourceDef): SignalSourceCatalogItem {
     cadence: def.cadence,
     interval_days: def.interval_days,
     dataset_url: def.dataset_url,
+    dataset_urls: def.dataset_urls ?? [def.dataset_url],
+    first_seen_only: Boolean(def.first_seen_only),
   };
 }
 
@@ -466,6 +530,7 @@ export interface SignalJob {
   source_key: string;
   source_label: string;
   dataset_url: string;
+  dataset_urls: string[];
   config: SignalSourceConfig;
 }
 
@@ -506,7 +571,14 @@ export async function claimSignalRun(client: Db, tenantId: string, workerId: str
       [runId, tenantId, def.key, workerId, nowText],
     );
     return {
-      job: { run_id: runId, source_key: def.key, source_label: def.label, dataset_url: def.dataset_url, config },
+      job: {
+        run_id: runId,
+        source_key: def.key,
+        source_label: def.label,
+        dataset_url: def.dataset_url,
+        dataset_urls: def.dataset_urls ?? [def.dataset_url],
+        config,
+      },
     };
   }
   return { job: null };
@@ -514,6 +586,8 @@ export async function claimSignalRun(client: Db, tenantId: string, workerId: str
 
 export interface SignalCandidateInput {
   type: 'license_new' | 'license_long_tenure';
+  /** Set by sources with no original license date. The first run stores a baseline and sends no signals. */
+  first_seen?: boolean;
   external_id: string;
   business_name: string;
   dba?: string | null;
@@ -604,6 +678,10 @@ function sourceMeta(sourceKey: string): { short: string; tag: string } {
   if (sourceKey === 'fl_dbpr_construction') return { short: 'Florida DBPR construction', tag: 'FL DBPR' };
   if (sourceKey === 'wa_lni_construction') return { short: 'Washington L&I contractor', tag: 'WA L&I' };
   if (sourceKey === 'or_ccb_construction') return { short: 'Oregon CCB contractor', tag: 'OR CCB' };
+  if (sourceKey === 'va_dpor_construction') return { short: 'Virginia DPOR contractor', tag: 'VA DPOR' };
+  if (sourceKey === 'tx_tdlr_construction') return { short: 'Texas TDLR contractor', tag: 'TX TDLR' };
+  if (sourceKey === 'oh_ocilb_construction') return { short: 'Ohio OCILB contractor', tag: 'OH OCILB' };
+  if (sourceKey === 'ca_cslb_construction') return { short: 'California CSLB contractor', tag: 'CA CSLB' };
   return { short: 'Public record', tag: 'public record' };
 }
 
@@ -673,6 +751,8 @@ export async function completeSignalRun(
   const sourceKey = String(run.source_key);
   const sourceRowRes = await client.query('select * from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, sourceKey]);
   const sourceConfig = sanitizeSignalConfig(safeParse(sourceRowRes.rows[0]?.config));
+  const rawCountRes = await client.query('select count(*) as n from signal_raw where tenant_id = $1 and source_key = $2', [tenantId, sourceKey]);
+  const rawCountAtStart = Number(rawCountRes.rows[0]?.n ?? 0);
 
   if (input.status === 'failed') {
     const err = cleanText(input.error, 500) ?? 'Signal worker failed.';
@@ -729,6 +809,15 @@ export async function completeSignalRun(
     // One stored signal per business (name + state). Extra license rows update it only
     // when they carry better details, such as a higher score or an older tenure date.
     const dedupeKey = `${sourceKey}:biz:${normName(businessName)}:${stateCode}`;
+    const isFirstSeen = Boolean(c.first_seen);
+    let rawExists = false;
+    if (isFirstSeen) {
+      const rawCheck = await client.query(
+        'select 1 from signal_raw where tenant_id = $1 and source_key = $2 and external_id = $3 limit 1',
+        [tenantId, sourceKey, externalId],
+      );
+      rawExists = Boolean(rawCheck.rows[0]);
+    }
     const payloadJson = JSON.stringify(payload);
     const hash = crypto.createHash('sha256').update(payloadJson).digest('hex');
     await client.query(
@@ -738,6 +827,10 @@ export async function completeSignalRun(
          payload_json = excluded.payload_json, payload_hash = excluded.payload_hash, last_seen_at = excluded.last_seen_at`,
       [uuid(), tenantId, sourceKey, externalId, payloadJson, hash, now],
     );
+    if (isFirstSeen) {
+      // Baseline run stores seen ids only. Later runs signal only ids that were not seen before.
+      if (rawCountAtStart === 0 || rawExists) continue;
+    }
 
     const scores: Record<string, number> = {};
     if (c.scores && typeof c.scores === 'object') {

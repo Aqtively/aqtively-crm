@@ -776,6 +776,55 @@ export async function bulkUpdateLeadLanguage(
   return { updated, unchanged, not_found };
 }
 
+export interface BulkLeadDismissResult {
+  updated: string[];
+  unchanged: string[];
+  not_found: string[];
+}
+
+/** Mark many leads as not interested at once. */
+export async function bulkDismissLeads(
+  client: Db,
+  tenantId: string,
+  leadIds: string[],
+  userId: string,
+  ip?: string | null,
+): Promise<BulkLeadDismissResult> {
+  const ids = Array.from(new Set(leadIds));
+  const updated: string[] = [];
+  const unchanged: string[] = [];
+  const not_found: string[] = [];
+  if (ids.length === 0) return { updated, unchanged, not_found };
+  const placeholders = ids.map((_, idx) => `$${idx + 2}`).join(', ');
+  const res = await client.query(
+    `select id, not_interested from leads where tenant_id = $1 and deleted_at is null and id in (${placeholders})`,
+    [tenantId, ...ids],
+  );
+  const found = new Map(res.rows.map((r) => [String(r.id), Number(r.not_interested ?? 0)]));
+  for (const id of ids) {
+    if (!found.has(id)) {
+      not_found.push(id);
+      continue;
+    }
+    if (found.get(id) === 1) {
+      unchanged.push(id);
+      continue;
+    }
+    await client.query(
+      `update leads set not_interested = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') where id = $1 and tenant_id = $2`,
+      [id, tenantId],
+    );
+    await cancelAppointmentAlerts(client, tenantId, { leadId: id, reason: 'Lead marked not interested' });
+    await client.query(
+      `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, before, after, ip)
+       values ($1, 'user', $2, 'lead.not_interested_updated', 'lead', $3, $4, $5, $6)`,
+      [tenantId, userId, id, JSON.stringify({ not_interested: false }), JSON.stringify({ not_interested: true, bulk: true }), ip ?? null],
+    );
+    updated.push(id);
+  }
+  return { updated, unchanged, not_found };
+}
+
 /**
  * Add one referral to a lead. The referral becomes a new lead (source "referral" when
  * it exists) linked back to the referring lead through leads.referred_by_lead_id.

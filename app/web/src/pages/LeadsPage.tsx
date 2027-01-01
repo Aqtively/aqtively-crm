@@ -129,6 +129,7 @@ export function LeadsPage({
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [bulkLang, setBulkLang] = useState<'en' | 'es'>('es');
   const [bulkLangBusy, setBulkLangBusy] = useState(false);
+  const [bulkDismissBusy, setBulkDismissBusy] = useState(false);
   const [bulkLangMsg, setBulkLangMsg] = useState<string | null>(null);
   const [bulkLangErr, setBulkLangErr] = useState(false);
   const bulkLangTimerRef = useRef<number | null>(null);
@@ -305,6 +306,30 @@ export function LeadsPage({
       setBulkLangMsg(t('leads.bulkLanguageError'));
     } finally {
       setBulkLangBusy(false);
+      if (bulkLangTimerRef.current !== null) window.clearTimeout(bulkLangTimerRef.current);
+      bulkLangTimerRef.current = window.setTimeout(() => setBulkLangMsg(null), 5000);
+    }
+  }
+
+  async function applyBulkDismiss() {
+    if (selected.size === 0) return;
+    setBulkDismissBusy(true);
+    setBulkLangMsg(null);
+    setBulkLangErr(false);
+    try {
+      const r = await api.bulkDismissLeads([...selected]);
+      setSelected(new Set());
+      setRefresh((v) => v + 1);
+      setBulkLangMsg(
+        r.updated.length > 0
+          ? t('leads.bulkDismissDone').replace('{n}', String(r.updated.length))
+          : t('leads.bulkDismissNoChange'),
+      );
+    } catch {
+      setBulkLangErr(true);
+      setBulkLangMsg(t('leads.bulkDismissError'));
+    } finally {
+      setBulkDismissBusy(false);
       if (bulkLangTimerRef.current !== null) window.clearTimeout(bulkLangTimerRef.current);
       bulkLangTimerRef.current = window.setTimeout(() => setBulkLangMsg(null), 5000);
     }
@@ -603,6 +628,9 @@ export function LeadsPage({
             </label>
             <button type="button" className="btn sm" disabled={bulkLangBusy} onClick={() => void applyBulkLanguage()}>
               {bulkLangBusy ? t('leads.bulkLanguageSaving') : t('leads.bulkLanguageApply')}
+            </button>
+            <button type="button" className="btn sm" disabled={bulkDismissBusy || bulkLangBusy} onClick={() => void applyBulkDismiss()}>
+              {bulkDismissBusy ? t('leads.bulkDismissing') : t('leads.bulkDismiss')}
             </button>
             {canBulkDelete && (
               <button type="button" className="btn sm danger" onClick={() => setBulkDeleteOpen(true)}>

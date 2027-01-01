@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 interface WorkerModule {
   parseCsv: (text: string) => string[][];
+  parseTsv: (text: string) => string[][];
   parseMdyDate: (value: string) => string | null;
   decodeDbprRow: (cols: string[]) => Record<string, any> | null;
   buildCandidates: (rows: string[][], config: Record<string, unknown>, now?: Date, sourceKey?: string) => { scanned: number; candidates: Record<string, any>[] };
@@ -260,6 +261,163 @@ describe('Oregon CCB candidate detection', () => {
     const filtered = worker.buildCandidates(rows, { ...config, occupation_codes: ['CSC2'] }, NOW, 'or_ccb_construction');
     expect(filtered.candidates.map((c) => c.external_id)).toEqual(['100401']);
     expect(worker.buildCandidates(rows, { cities: [], zips: [] }, NOW, 'or_ccb_construction').candidates).toEqual([]);
+  });
+});
+
+describe('Virginia DPOR candidate detection', () => {
+  const header = ['BOARD', 'OCCUPATION', 'CERTIFICATE #', 'INDIVIDUAL NAME', 'BUSINESS NAME', 'FIRST LINE ADDRESS', 'SECOND LINE ADDRESS', 'P O BOX #', 'CITY', 'STATE', 'FIVE DIGIT ZIP CODE', 'ZIP CODE EXTENSION', 'PROVINCE', 'COUNTRY', 'POSTAL CODE', 'EXPIRATION DATE', 'CERTIFICATION DATE', 'LICENSE RANK', 'LICENSE SPECIALTY', 'EMAILADDRESS'];
+  const vaRow = (over: Partial<Record<number, string>> = {}): string[] => {
+    const r = new Array(20).fill('');
+    r[0] = '27'; r[1] = '05'; r[2] = '082040'; r[4] = 'CORNERSTONE BUILDERS LLC'; r[5] = '10 MAIN ST';
+    r[8] = 'RICHMOND'; r[9] = 'VA'; r[10] = '23219'; r[11] = '0000'; r[15] = '12/31/2028'; r[16] = '12/20/2026'; r[17] = 'A'; r[18] = 'CBC';
+    for (const [i, v] of Object.entries(over)) r[Number(i)] = v as string;
+    return r;
+  };
+  const config = { cities: ['RICHMOND'], zips: [], include_new_license: true, new_license_days: 60, include_long_tenure: true, min_years_open: 15, active_only: true };
+
+  it('finds new and long-tenure Virginia contractors and skips other states, expired and out-of-area rows', () => {
+    const rows = [
+      header,
+      vaRow(),
+      vaRow({ 2: '000028', 4: 'MARK W BRYANT', 15: '02/28/2027', 16: '02/06/1991', 17: 'B', 18: 'HVA' }),
+      vaRow({ 2: '175352', 4: 'WOOD GROUP USA INC', 8: 'HOUSTON', 9: 'TX', 10: '77084' }),
+      vaRow({ 2: '999999', 4: 'EXPIRED BUILDERS LLC', 15: '12/31/2026' }),
+      vaRow({ 2: '999998', 4: 'RICHMOND OLD BUT EXPIRED', 15: '12/31/2026', 16: '02/06/1991' }),
+    ];
+    const { scanned, candidates } = worker.buildCandidates(rows, config, NOW, 'va_dpor_construction');
+    expect(scanned).toBe(5);
+    expect(candidates.map((c) => c.license_number).sort()).toEqual(['000028', '082040']);
+    const fresh = candidates.find((c) => c.license_number === '082040')!;
+    expect(fresh).toMatchObject({
+      type: 'license_new',
+      business_name: 'CORNERSTONE BUILDERS LLC',
+      city: 'RICHMOND',
+      state: 'VA',
+      zip: '23219',
+      occupation_code: 'A',
+      original_date: '2026-12-20',
+    });
+    expect(fresh.evidence_text).toContain('Virginia DPOR contractor license 082040');
+    const old = candidates.find((c) => c.license_number === '000028')!;
+    expect(old).toMatchObject({ type: 'license_long_tenure', original_date: '1991-02-06' });
+    expect(old.evidence_text).toContain('certified since 1991-02-06');
+  });
+});
+
+describe('Texas TDLR candidate detection', () => {
+  const header = ['LICENSE TYPE', 'LICENSE NUMBER', 'LICENSE EXPIRATION DATE', 'COUNTY', 'NAME', 'MAILING ADDRESS LINE1', 'MAILING ADDRESS LINE2', 'MAILING ADDRESS CITY, STATE ZIP', 'PHONE NUMBER', 'BUSINESS NAME', 'BUSINESS ADDRESS-LINE1', 'BUSINESS ADDRESS-LINE2', 'BUSINESS CITY, STATE ZIP', 'BUSINESS COUNTY CODE', 'BUSINESS COUNTY', 'BUSINESS ZIP', 'BUSINESS PHONE', 'LICENSE SUBTYPE', 'CONTINUING EDUCATION FLAG', 'Same Address or not', 'Business Address that mentions BOX', 'Mailing address that mentions BOX', 'Phone-same or not'];
+  const txRow = (over: Partial<Record<number, string>> = {}): string[] => {
+    const r = new Array(23).fill('');
+    r[0] = 'Electrical Contractor'; r[1] = '500'; r[2] = '05/12/2028'; r[3] = 'HARRIS'; r[4] = 'DOE, JANE';
+    r[9] = 'LONE STAR ELECTRIC LLC'; r[10] = '10 MAIN ST'; r[12] = 'HOUSTON TX 77031-2516'; r[14] = 'HARRIS'; r[15] = '77031';
+    for (const [i, v] of Object.entries(over)) r[Number(i)] = v as string;
+    return r;
+  };
+  const config = { cities: ['HOUSTON'], zips: [], include_new_license: true, new_license_days: 60, include_long_tenure: true, min_years_open: 15, active_only: true };
+
+  it('finds Texas contractors by city or ZIP and marks them first-seen with no invented date', () => {
+    const rows = [
+      header,
+      txRow(),
+      txRow({ 1: '501', 9: 'DALLAS ELECTRIC LLC', 12: 'DALLAS TX 75201', 15: '75201' }),
+      txRow({ 1: '502', 9: 'HOUSTON EXPIRED LLC', 2: '01/01/2026' }),
+    ];
+    const { scanned, candidates } = worker.buildCandidates(rows, config, NOW, 'tx_tdlr_construction');
+    expect(scanned).toBe(3);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({
+      type: 'license_new',
+      first_seen: true,
+      external_id: 'Electrical Contractor:500',
+      business_name: 'LONE STAR ELECTRIC LLC',
+      city: 'HOUSTON',
+      state: 'TX',
+      zip: '77031',
+      occupation_code: 'EC',
+      original_date: null,
+      event_date: '2027-01-01',
+    });
+    expect(candidates[0].evidence_text).toContain('first seen in the TDLR file on 2027-01-01');
+    expect(worker.buildCandidates(rows, { ...config, include_new_license: false }, NOW, 'tx_tdlr_construction').candidates).toEqual([]);
+  });
+});
+
+describe('Ohio OCILB candidate detection', () => {
+  const header = ['FormattedCredential', 'Name', 'LastName', 'Type', 'Status', 'State', 'County', 'Effective Date', 'Expiration Date', 'Company', 'Company Address', 'Company Address 2', 'Company City', 'Company State', 'Company Zip', 'Company Phone', 'Company Fax', 'Company Email', ''];
+  const ohRow = (over: Partial<Record<number, string>> = {}): string[] => {
+    const r = new Array(19).fill('');
+    r[0] = 'EL.10577'; r[1] = 'KAROLY FABIAN'; r[2] = 'FABIAN'; r[3] = 'EL'; r[4] = 'ACTIVE'; r[5] = 'OH'; r[6] = 'Medina';
+    r[7] = '01/01/2027'; r[8] = '12/31/2027'; r[9] = 'FABIAN ELECTRIC'; r[10] = '2140 BELLUS RD'; r[12] = 'HINCKLEY'; r[13] = 'OH'; r[14] = '44233';
+    for (const [i, v] of Object.entries(over)) r[Number(i)] = v as string;
+    return r;
+  };
+  const config = { cities: ['HINCKLEY'], zips: [], include_new_license: true, new_license_days: 60, include_long_tenure: true, min_years_open: 15, active_only: true };
+
+  it('finds active Ohio contractors and marks them first-seen using the term date only', () => {
+    const rows = [
+      header,
+      ohRow(),
+      ohRow({ 0: 'PL.20001', 3: 'PL', 9: 'CLEVELAND PLUMBING LLC', 12: 'CLEVELAND', 14: '44113' }),
+      ohRow({ 0: 'EL.99999', 4: 'EXPIRED', 9: 'EXPIRED ELECTRIC LLC' }),
+    ];
+    const { scanned, candidates } = worker.buildCandidates(rows, config, NOW, 'oh_ocilb_construction');
+    expect(scanned).toBe(3);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({
+      type: 'license_new',
+      first_seen: true,
+      external_id: 'EL.10577',
+      business_name: 'FABIAN ELECTRIC',
+      city: 'HINCKLEY',
+      state: 'OH',
+      zip: '44233',
+      occupation_code: 'EL',
+      effective_date: '2027-01-01',
+      original_date: null,
+      event_date: '2027-01-01',
+    });
+    expect(candidates[0].evidence_text).toContain('first seen in the Ohio eLicense roster on 2027-01-01');
+  });
+});
+
+describe('California CSLB candidate detection', () => {
+  const header = ['LicenseNo', 'LastUpdate', 'BusinessName', 'BUS-NAME-2', 'FullBusinessName', 'MailingAddress', 'City', 'State', 'County', 'ZIPCode', 'country', 'BusinessPhone', 'BusinessType', 'IssueDate', 'ReissueDate', 'ExpirationDate', 'InactivationDate', 'ReactivationDate', 'PendingSuspension', 'PendingClassRemoval', 'PendingClassReplace', 'PrimaryStatus', 'SecondaryStatus', 'Classifications(s)'];
+  const caRow = (over: Partial<Record<number, string>> = {}): string[] => {
+    const r = new Array(24).fill('');
+    r[0] = '1000004'; r[1] = '12/04/2026'; r[2] = 'SOUTH COAST CONSTRUCTION & DEVELOPMENT'; r[5] = '1270 S ALFRED ST';
+    r[6] = 'LOS ANGELES'; r[7] = 'CA'; r[8] = 'Los Angeles'; r[9] = '90035'; r[12] = 'Corporation'; r[13] = '12/15/2026';
+    r[15] = '04/30/2028'; r[21] = 'CLEAR'; r[23] = 'B';
+    for (const [i, v] of Object.entries(over)) r[Number(i)] = v as string;
+    return r;
+  };
+  const config = { cities: ['LOS ANGELES'], zips: [], include_new_license: true, new_license_days: 60, include_long_tenure: true, min_years_open: 15, active_only: true };
+
+  it('finds new and long-tenure California contractors and skips suspended, expired and out-of-area rows', () => {
+    const rows = [
+      header,
+      caRow(),
+      caRow({ 0: '1000010', 2: 'OLD BUILDERS INC', 13: '01/10/1995', 15: '01/31/2028', 23: 'C-36' }),
+      caRow({ 0: '1000020', 2: 'SUSPENDED BUILDERS INC', 21: 'Work Comp Susp' }),
+      caRow({ 0: '1000030', 2: 'EXPIRED BUILDERS INC', 15: '12/31/2026' }),
+      caRow({ 0: '1000040', 2: 'SAN DIEGO BUILDERS INC', 6: 'SAN DIEGO', 9: '92101' }),
+    ];
+    const { scanned, candidates } = worker.buildCandidates(rows, config, NOW, 'ca_cslb_construction');
+    expect(scanned).toBe(5);
+    expect(candidates.map((c) => c.license_number).sort()).toEqual(['1000004', '1000010']);
+    const fresh = candidates.find((c) => c.license_number === '1000004')!;
+    expect(fresh).toMatchObject({
+      type: 'license_new',
+      business_name: 'SOUTH COAST CONSTRUCTION & DEVELOPMENT',
+      city: 'LOS ANGELES',
+      state: 'CA',
+      zip: '90035',
+      occupation_code: 'B',
+      original_date: '2026-12-15',
+    });
+    expect(fresh.evidence_text).toContain('California CSLB contractor license 1000004');
+    const old = candidates.find((c) => c.license_number === '1000010')!;
+    expect(old).toMatchObject({ type: 'license_long_tenure', original_date: '1995-01-10', occupation_code: 'C-36' });
+    expect(old.evidence_text).toContain('licensed since 1995-01-10');
   });
 });
 

@@ -56,12 +56,12 @@ node worker/email_worker.mjs
 ## Signal worker (Business Protection: Signals & Outbound, phase 0)
 
 `signal_worker.mjs` reads public records for the Signals & Outbound screen in Business Protection.
-It covers the Florida DBPR construction license file, the Washington L&I contractor file and the
-Oregon CCB active contractor license file. States are not added on their own: the owner picks a
-state from **Add New State** on the screen, adds it, sets a city or ZIP code, and turns it on.
-The owner can also remove a state. The feed shows each business once. Extra license rows for the
-same business update the stored signal only when they carry better details. The worker sends no
-messages and uses only Node 20 `fetch` (no extra packages).
+It covers Florida (DBPR), Washington (L&I), Oregon (CCB), Virginia (DPOR), Texas (TDLR), Ohio
+(OCILB) and California (CSLB). States are not added on their own: the owner picks a state from
+**Add New State** on the screen, adds it, sets a city or ZIP code, and turns it on. The owner can
+also remove a state. The feed shows each business once. Extra license rows for the same business
+update the stored signal only when they carry better details. The worker sends no messages and
+uses only Node 20 `fetch` (no extra packages).
 
 ```bash
 cd app
@@ -82,6 +82,9 @@ node worker/signal_worker.mjs
   in the signal feed, and a user clicks **Add to Business Protection** on the signals they want.
   The owner can turn on **Create Business Protection records automatically** in the source settings.
 - The source does not turn on without at least one city or ZIP code. Nothing is sent to leads.
+- Texas (TDLR) and Ohio (OCILB) files have no original license date. The first run for one of
+  these sources stores a baseline and sends no signals. Later runs send only licenses not seen
+  before. Ohio builds its current roster from the eLicense form on each run.
 
 ### Weekly run with GitHub Actions (free)
 

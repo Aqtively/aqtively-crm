@@ -1492,6 +1492,8 @@ export interface SignalSourceCatalogItem {
   cadence: string;
   interval_days: number;
   dataset_url: string;
+  dataset_urls?: string[];
+  first_seen_only?: boolean;
 }
 
 export interface SignalsOverview {
@@ -1864,6 +1866,11 @@ export const api = {
     request<{ deleted: string[]; not_found: string[] }>(`/api/leads/${leadId}`, { method: 'DELETE' }),
   deleteLeads: (leadIds: string[]) =>
     request<{ deleted: string[]; not_found: string[] }>('/api/leads/bulk-delete', {
+      method: 'POST',
+      body: JSON.stringify({ lead_ids: leadIds }),
+    }),
+  bulkDismissLeads: (leadIds: string[]) =>
+    request<{ updated: string[]; unchanged: string[]; not_found: string[] }>('/api/leads/bulk-dismiss', {
       method: 'POST',
       body: JSON.stringify({ lead_ids: leadIds }),
     }),

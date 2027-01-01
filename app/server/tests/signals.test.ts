@@ -115,8 +115,16 @@ describe('Signals & Outbound (Phase 0) API', () => {
     expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
     const body = res.json();
     expect(body.sources).toEqual([]);
-    expect(body.catalog).toHaveLength(3);
-    expect(body.catalog.map((c: { key: string }) => c.key).sort()).toEqual(['fl_dbpr_construction', 'or_ccb_construction', 'wa_lni_construction']);
+    expect(body.catalog).toHaveLength(7);
+    expect(body.catalog.map((c: { key: string }) => c.key).sort()).toEqual([
+      'ca_cslb_construction',
+      'fl_dbpr_construction',
+      'oh_ocilb_construction',
+      'or_ccb_construction',
+      'tx_tdlr_construction',
+      'va_dpor_construction',
+      'wa_lni_construction',
+    ]);
     expect(body.catalog.find((c: { key: string }) => c.key === 'wa_lni_construction')).toMatchObject({
       state: 'WA',
       state_name: 'Washington',
@@ -126,6 +134,27 @@ describe('Signals & Outbound (Phase 0) API', () => {
       state: 'OR',
       state_name: 'Oregon',
       dataset_url: 'https://data.oregon.gov/api/v3/views/g77e-6bhs/export.csv?accessType=DOWNLOAD',
+    });
+    expect(body.catalog.find((c: { key: string }) => c.key === 'va_dpor_construction')).toMatchObject({
+      state: 'VA',
+      state_name: 'Virginia',
+      first_seen_only: false,
+    });
+    expect(body.catalog.find((c: { key: string }) => c.key === 'va_dpor_construction').dataset_urls).toHaveLength(3);
+    expect(body.catalog.find((c: { key: string }) => c.key === 'tx_tdlr_construction')).toMatchObject({
+      state: 'TX',
+      state_name: 'Texas',
+      first_seen_only: true,
+    });
+    expect(body.catalog.find((c: { key: string }) => c.key === 'oh_ocilb_construction')).toMatchObject({
+      state: 'OH',
+      state_name: 'Ohio',
+      first_seen_only: true,
+    });
+    expect(body.catalog.find((c: { key: string }) => c.key === 'ca_cslb_construction')).toMatchObject({
+      state: 'CA',
+      state_name: 'California',
+      first_seen_only: false,
     });
     expect(body.events).toEqual([]);
     expect(body.runs).toEqual([]);
@@ -588,6 +617,78 @@ describe('Signals & Outbound (Phase 0) API', () => {
     expect(JSON.parse(String(jwe!.details))).toMatchObject({ license_number: 'CBC0003' });
     expect(all.rows.some((r) => String(r.business_name) === 'OTHER MIRAMAR BUILDERS LLC')).toBe(true);
     expect(all.rows.some((r) => String(r.business_name) === 'JWE CONTRACTING' && String(r.state) === 'GA')).toBe(true);
+  });
+
+  it('stores a baseline for first-seen sources and signals only new ids after it', async () => {
+    await addSource('tx_tdlr_construction');
+    const on = await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/tx_tdlr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { cities: ['DALLAS'] } },
+    });
+    expect(on.statusCode, JSON.stringify(on.json())).toBe(200);
+    const base = candidate({
+      first_seen: true,
+      business_name: 'DALLAS ONE LLC',
+      dba: 'DALLAS ONE LLC',
+      city: 'DALLAS',
+      state: 'TX',
+      zip: '75201',
+      license_number: '101',
+      original_date: null,
+      effective_date: null,
+      event_date: '2027-01-01',
+      evidence_text: 'Texas TDLR Electrical Contractor license 101 was first seen on 2027-01-01.',
+    });
+    const claim1 = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const done1 = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${claim1.json().job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done',
+        rows_scanned: 10,
+        candidates: [
+          { ...base, external_id: 'ELECTRICAL CONTRACTOR:101' },
+          { ...base, external_id: 'ELECTRICAL CONTRACTOR:102', business_name: 'DALLAS TWO LLC', license_number: '102', evidence_text: 'Texas TDLR Electrical Contractor license 102 was first seen on 2027-01-01.' },
+        ],
+        tenant_id: TENANT_A,
+      },
+    });
+    expect(done1.statusCode, JSON.stringify(done1.json())).toBe(200);
+    expect(done1.json()).toMatchObject({ signals_new: 0, businesses_created: 0 });
+    expect(Number((await db.query('select count(*) as n from signal_raw where tenant_id = $1', [TENANT_A])).rows[0].n)).toBe(2);
+    expect(Number((await db.query('select count(*) as n from signal_events where tenant_id = $1', [TENANT_A])).rows[0].n)).toBe(0);
+
+    // Second run: old ids are skipped, one new id is signalled.
+    await app.inject({ method: 'POST', url: '/api/signals/sources/tx_tdlr_construction/run', headers: { cookie: ownerCookie } });
+    const claim2 = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const done2 = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${claim2.json().job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done',
+        rows_scanned: 10,
+        candidates: [
+          { ...base, external_id: 'ELECTRICAL CONTRACTOR:101' },
+          { ...base, external_id: 'ELECTRICAL CONTRACTOR:102', business_name: 'DALLAS TWO LLC', license_number: '102' },
+          { ...base, external_id: 'ELECTRICAL CONTRACTOR:103', business_name: 'DALLAS THREE LLC', license_number: '103', evidence_text: 'Texas TDLR Electrical Contractor license 103 was first seen on 2027-01-08.' },
+        ],
+        tenant_id: TENANT_A,
+      },
+    });
+    expect(done2.statusCode, JSON.stringify(done2.json())).toBe(200);
+    expect(done2.json()).toMatchObject({ signals_new: 1, businesses_created: 0 });
+    const events = await db.query('select business_name, type, event_date, details from signal_events where tenant_id = $1', [TENANT_A]);
+    expect(events.rows).toHaveLength(1);
+    expect(events.rows[0]).toMatchObject({ business_name: 'DALLAS THREE LLC', type: 'license_new', event_date: '2027-01-01' });
+    expect(JSON.parse(String(events.rows[0].details))).toMatchObject({ license_number: '103' });
   });
 
   it('creates records automatically only when the owner turns auto-create on, up to the cap', async () => {

@@ -1092,6 +1092,7 @@ export const signalWorkerClaimSchema = z.object({
 
 const signalCandidateSchema = z.object({
   type: z.enum(['license_new', 'license_long_tenure']),
+  first_seen: z.boolean().optional(),
   external_id: z.string().trim().min(1).max(64),
   business_name: z.string().trim().min(1).max(200),
   dba: optionalText(200),
