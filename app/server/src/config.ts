@@ -48,6 +48,9 @@ export const config = {
   demoIngestKey: process.env.DEMO_INGEST_KEY ?? '',
   // Contact for web push (VAPID). Must be a mailto: or https: address.
   vapidSubject: process.env.VAPID_SUBJECT?.trim() || 'mailto:admin@aqtively.com',
+  // Public site URL used in emails and share links (for example https://crm.aqtively.com).
+  // When empty, the request host is used after a strict host check.
+  publicBaseUrl: (process.env.PUBLIC_BASE_URL ?? '').trim().replace(/\/+$/, ''),
   webDist: path.join(APP_ROOT, 'web', 'dist'),
   migrationsDir: path.join(APP_ROOT, 'server', 'migrations'),
 };

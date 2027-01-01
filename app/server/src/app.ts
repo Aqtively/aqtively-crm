@@ -2983,9 +2983,15 @@ export async function buildApp(): Promise<FastifyInstance> {
 
   // ---------- Growth suite: reviews, social planner, landing pages, payments, receptionist, reports, workflows ----------
   const growthBaseUrl = (req: FastifyRequest): string => {
-    const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim() || req.protocol || 'https';
-    const host = String(req.headers['x-forwarded-host'] ?? '').split(',')[0]?.trim() || String(req.headers.host ?? 'localhost');
-    return `${proto}://${host}`;
+    if (config.publicBaseUrl) return config.publicBaseUrl;
+    // Browser requests carry the real site origin. Use it before proxy headers.
+    const originHeader = String(req.headers.origin ?? '').trim();
+    if (/^https?:\/\/[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/i.test(originHeader)) return originHeader;
+    const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim();
+    const rawHost = String(req.headers['x-forwarded-host'] ?? '').split(',')[0]?.trim() || String(req.headers.host ?? 'localhost');
+    // Reject header injection: only a plain host name with an optional port is allowed.
+    const host = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/i.test(rawHost) ? rawHost : 'localhost';
+    return `${proto === 'http' ? 'http' : 'https'}://${host}`;
   };
   const growthError = (reply: FastifyReply, e: unknown) => {
     if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -3005,6 +3011,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   });
 
   app.post('/api/v1/reviews/:token', async (req, reply) => {
+    if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
     const { token } = req.params as { token: string };
     const parsed = reviewSubmitSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: 'Choose a star rating from 1 to 5.' });
@@ -3057,6 +3064,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   });
 
   app.post('/api/v1/payments/:token/sync', async (req, reply) => {
+    if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
     const { token } = req.params as { token: string };
     try {
       return await withTenant(config.tenantId, (c) => syncPublicPayment(c, config.tenantId, token));

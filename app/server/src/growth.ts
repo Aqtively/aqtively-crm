@@ -326,9 +326,23 @@ export async function sendReviewRequest(
   if (!row.customer_email) throw new DomainError('no_email', 422, 'This review request has no email.');
   const settings = await getGrowthSettings(client, tenantId);
   if (!settings.reviews_enabled) throw new DomainError('reviews_disabled', 409, 'Turn on review requests first.');
+  const emailNorm = normalizeEmail(String(row.customer_email));
+  if (emailNorm) {
+    const sup = await client.query(
+      "select 1 from suppression_list where tenant_id = $1 and kind = 'email' and value_normalized = $2 limit 1",
+      [tenantId, emailNorm],
+    );
+    if (sup.rows[0]) throw new DomainError('suppressed', 422, 'This email is on the suppression list. The CRM will not email it.');
+  }
   const agency = await tenantName(client, tenantId);
   const link = `${baseUrl.replace(/\/+$/, '')}/r/${row.token}`;
   const first = String(row.customer_name ?? '').split(' ')[0] ?? '';
+  // Use the Spanish templates when the linked lead prefers Spanish.
+  let locale: 'en' | 'es' = 'en';
+  if (row.lead_id) {
+    const l = await client.query('select language from leads where id = $1 and tenant_id = $2 limit 1', [row.lead_id, tenantId]);
+    if (l.rows[0]?.language === 'es') locale = 'es';
+  }
   const fill = (text: string) =>
     text
       .replace(/\{\{\s*first_name\s*\}\}/gi, first)
@@ -336,8 +350,8 @@ export async function sendReviewRequest(
       .replace(/\{\{\s*link\s*\}\}/gi, link);
   const queued = await queueAgencyEmail(
     client, tenantId, String(row.customer_email),
-    fill(settings.review_subject_en),
-    fill(settings.review_body_en),
+    fill(locale === 'es' ? settings.review_subject_es : settings.review_subject_en),
+    fill(locale === 'es' ? settings.review_body_es : settings.review_body_en),
   );
   if (!queued) throw new DomainError('no_sender_mailbox', 422, 'Add an active sender mailbox in Email settings first.');
   await client.query(
@@ -1053,6 +1067,10 @@ async function startStripeCheckout(
 ): Promise<PaymentRequest> {
   const key = process.env.STRIPE_SECRET_KEY?.trim();
   if (!key) throw new DomainError('stripe_not_configured', 409, 'Add STRIPE_SECRET_KEY on the server to take card payments online.');
+  const onlineSettings = await getGrowthSettings(client, tenantId);
+  if (!onlineSettings.payments_enabled) {
+    throw new DomainError('payments_disabled', 409, 'Turn on online card payments in Payment settings first.');
+  }
   const origin = (baseUrl || '').replace(/\/+$/, '');
   const params = new URLSearchParams();
   params.set('mode', 'payment');
@@ -1122,6 +1140,11 @@ export async function createPaymentRequest(
     emailNorm = normalizeEmail(email);
   }
   const currency = /^[a-z]{3}$/.test(input.currency ?? 'usd') ? (input.currency ?? 'usd').toLowerCase() : 'usd';
+  if (input.create_checkout) {
+    if (!stripeConfigured()) throw new DomainError('stripe_not_configured', 409, 'Add STRIPE_SECRET_KEY on the server to take card payments online.');
+    const online = await getGrowthSettings(client, tenantId);
+    if (!online.payments_enabled) throw new DomainError('payments_disabled', 409, 'Turn on online card payments in Payment settings first.');
+  }
   const id = uuid();
   const token = crypto.randomBytes(18).toString('hex');
   await client.query(
@@ -1156,8 +1179,8 @@ export async function syncPayment(client: Db, tenantId: string, id: string): Pro
       signal: AbortSignal.timeout(15_000),
     });
     if (res.ok) {
-      const data = (await res.json()) as { payment_status?: string; status?: string };
-      paid = data.payment_status === 'paid' || data.status === 'complete';
+      const data = (await res.json()) as { payment_status?: string };
+      paid = data.payment_status === 'paid';
     }
   } catch {
     paid = false;
@@ -1527,7 +1550,7 @@ export async function draftWorkflow(
 ): Promise<{ name: string; trigger_type: WorkflowTrigger; steps: WorkflowStep[]; summary: string; model: string }> {
   const { obj, model } = await aiDraftJson(
     'You build simple follow-up workflows for a life-insurance CRM. Choose one trigger: new_lead, appointment_booked, policy_issued, no_contact. ' +
-      'Choose 2 to 6 steps in order from these types only: "wait" (delay_days 1-30), "task" (title for the agent), "email" (subject and body draft for the agent to review), "review_request" (send a review request after a policy is issued). ' +
+      'Choose 2 to 6 steps in order from these types only: "wait" (delay_days 1-30), "task" (title for the agent), "email" (subject and body draft for the agent to review; it does not send email), "review_request" (create a review request; use it only when trigger_type is policy_issued). ' +
       'Never invent rates, carrier facts, or guaranteed outcomes. Return ONLY JSON in this shape: ' +
       '{"name":"short name","trigger_type":"new_lead","summary":"one sentence","steps":[{"type":"wait","delay_days":1},{"type":"task","title":"Call the new lead"}]}',
     `Owner request: ${input.prompt}`,
@@ -1650,7 +1673,8 @@ export async function runWorkflowNow(
     leads = res.rows;
   }
   const hasTaskStep = w.steps.some((s) => s.type === 'task' || s.type === 'email');
-  const hasReviewStep = w.steps.some((s) => s.type === 'review_request');
+  // Review requests only make sense after a policy is issued.
+  const hasReviewStep = w.trigger_type === 'policy_issued' && w.steps.some((s) => s.type === 'review_request');
   const taskStep = w.steps.find((s) => s.type === 'task') ?? w.steps.find((s) => s.type === 'email');
   const waitDays = w.steps.filter((s) => s.type === 'wait').reduce((sum, s) => sum + (s.delay_days ?? 0), 0);
   const dueAt = new Date(Date.now() + waitDays * 86_400_000).toISOString();
@@ -1811,16 +1835,16 @@ export async function updateInquiry(
 
 export async function getGrowthOverview(client: Db, tenantId: string) {
   const settings = await getGrowthSettings(client, tenantId);
-  const [reviews, social, pages, payments, inquiries, schedules, workflows, runs] = await Promise.all([
-    listReviews(client, tenantId),
-    listSocialPosts(client, tenantId),
-    listLandingPages(client, tenantId),
-    listPayments(client, tenantId),
-    listInquiries(client, tenantId),
-    listReportSchedules(client, tenantId),
-    listWorkflows(client, tenantId),
-    listWorkflowRuns(client, tenantId),
-  ]);
+  // Run one query at a time: all of them share one SQLite write transaction, and libSQL
+  // does not allow parallel statements on a single transaction.
+  const reviews = await listReviews(client, tenantId);
+  const social = await listSocialPosts(client, tenantId);
+  const pages = await listLandingPages(client, tenantId);
+  const payments = await listPayments(client, tenantId);
+  const inquiries = await listInquiries(client, tenantId);
+  const schedules = await listReportSchedules(client, tenantId);
+  const workflows = await listWorkflows(client, tenantId);
+  const runs = await listWorkflowRuns(client, tenantId);
   const leadsRes = await client.query(
     `select l.id, p.first_name, p.last_name, p.email, l.status
        from leads l join persons p on p.id = l.person_id

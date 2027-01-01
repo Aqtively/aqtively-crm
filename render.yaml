@@ -62,3 +62,16 @@ services:
         sync: false
       - key: HEYGEN_API_KEY
         sync: false
+      # Public site URL used in review, payment and landing-page links.
+      - key: PUBLIC_BASE_URL
+        value: https://crm.aqtively.com
+      # Optional: Growth Suite social publishing. Set one route: webhook OR worker.
+      - key: SOCIAL_PUBLISH_URL
+        sync: false
+      - key: SOCIAL_PUBLISH_TOKEN
+        sync: false
+      - key: SOCIAL_WORKER_TOKEN
+        sync: false
+      # Optional: Growth Suite online card payments (Stripe Checkout). No automatic webhook.
+      - key: STRIPE_SECRET_KEY
+        sync: false
