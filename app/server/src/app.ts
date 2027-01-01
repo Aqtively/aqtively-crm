@@ -93,6 +93,20 @@ import {
   reactivationPreviewSchema, reactivationSendSchema, runAutomationNow, runScheduledAutomations, sendReactivation,
   sendWeeklyDigest, updateAutomation, updateLeadTaskStatus,
 } from './automations.js';
+import {
+  cancelPayment, claimSocialPost, completeSocialPost, createLandingPage, createPaymentRequest, createReportSchedule,
+  createReviewRequest, createSocialPost, createWorkflow, deleteLandingPage, deleteReportSchedule, deleteReviewRequest,
+  deleteSocialPost, deleteWorkflow, draftSocialPosts, draftWorkflow, getGrowthOverview, getPublicLandingPage,
+  getPublicPayment, getPublicReview, growthSettingsSchema, landingPageSchema, landingPageUpdateSchema,
+  landingSubmitSchema, listInquiries, markPaymentPaid, missedCallSchema, paymentCreateSchema,
+  processDueSocialPosts, publishSocialPost, receptionistAnswer, receptionistChatSchema, recordMissedCall,
+  renderLandingHtml, renderPaymentHtml, reportScheduleSchema, reportScheduleUpdateInputSchema, reviewCreateSchema,
+  reviewPageHtml, reviewSubmitSchema, reviewUpdateRequestSchema, runDueReportSchedules, runEnabledWorkflows,
+  runWorkflowNow, sendReportSchedule, sendReviewRequest, socialDraftSchema, socialPostSchema, socialPostUpdateSchema,
+  socialStatus, socialWorkerAuthorized, submitLandingPage, submitReview, suggestReviewReply, syncPayment,
+  syncPublicPayment, updateGrowthSettings, updateInquiry, updateLandingPage, updateReportSchedule, updateReviewRequest,
+  updateSocialPost, updateWorkflow, workflowDraftSchema, workflowSaveSchema, workflowUpdateInputSchema,
+} from './growth.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -2967,6 +2981,522 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
+  // ---------- Growth suite: reviews, social planner, landing pages, payments, receptionist, reports, workflows ----------
+  const growthBaseUrl = (req: FastifyRequest): string => {
+    const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim() || req.protocol || 'https';
+    const host = String(req.headers['x-forwarded-host'] ?? '').split(',')[0]?.trim() || String(req.headers.host ?? 'localhost');
+    return `${proto}://${host}`;
+  };
+  const growthError = (reply: FastifyReply, e: unknown) => {
+    if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+    throw e;
+  };
+  const validationMessage = (issues: { message?: string }[]) => issues[0]?.message ?? 'validation_error';
+
+  // Public review page and API.
+  app.get('/r/:token', async (req, reply) => {
+    const { token } = req.params as { token: string };
+    const data = await withTenant(config.tenantId, (c) => getPublicReview(c, config.tenantId, token));
+    if (!data) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>Review link not found.</p>');
+    return reply
+      .header('Cache-Control', 'no-store')
+      .type('text/html')
+      .send(reviewPageHtml({ brand_name: data.brand_name, color_primary: data.color_primary, customer_name: data.customer_name, status: data.status }, token));
+  });
+
+  app.post('/api/v1/reviews/:token', async (req, reply) => {
+    const { token } = req.params as { token: string };
+    const parsed = reviewSubmitSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: 'Choose a star rating from 1 to 5.' });
+    try {
+      return await withTenant(config.tenantId, (c) => submitReview(c, config.tenantId, token, parsed.data));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  // Public landing pages.
+  app.get('/s/:slug', async (req, reply) => {
+    const { slug } = req.params as { slug: string };
+    const data = await withTenant(config.tenantId, (c) => getPublicLandingPage(c, config.tenantId, slug));
+    if (!data) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>This page is not published.</p>');
+    return reply.header('Cache-Control', 'no-store').type('text/html').send(renderLandingHtml(data.page, data.brand));
+  });
+
+  app.post('/api/v1/sites/:slug/submit', async (req, reply) => {
+    const { slug } = req.params as { slug: string };
+    if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = landingSubmitSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const result = await withTenant(config.tenantId, (c) =>
+        submitLandingPage(c, config.tenantId, slug, parsed.data, {
+          ip: req.ip, userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        }),
+      );
+      kickPushOutbox();
+      return reply.code(201).send(result);
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  // Public payment page.
+  app.get('/pay/:token', async (req, reply) => {
+    const { token } = req.params as { token: string };
+    const data = await withTenant(config.tenantId, (c) => getPublicPayment(c, config.tenantId, token));
+    if (!data) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>Payment link not found.</p>');
+    return reply.header('Cache-Control', 'no-store').type('text/html').send(renderPaymentHtml(data, growthBaseUrl(req)));
+  });
+
+  app.get('/api/v1/payments/:token', async (req, reply) => {
+    const { token } = req.params as { token: string };
+    const data = await withTenant(config.tenantId, (c) => getPublicPayment(c, config.tenantId, token));
+    if (!data) return reply.code(404).send({ error: 'not_found' });
+    return { status: data.payment.status, description: data.payment.description, amount_cents: data.payment.amount_cents, currency: data.payment.currency, brand_name: data.brand.brand_name };
+  });
+
+  app.post('/api/v1/payments/:token/sync', async (req, reply) => {
+    const { token } = req.params as { token: string };
+    try {
+      return await withTenant(config.tenantId, (c) => syncPublicPayment(c, config.tenantId, token));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  // Public AI receptionist chat and missed-call text-back hook.
+  app.post('/api/v1/receptionist/chat', async (req, reply) => {
+    if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = receptionistChatSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => receptionistAnswer(c, config.tenantId, parsed.data));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/v1/receptionist/missed-call', async (req, reply) => {
+    if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = missedCallSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => recordMissedCall(c, config.tenantId, parsed.data));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  // Social publishing worker (x-social-token).
+  const socialGate = (req: FastifyRequest, reply: FastifyReply): boolean => {
+    if (!socialStatus().worker_configured) {
+      reply.code(503).send({ error: 'social_not_configured' });
+      return false;
+    }
+    if (!socialWorkerAuthorized(req.headers['x-social-token'])) {
+      reply.code(401).send({ error: 'social_worker_unauthorized' });
+      return false;
+    }
+    return true;
+  };
+
+  app.post('/api/social/worker/claim', async (req, reply) => {
+    if (!socialGate(req, reply)) return;
+    const workerId = String((req.body as { worker_id?: string } | null)?.worker_id ?? 'worker').slice(0, 80);
+    return withTenant(config.tenantId, (c) => claimSocialPost(c, config.tenantId, workerId));
+  });
+
+  app.post('/api/social/worker/posts/:id/complete', async (req, reply) => {
+    if (!socialGate(req, reply)) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const body = (req.body ?? {}) as { ok?: boolean; external_id?: string; error?: string };
+    try {
+      return await withTenant(config.tenantId, (c) =>
+        completeSocialPost(c, config.tenantId, id, { ok: body.ok !== false, external_id: body.external_id ?? null, error: body.error ?? null }),
+      );
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  // Authenticated Growth suite routes.
+  app.get('/api/growth/overview', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(config.tenantId, (c) => getGrowthOverview(c, config.tenantId));
+  });
+
+  app.patch('/api/growth/settings', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = growthSettingsSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const settings = await withTenant(config.tenantId, (c) => updateGrowthSettings(c, config.tenantId, parsed.data, user.id, req.ip));
+      return { settings };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/reviews', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = reviewCreateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const review = await withTenant(config.tenantId, (c) => createReviewRequest(c, config.tenantId, parsed.data, user.id, req.ip));
+      return reply.code(201).send({ review });
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/reviews/:id/send', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const result = await withTenant(config.tenantId, (c) => sendReviewRequest(c, config.tenantId, id, growthBaseUrl(req), user.id, req.ip));
+      return result;
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/reviews/:id/ai-reply', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const model = String((req.body as { model?: string } | null)?.model ?? '').trim() || null;
+    try {
+      return await withTenant(config.tenantId, (c) => suggestReviewReply(c, config.tenantId, id, model));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.patch('/api/growth/reviews/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = reviewUpdateRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      const review = await withTenant(config.tenantId, (c) => updateReviewRequest(c, config.tenantId, id, parsed.data));
+      return { review };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.delete('/api/growth/reviews/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteReviewRequest(c, config.tenantId, id));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/social/posts', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = socialPostSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const post = await withTenant(config.tenantId, (c) => createSocialPost(c, config.tenantId, parsed.data, user.id, req.ip, growthBaseUrl(req)));
+      return reply.code(201).send({ post });
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/social/ai-draft', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = socialDraftSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      return await draftSocialPosts(parsed.data);
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.patch('/api/growth/social/posts/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = socialPostUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const post = await withTenant(config.tenantId, (c) => updateSocialPost(c, config.tenantId, id, parsed.data, growthBaseUrl(req)));
+      return { post };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/social/posts/:id/publish', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const post = await withTenant(config.tenantId, (c) => publishSocialPost(c, config.tenantId, id, growthBaseUrl(req)));
+      return { post };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.delete('/api/growth/social/posts/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteSocialPost(c, config.tenantId, id));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/sites', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = landingPageSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const page = await withTenant(config.tenantId, (c) => createLandingPage(c, config.tenantId, parsed.data, user.id));
+      return reply.code(201).send({ page });
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.patch('/api/growth/sites/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = landingPageUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const page = await withTenant(config.tenantId, (c) => updateLandingPage(c, config.tenantId, id, parsed.data));
+      return { page };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.delete('/api/growth/sites/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteLandingPage(c, config.tenantId, id));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/payments', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = paymentCreateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const payment = await withTenant(config.tenantId, (c) => createPaymentRequest(c, config.tenantId, parsed.data, user.id, req.ip, growthBaseUrl(req)));
+      return reply.code(201).send({ payment });
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/payments/:id/sync', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const payment = await withTenant(config.tenantId, (c) => syncPayment(c, config.tenantId, id));
+      return { payment };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/payments/:id/mark-paid', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const payment = await withTenant(config.tenantId, (c) => markPaymentPaid(c, config.tenantId, id, user.id, req.ip));
+      return { payment };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/payments/:id/cancel', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const payment = await withTenant(config.tenantId, (c) => cancelPayment(c, config.tenantId, id));
+      return { payment };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/reports/schedules', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = reportScheduleSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const schedule = await withTenant(config.tenantId, (c) => createReportSchedule(c, config.tenantId, parsed.data, user.id));
+      return reply.code(201).send({ schedule });
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.patch('/api/growth/reports/schedules/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = reportScheduleUpdateInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const schedule = await withTenant(config.tenantId, (c) => updateReportSchedule(c, config.tenantId, id, parsed.data));
+      return { schedule };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.delete('/api/growth/reports/schedules/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteReportSchedule(c, config.tenantId, id));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/reports/schedules/:id/send', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => sendReportSchedule(c, config.tenantId, id));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/workflows/ai', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = workflowDraftSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      return await draftWorkflow(parsed.data);
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/workflows', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = workflowSaveSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const workflow = await withTenant(config.tenantId, (c) => createWorkflow(c, config.tenantId, parsed.data, user.id));
+      return reply.code(201).send({ workflow });
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.patch('/api/growth/workflows/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = workflowUpdateInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const workflow = await withTenant(config.tenantId, (c) => updateWorkflow(c, config.tenantId, id, parsed.data));
+      return { workflow };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.delete('/api/growth/workflows/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => deleteWorkflow(c, config.tenantId, id));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/workflows/:id/run', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(config.tenantId, (c) => runWorkflowNow(c, config.tenantId, id, user.id));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.patch('/api/growth/inquiries/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const status = (req.body as { status?: string } | null)?.status;
+    if (status !== 'open' && status !== 'done') return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(config.tenantId, (c) => updateInquiry(c, config.tenantId, id, status));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
   // ---------- static frontend ----------
   const indexFile = path.join(config.webDist, 'index.html');
   if (fs.existsSync(config.webDist)) {
@@ -3012,7 +3542,16 @@ export async function buildApp(): Promise<FastifyInstance> {
   let automationTimer: NodeJS.Timeout | null = null;
   app.addHook('onReady', async () => {
     automationTimer = setInterval(() => {
-      withTenant(config.tenantId, (c) => runScheduledAutomations(c, config.tenantId)).catch(() => {});
+      withTenant(config.tenantId, async (c) => {
+        await runScheduledAutomations(c, config.tenantId);
+        try {
+          await runDueReportSchedules(c, config.tenantId);
+          await runEnabledWorkflows(c, config.tenantId);
+          await processDueSocialPosts(c, config.tenantId);
+        } catch {
+          // Growth suite jobs are best effort; prospecting automations must still run.
+        }
+      }).catch(() => {});
     }, 5 * 60_000);
     automationTimer.unref?.();
     alertTimer = setInterval(() => {

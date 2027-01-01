@@ -201,6 +201,24 @@ export function DashboardPage({ user, go }: { user: SessionUser; go: Go }) {
             <Kpi icon="bolt" tone="red" label={t('dash.cards.hot')} value={cards.hot} sub={t('dash.sub.hot')} />
           </div>
 
+          <section className="panel panelpad qa-panel">
+            <div className="cardhead">
+              <div>
+                <h3>{t('growth.quickTitle')}</h3>
+                <div className="sub">{t('growth.quickSub')}</div>
+              </div>
+            </div>
+            <div className="qa-row">
+              <button type="button" className="btn sm" onClick={() => go('leads', { new: '1' })}><Icon name="plus" size={14} /> {t('dash.newLead')}</button>
+              <button type="button" className="btn sm" onClick={() => go('growth', { tab: 'reviews' })}><Icon name="target" size={14} /> {t('growth.tab.reviews')}</button>
+              <button type="button" className="btn sm" onClick={() => go('growth', { tab: 'social' })}><Icon name="sparkles" size={14} /> {t('growth.tab.social')}</button>
+              <button type="button" className="btn sm" onClick={() => go('growth', { tab: 'sites' })}><Icon name="file" size={14} /> {t('growth.tab.sites')}</button>
+              <button type="button" className="btn sm" onClick={() => go('growth', { tab: 'payments' })}><Icon name="dollar" size={14} /> {t('growth.tab.payments')}</button>
+              <button type="button" className="btn sm" onClick={() => go('growth', { tab: 'receptionist' })}><Icon name="headset" size={14} /> {t('growth.tab.receptionist')}</button>
+              <button type="button" className="btn sm" onClick={() => go('inbox')}><Icon name="inbox" size={14} /> {t('nav.inbox')}</button>
+            </div>
+          </section>
+
           <div className="dashgrid">
             <section className="panel panelpad">
               <div className="cardhead">

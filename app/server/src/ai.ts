@@ -3432,3 +3432,35 @@ export async function latestBusinessBrief(
     return null;
   }
 }
+
+/** Generic text draft for other modules (reviews, social posts, receptionist). */
+export async function aiDraft(
+  system: string,
+  user: string,
+  modelId?: string | null,
+): Promise<{ text: string; model: string; model_id: string }> {
+  const result = await chat(
+    [
+      { role: 'system', content: `${BASE_RULES}\n\n${system}` },
+      { role: 'user', content: user },
+    ],
+    { temperature: 0.4, maxTokens: 800, modelId: modelId ?? null },
+  );
+  return { text: result.text, model: result.model, model_id: result.modelId };
+}
+
+/** Generic JSON draft for other modules (workflow builder, social content plan). */
+export async function aiDraftJson(
+  system: string,
+  user: string,
+  modelId?: string | null,
+): Promise<{ obj: Record<string, unknown>; model: string; model_id: string }> {
+  const { obj, result } = await chatJson(
+    [
+      { role: 'system', content: `${BASE_RULES}\n\n${system}` },
+      { role: 'user', content: user },
+    ],
+    { temperature: 0.2, modelId: modelId ?? null },
+  );
+  return { obj, model: result.model, model_id: result.modelId };
+}

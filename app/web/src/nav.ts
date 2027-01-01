@@ -16,6 +16,7 @@ export type View =
   | 'assistant'
   | 'coach'
   | 'automations'
+  | 'growth'
   | 'media'
   | 'reports'
   | 'settings'
@@ -60,6 +61,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     key: 'nav.group.growth',
     items: [
+      { id: 'growth', view: 'growth', key: 'nav.growth', icon: 'bolt' },
       { id: 'coach', view: 'coach', key: 'nav.coach', icon: 'target' },
       { id: 'automations', view: 'automations', key: 'nav.automations', icon: 'sparkles' },
       { id: 'assistant', view: 'assistant', key: 'nav.assistant', icon: 'sparkles' },

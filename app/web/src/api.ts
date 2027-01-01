@@ -2254,7 +2254,241 @@ export const api = {
   leadTasks: (leadId: string) => request<{ tasks: LeadTask[] }>(`/api/leads/${leadId}/tasks`),
   updateLeadTask: (leadId: string, taskId: string, status: 'open' | 'done' | 'dismissed') =>
     request<{ task: LeadTask }>(`/api/leads/${leadId}/tasks/${taskId}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
+  growthOverview: () => request<GrowthOverview>('/api/growth/overview'),
+  growthUpdateSettings: (payload: Partial<GrowthSettings>) =>
+    request<{ settings: GrowthSettings }>('/api/growth/settings', { method: 'PATCH', body: JSON.stringify(payload) }),
+  growthCreateReview: (payload: { lead_id?: string | null; customer_name?: string; customer_email?: string }) =>
+    request<{ review: ReviewRequest }>('/api/growth/reviews', { method: 'POST', body: JSON.stringify(payload) }),
+  growthSendReview: (id: string) => request<{ review: ReviewRequest; sent: boolean }>(`/api/growth/reviews/${id}/send`, { method: 'POST' }),
+  growthReviewAi: (id: string, model?: string | null) =>
+    request<{ draft: string; model: string }>(`/api/growth/reviews/${id}/ai-reply`, { method: 'POST', body: JSON.stringify({ model: model ?? null }) }),
+  growthUpdateReview: (id: string, payload: { reply?: string | null; status?: string }) =>
+    request<{ review: ReviewRequest }>(`/api/growth/reviews/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  growthDeleteReview: (id: string) => request<{ ok: true }>(`/api/growth/reviews/${id}`, { method: 'DELETE' }),
+  growthCreateSocial: (payload: SocialPostPayload) =>
+    request<{ post: SocialPost }>('/api/growth/social/posts', { method: 'POST', body: JSON.stringify(payload) }),
+  growthSocialAi: (payload: { topic: string; channel: string; count?: number; model?: string | null }) =>
+    request<{ posts: { body: string }[]; model: string }>('/api/growth/social/ai-draft', { method: 'POST', body: JSON.stringify(payload) }),
+  growthUpdateSocial: (id: string, payload: Partial<SocialPostPayload>) =>
+    request<{ post: SocialPost }>(`/api/growth/social/posts/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  growthPublishSocial: (id: string) => request<{ post: SocialPost }>(`/api/growth/social/posts/${id}/publish`, { method: 'POST' }),
+  growthDeleteSocial: (id: string) => request<{ ok: true }>(`/api/growth/social/posts/${id}`, { method: 'DELETE' }),
+  growthCreateSite: (payload: LandingPagePayload) =>
+    request<{ page: LandingPage }>('/api/growth/sites', { method: 'POST', body: JSON.stringify(payload) }),
+  growthUpdateSite: (id: string, payload: Partial<LandingPagePayload>) =>
+    request<{ page: LandingPage }>(`/api/growth/sites/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  growthDeleteSite: (id: string) => request<{ ok: true }>(`/api/growth/sites/${id}`, { method: 'DELETE' }),
+  growthCreatePayment: (payload: PaymentPayload) =>
+    request<{ payment: PaymentRequest }>('/api/growth/payments', { method: 'POST', body: JSON.stringify(payload) }),
+  growthSyncPayment: (id: string) => request<{ payment: PaymentRequest }>(`/api/growth/payments/${id}/sync`, { method: 'POST' }),
+  growthMarkPaid: (id: string) => request<{ payment: PaymentRequest }>(`/api/growth/payments/${id}/mark-paid`, { method: 'POST' }),
+  growthCancelPayment: (id: string) => request<{ payment: PaymentRequest }>(`/api/growth/payments/${id}/cancel`, { method: 'POST' }),
+  growthCreateSchedule: (payload: ReportSchedulePayload) =>
+    request<{ schedule: ReportSchedule }>('/api/growth/reports/schedules', { method: 'POST', body: JSON.stringify(payload) }),
+  growthUpdateSchedule: (id: string, payload: Partial<ReportSchedulePayload>) =>
+    request<{ schedule: ReportSchedule }>(`/api/growth/reports/schedules/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  growthDeleteSchedule: (id: string) => request<{ ok: true }>(`/api/growth/reports/schedules/${id}`, { method: 'DELETE' }),
+  growthSendSchedule: (id: string) => request<{ sent: number; text: string }>(`/api/growth/reports/schedules/${id}/send`, { method: 'POST' }),
+  growthWorkflowAi: (payload: { prompt: string; model?: string | null }) =>
+    request<WorkflowDraft>('/api/growth/workflows/ai', { method: 'POST', body: JSON.stringify(payload) }),
+  growthCreateWorkflow: (payload: WorkflowPayload) =>
+    request<{ workflow: Workflow }>('/api/growth/workflows', { method: 'POST', body: JSON.stringify(payload) }),
+  growthUpdateWorkflow: (id: string, payload: Partial<WorkflowPayload>) =>
+    request<{ workflow: Workflow }>(`/api/growth/workflows/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  growthDeleteWorkflow: (id: string) => request<{ ok: true }>(`/api/growth/workflows/${id}`, { method: 'DELETE' }),
+  growthRunWorkflow: (id: string) =>
+    request<{ summary: string; tasks: number; reviews: number; leads: number }>(`/api/growth/workflows/${id}/run`, { method: 'POST' }),
+  growthUpdateInquiry: (id: string, status: 'open' | 'done') =>
+    request<{ ok: true }>(`/api/growth/inquiries/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
 };
+
+export interface GrowthSettings {
+  reviews_enabled: boolean;
+  review_delay_days: number;
+  review_subject_en: string;
+  review_body_en: string;
+  review_subject_es: string;
+  review_body_es: string;
+  google_review_url: string | null;
+  facebook_review_url: string | null;
+  receptionist_enabled: boolean;
+  receptionist_ai_enabled: boolean;
+  receptionist_greeting: string;
+  receptionist_after_hours: string;
+  receptionist_forward_phone: string | null;
+  receptionist_sms_reply: string;
+  payments_enabled: boolean;
+  payment_instructions: string;
+  social_auto_publish: boolean;
+}
+
+export interface ReviewRequest {
+  id: string;
+  lead_id: string | null;
+  customer_name: string;
+  customer_email: string | null;
+  token: string;
+  status: string;
+  rating: number | null;
+  feedback: string | null;
+  reply: string | null;
+  ai_reply: string | null;
+  created_at: string;
+  sent_at: string | null;
+  responded_at: string | null;
+}
+
+export interface SocialPost {
+  id: string;
+  channel: string;
+  body: string;
+  link_url: string | null;
+  media_url: string | null;
+  status: string;
+  scheduled_at: string | null;
+  published_at: string | null;
+  external_id: string | null;
+  error: string | null;
+  created_at: string;
+}
+
+export interface SocialPostPayload {
+  channel: string;
+  body: string;
+  link_url?: string | null;
+  media_url?: string | null;
+  scheduled_at?: string | null;
+  publish_now?: boolean;
+}
+
+export interface LandingPage {
+  id: string;
+  slug: string;
+  title: string;
+  headline: string;
+  subheadline: string;
+  body: string;
+  cta_label: string;
+  fields_json: Record<string, unknown>;
+  thank_you: string;
+  accent_color: string;
+  published: boolean;
+  views: number;
+  submissions: number;
+  created_at: string;
+}
+
+export interface LandingPagePayload {
+  slug: string;
+  title: string;
+  headline?: string;
+  subheadline?: string;
+  body?: string;
+  cta_label?: string;
+  thank_you?: string;
+  accent_color?: string;
+  fields_json?: Record<string, unknown>;
+  published?: boolean;
+}
+
+export interface PaymentRequest {
+  id: string;
+  lead_id: string | null;
+  customer_name: string;
+  customer_email: string | null;
+  description: string;
+  amount_cents: number;
+  currency: string;
+  status: string;
+  token: string;
+  stripe_session_id: string | null;
+  stripe_checkout_url: string | null;
+  paid_at: string | null;
+  created_at: string;
+}
+
+export interface PaymentPayload {
+  lead_id?: string | null;
+  customer_name?: string | null;
+  customer_email?: string | null;
+  description: string;
+  amount_cents: number;
+  currency?: string;
+  create_checkout?: boolean;
+}
+
+export interface ReportSchedule {
+  id: string;
+  name: string;
+  frequency: 'daily' | 'weekly' | 'monthly';
+  recipients: string;
+  enabled: boolean;
+  last_sent_at: string | null;
+  last_status: string | null;
+  next_run_at: string | null;
+  created_at: string;
+}
+
+export interface ReportSchedulePayload {
+  name: string;
+  frequency: 'daily' | 'weekly' | 'monthly';
+  recipients: string;
+  enabled?: boolean;
+}
+
+export interface WorkflowStep {
+  type: 'task' | 'email' | 'wait' | 'review_request';
+  title?: string;
+  subject?: string;
+  body?: string;
+  delay_days?: number;
+}
+
+export interface Workflow {
+  id: string;
+  name: string;
+  trigger_type: 'new_lead' | 'appointment_booked' | 'policy_issued' | 'no_contact';
+  prompt: string;
+  steps: WorkflowStep[];
+  enabled: boolean;
+  last_run_at: string | null;
+  created_at: string;
+}
+
+export interface WorkflowPayload {
+  name: string;
+  trigger_type: string;
+  prompt?: string;
+  steps: Record<string, unknown>[];
+  enabled?: boolean;
+}
+
+export interface WorkflowDraft {
+  name: string;
+  trigger_type: string;
+  steps: WorkflowStep[];
+  summary: string;
+  model: string;
+}
+
+export interface GrowthOverview {
+  settings: GrowthSettings;
+  reviews: ReviewRequest[];
+  social: SocialPost[];
+  pages: LandingPage[];
+  payments: PaymentRequest[];
+  inquiries: Record<string, unknown>[];
+  schedules: ReportSchedule[];
+  workflows: Workflow[];
+  runs: Record<string, unknown>[];
+  leads: { id: string; first_name: string; last_name: string; email: string | null; status: string }[];
+  status: {
+    stripe_configured: boolean;
+    social_webhook_configured: boolean;
+    social_worker_configured: boolean;
+    email_ready: boolean;
+  };
+}
 
 export interface AutomationSetting {
   key: string;
