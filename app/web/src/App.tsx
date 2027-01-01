@@ -193,8 +193,12 @@ function BrandMark() {
 
 function LoginPage({ onLogin, dim, onToggleDim }: { onLogin: (user: SessionUser) => void; dim: boolean; onToggleDim: () => void }) {
   const { t, setLang } = useI18n();
+  const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [agency, setAgency] = useState('');
+  const [fullName, setFullName] = useState('');
+  const [plan, setPlan] = useState<'starter' | 'growth' | 'agency'>('growth');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -203,6 +207,17 @@ function LoginPage({ onLogin, dim, onToggleDim }: { onLogin: (user: SessionUser)
     setError(null);
     setBusy(true);
     try {
+      if (mode === 'signup') {
+        const res = await api.signup({
+          agency_name: agency.trim(),
+          full_name: fullName.trim(),
+          email: email.trim(),
+          password,
+          plan,
+        });
+        onLogin(res.user);
+        return;
+      }
       const res = await api.login(email.trim(), password);
       if (!hasSavedLang() && (res.user.locale === 'es' || res.user.locale === 'en')) {
         setLang(res.user.locale);
@@ -212,13 +227,20 @@ function LoginPage({ onLogin, dim, onToggleDim }: { onLogin: (user: SessionUser)
       if (err instanceof ApiError) {
         if (err.code === 'invalid_credentials') setError(t('login.invalid'));
         else if (err.code === 'too_many_attempts') setError(t('login.throttled'));
+        else if (err.code === 'email_in_use') setError(t('login.emailInUse'));
+        else if (mode === 'signup') setError(err.detail || t('login.signupError'));
         else setError(t('login.error'));
       } else {
-        setError(t('login.error'));
+        setError(mode === 'signup' ? t('login.signupError') : t('login.error'));
       }
     } finally {
       setBusy(false);
     }
+  }
+
+  function switchMode(next: 'login' | 'signup') {
+    setMode(next);
+    setError(null);
   }
 
   return (
@@ -248,10 +270,36 @@ function LoginPage({ onLogin, dim, onToggleDim }: { onLogin: (user: SessionUser)
           <LanguageSwitch />
         </div>
         <div className="login-box">
-          <h2>{t('login.title')}</h2>
-          <p className="sub">{t('login.subtitle')}</p>
+          <h2>{t(mode === 'signup' ? 'login.signupTitle' : 'login.title')}</h2>
+          <p className="sub">{t(mode === 'signup' ? 'login.signupSub' : 'login.subtitle')}</p>
           {error && <div className="form-error" role="alert">{error}</div>}
           <form onSubmit={submit}>
+            {mode === 'signup' && (
+              <>
+                <div className="field">
+                  <label htmlFor="signup-agency">{t('login.agency')}</label>
+                  <input
+                    id="signup-agency"
+                    autoComplete="organization"
+                    value={agency}
+                    onChange={(e) => setAgency(e.target.value)}
+                    maxLength={100}
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="signup-name">{t('login.fullName')}</label>
+                  <input
+                    id="signup-name"
+                    autoComplete="name"
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    maxLength={120}
+                    required
+                  />
+                </div>
+              </>
+            )}
             <div className="field">
               <label htmlFor="login-email">{t('login.email')}</label>
               <input
@@ -268,17 +316,36 @@ function LoginPage({ onLogin, dim, onToggleDim }: { onLogin: (user: SessionUser)
               <input
                 id="login-password"
                 type="password"
-                autoComplete="current-password"
+                autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                minLength={mode === 'signup' ? 8 : undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
               />
             </div>
+            {mode === 'signup' && (
+              <div className="field">
+                <label htmlFor="signup-plan">{t('login.plan')}</label>
+                <select id="signup-plan" value={plan} onChange={(e) => setPlan(e.target.value as 'starter' | 'growth' | 'agency')}>
+                  <option value="starter">{t('login.planStarter')}</option>
+                  <option value="growth">{t('login.planGrowth')}</option>
+                  <option value="agency">{t('login.planAgency')}</option>
+                </select>
+                <p className="login-note">{t('login.planNote')}</p>
+              </div>
+            )}
             <button className="btn primary block" type="submit" disabled={busy}>
-              {busy ? t('login.submitting') : t('login.submit')}
+              {busy
+                ? t(mode === 'signup' ? 'login.signupSubmitting' : 'login.submitting')
+                : t(mode === 'signup' ? 'login.signupSubmit' : 'login.submit')}
             </button>
           </form>
-          <p className="login-note">{t('login.demoNote')}</p>
+          <p className="login-note">
+            <button type="button" className="btn sm" onClick={() => switchMode(mode === 'signup' ? 'login' : 'signup')}>
+              {t(mode === 'signup' ? 'login.haveAccount' : 'login.needAccount')}
+            </button>
+          </p>
+          {mode === 'login' && <p className="login-note">{t('login.demoNote')}</p>}
         </div>
       </div>
     </div>

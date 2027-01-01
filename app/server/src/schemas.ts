@@ -79,6 +79,14 @@ export const loginSchema = z.object({
   password: z.string().min(1).max(200),
 });
 
+export const signupSchema = z.object({
+  agency_name: z.string().trim().min(2, 'Enter your agency name.').max(100),
+  full_name: z.string().trim().min(2, 'Enter your full name.').max(120),
+  email: z.string().trim().max(320).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, 'Enter a valid email address.'),
+  password: z.string().min(8, 'Use at least 8 characters.').max(200),
+  plan: z.enum(['starter', 'growth', 'agency']),
+});
+
 export const localeSchema = z.object({ locale: z.enum(['en', 'es']) });
 
 export const noteSchema = z.object({ body: z.string().trim().min(1).max(4000) });

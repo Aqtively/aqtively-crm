@@ -13,10 +13,11 @@ import {
 import { useI18n } from '../i18nContext';
 import { getAiModel } from '../aiModel';
 import { Hint } from '../components/Hint';
+import { navigateTo } from '../router';
 import '../growth.css';
 
-type Tab = 'reviews' | 'social' | 'sites' | 'payments' | 'receptionist' | 'reports' | 'workflows';
-const TABS: Tab[] = ['reviews', 'social', 'sites', 'payments', 'receptionist', 'reports', 'workflows'];
+type Tab = 'reviews' | 'social' | 'sites' | 'payments' | 'receptionist' | 'reports' | 'workflows' | 'connections';
+const TABS: Tab[] = ['reviews', 'social', 'sites', 'payments', 'receptionist', 'reports', 'workflows', 'connections'];
 
 function errText(e: unknown, fallback: string): string {
   if (e instanceof ApiError) return e.message || e.code || fallback;
@@ -1150,6 +1151,133 @@ function WorkflowsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload:
   );
 }
 
+// ---------- Connections (per-agency provider keys) ----------
+function ConnectionsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: () => Promise<void>; isAdmin: boolean }) {
+  const { t } = useI18n();
+  const { notice, busy, setBusy, flash } = useAction();
+  const s = data.settings;
+  const [stripeKey, setStripeKey] = useState('');
+  const [socialUrl, setSocialUrl] = useState(s.social_publish_url);
+  const [socialToken, setSocialToken] = useState('');
+  const [workerToken, setWorkerToken] = useState('');
+  const [aiKey, setAiKey] = useState('');
+  const [aiModel, setAiModel] = useState(s.ai_model);
+  const [aiBaseUrl, setAiBaseUrl] = useState(s.ai_base_url);
+  const [clearStripe, setClearStripe] = useState(false);
+  const [clearSocial, setClearSocial] = useState(false);
+  const [clearWorker, setClearWorker] = useState(false);
+  const [clearAi, setClearAi] = useState(false);
+
+  useEffect(() => {
+    setSocialUrl(s.social_publish_url);
+    setAiModel(s.ai_model);
+    setAiBaseUrl(s.ai_base_url);
+  }, [s.social_publish_url, s.ai_model, s.ai_base_url]);
+
+  async function save() {
+    setBusy('save');
+    try {
+      const payload: Partial<GrowthSettings> = {
+        social_publish_url: socialUrl.trim(),
+        ai_model: aiModel.trim(),
+        ai_base_url: aiBaseUrl.trim(),
+      };
+      if (stripeKey.trim()) payload.stripe_secret_key = stripeKey.trim();
+      if (clearStripe) payload.clear_stripe_secret_key = true;
+      if (socialToken.trim()) payload.social_publish_token = socialToken.trim();
+      if (clearSocial) payload.clear_social_publish_token = true;
+      if (workerToken.trim()) payload.social_worker_token = workerToken.trim();
+      if (clearWorker) payload.clear_social_worker_token = true;
+      if (aiKey.trim()) payload.ai_api_key = aiKey.trim();
+      if (clearAi) payload.clear_ai_api_key = true;
+      const res = await api.growthUpdateSettings(payload);
+      setStripeKey(''); setSocialToken(''); setWorkerToken(''); setAiKey('');
+      setClearStripe(false); setClearSocial(false); setClearWorker(false); setClearAi(false);
+      setSocialUrl(res.settings.social_publish_url);
+      setAiModel(res.settings.ai_model);
+      setAiBaseUrl(res.settings.ai_base_url);
+      flash(t('growth.connections.saved'));
+      await reload();
+    } catch (e) {
+      flash(errText(e, t('growth.error')), true);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const badge = (on: boolean) => (
+    <span className={`grow-pill ${on ? 'ok' : 'warn'}`}>{t(on ? 'growth.connections.secretSaved' : 'growth.connections.secretEmpty')}</span>
+  );
+
+  return (
+    <div className="grow-grid">
+      <SetupNote tone="info" title={t('growth.connections.title')} items={[t('growth.connections.sub'), t('growth.connections.hint'), t('growth.connections.receptionistNote')]} />
+      {isAdmin ? (
+        <section className="panel panelpad">
+          <h3>{t('growth.connections.title')}</h3>
+          <div className="sub">{t('growth.connections.sub')}</div>
+          <Notice n={notice} />
+          <div className="section-title">{t('growth.connections.stripeSet')}</div>
+          <div className="grow-card-head"><b>{t('growth.connections.stripe')}</b>{badge(s.stripe_key_set)}</div>
+          <div className="grow-form-row">
+            <div className="field">
+              <label htmlFor="cn-stripe">{t('growth.connections.stripe')}</label>
+              <input id="cn-stripe" type="password" autoComplete="off" value={stripeKey} onChange={(e) => setStripeKey(e.target.value)} placeholder={s.stripe_key_set ? '••••••••' : 'sk_live_...'} maxLength={300} />
+              <p className="helper">{t('growth.connections.stripeHint')}</p>
+            </div>
+            <div className="field" style={{ display: 'flex', alignItems: 'flex-end' }}>
+              <label className="grow-checks" style={{ margin: 0 }}><input type="checkbox" checked={clearStripe} onChange={(e) => setClearStripe(e.target.checked)} /> {t('growth.connections.clear')}</label>
+            </div>
+          </div>
+
+          <div className="section-title">{t('growth.connections.socialTitle')}</div>
+          <div className="field">
+            <label htmlFor="cn-social-url">{t('growth.connections.socialUrl')}</label>
+            <input id="cn-social-url" value={socialUrl} onChange={(e) => setSocialUrl(e.target.value)} placeholder="https://" maxLength={500} />
+            <p className="helper">{t('growth.connections.socialUrlHint')}</p>
+          </div>
+          <div className="grow-form-row">
+            <div className="field">
+              <label htmlFor="cn-social-token">{t('growth.connections.socialToken')} {badge(s.social_token_set)}</label>
+              <input id="cn-social-token" type="password" autoComplete="off" value={socialToken} onChange={(e) => setSocialToken(e.target.value)} maxLength={500} />
+              <p className="helper">{t('growth.connections.socialTokenHint')}</p>
+              <label className="grow-checks" style={{ marginTop: 6 }}><input type="checkbox" checked={clearSocial} onChange={(e) => setClearSocial(e.target.checked)} /> {t('growth.connections.clear')}</label>
+            </div>
+            <div className="field">
+              <label htmlFor="cn-worker-token">{t('growth.connections.socialWorkerToken')} {badge(s.social_worker_token_set)}</label>
+              <input id="cn-worker-token" type="password" autoComplete="off" value={workerToken} onChange={(e) => setWorkerToken(e.target.value)} maxLength={500} />
+              <p className="helper">{t('growth.connections.socialWorkerTokenHint')}</p>
+              <label className="grow-checks" style={{ marginTop: 6 }}><input type="checkbox" checked={clearWorker} onChange={(e) => setClearWorker(e.target.checked)} /> {t('growth.connections.clear')}</label>
+            </div>
+          </div>
+
+          <div className="section-title">{t('growth.connections.aiTitle')}</div>
+          <div className="grow-form-row">
+            <div className="field">
+              <label htmlFor="cn-ai-key">{t('growth.connections.aiKey')} {badge(s.ai_api_key_set)}</label>
+              <input id="cn-ai-key" type="password" autoComplete="off" value={aiKey} onChange={(e) => setAiKey(e.target.value)} maxLength={500} />
+              <p className="helper">{t('growth.connections.aiKeyHint')}</p>
+              <label className="grow-checks" style={{ marginTop: 6 }}><input type="checkbox" checked={clearAi} onChange={(e) => setClearAi(e.target.checked)} /> {t('growth.connections.clear')}</label>
+            </div>
+            <div className="field">
+              <label htmlFor="cn-ai-model">{t('growth.connections.aiModel')}</label>
+              <input id="cn-ai-model" value={aiModel} onChange={(e) => setAiModel(e.target.value)} placeholder="gpt-4o-mini" maxLength={120} />
+              <label htmlFor="cn-ai-url">{t('growth.connections.aiBaseUrl')}</label>
+              <input id="cn-ai-url" value={aiBaseUrl} onChange={(e) => setAiBaseUrl(e.target.value)} placeholder="https://api.openai.com/v1" maxLength={500} />
+              <p className="helper">{t('growth.connections.aiBaseUrlHint')}</p>
+            </div>
+          </div>
+          <button type="button" className="btn primary" onClick={() => void save()} disabled={busy === 'save'}>
+            {busy === 'save' ? t('growth.saving') : t('growth.save')}
+          </button>
+        </section>
+      ) : (
+        <div className="panel panelpad"><p className="helper" style={{ margin: 0 }}>{t('growth.adminOnly')}</p></div>
+      )}
+    </div>
+  );
+}
+
 // ---------- Main page ----------
 export function GrowthPage({ role, initialTab }: { role: string; initialTab?: string | null }) {
   const { t } = useI18n();
@@ -1158,6 +1286,7 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
   const [data, setData] = useState<GrowthOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
+  const [billingBlock, setBillingBlock] = useState(false);
 
   useEffect(() => {
     if (initialTab && TABS.includes(initialTab as Tab)) setTab(initialTab as Tab);
@@ -1168,7 +1297,10 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
       const res = await api.growthOverview();
       setData(res);
       setError(false);
-    } catch {
+      setBillingBlock(false);
+    } catch (e) {
+      const code = e instanceof ApiError ? e.code : '';
+      setBillingBlock(['subscription_required', 'trial_expired', 'subscription_past_due', 'subscription_canceled'].includes(code));
       setError(true);
     } finally {
       setLoading(false);
@@ -1191,8 +1323,9 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
         receptionist: data.inquiries.length,
         reports: data.schedules.length,
         workflows: data.workflows.length,
+        connections: 0,
       }
-    : { reviews: 0, social: 0, sites: 0, payments: 0, receptionist: 0, reports: 0, workflows: 0 };
+    : { reviews: 0, social: 0, sites: 0, payments: 0, receptionist: 0, reports: 0, workflows: 0, connections: 0 };
   const socialReady = data ? data.status.social_webhook_configured || data.status.social_worker_configured : false;
 
   return (
@@ -1237,6 +1370,7 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
               <span className={`grow-ready-pill ${data.status.stripe_configured ? 'ok' : 'off'}`}><i aria-hidden="true" />{t('growth.ready.stripe')}: {t(data.status.stripe_configured ? 'growth.ready.on' : 'growth.ready.off')}</span>
               <span className={`grow-ready-pill ${socialReady ? 'ok' : 'off'}`}><i aria-hidden="true" />{t('growth.ready.social')}: {t(socialReady ? 'growth.ready.on' : 'growth.ready.off')}</span>
               <span className="grow-ready-pill ok"><i aria-hidden="true" />{t('growth.ready.sites')}: {t('growth.ready.on')}</span>
+              <span className={`grow-ready-pill ${data.billing.active ? 'ok' : 'off'}`}><i aria-hidden="true" />{t('growth.planPill')}: {data.billing.plan_name} · {t(`billing.status.${data.billing.status}`)}</span>
             </div>
             <div className="grow-reco">
               <b>{t('growth.reco.title')}</b>
@@ -1258,8 +1392,18 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
 
       {error && !data ? (
         <div className="panel panelpad">
-          <div className="form-error" role="alert">{t('growth.loadError')}</div>
-          <button type="button" className="btn" onClick={() => void reload()}>{t('growth.refresh')}</button>
+          {billingBlock ? (
+            <>
+              <div className="form-error" role="alert">{t('billing.expiredTitle')}</div>
+              <p className="helper">{t('billing.paywall')}</p>
+              <button type="button" className="btn primary" onClick={() => navigateTo('settings')}>{t('billing.manage')}</button>
+            </>
+          ) : (
+            <>
+              <div className="form-error" role="alert">{t('growth.loadError')}</div>
+              <button type="button" className="btn" onClick={() => void reload()}>{t('growth.refresh')}</button>
+            </>
+          )}
         </div>
       ) : loading || !data ? (
         <div className="panel panelpad"><div className="state-box">{t('common.loading')}</div></div>
@@ -1272,6 +1416,7 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
           {tab === 'receptionist' && <ReceptionistTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'reports' && <ReportsTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'workflows' && <WorkflowsTab data={data} reload={reload} isAdmin={isAdmin} />}
+          {tab === 'connections' && <ConnectionsTab data={data} reload={reload} isAdmin={isAdmin} />}
         </>
       )}
     </>

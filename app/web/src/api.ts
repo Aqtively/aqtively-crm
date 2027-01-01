@@ -1,5 +1,8 @@
 export type Lang = 'en' | 'es';
 
+// CSRF token for the current session. The server returns it on login, signup and /api/auth/me.
+let csrfToken = '';
+
 export interface SessionUser {
   id: string;
   email: string;
@@ -1410,6 +1413,8 @@ export type BusinessAdvisorPayload = Omit<BusinessAdvisor, 'id' | 'created_at' |
 export type BusinessCoveragePayload = Omit<BusinessCoverage, 'id' | 'subject_name' | 'created_at' | 'updated_at'>;
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const method = (options.method ?? 'GET').toUpperCase();
+  const needsCsrf = method !== 'GET' && method !== 'HEAD' && csrfToken;
   let res: Response;
   try {
     res = await fetch(path, {
@@ -1417,6 +1422,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
       ...options,
       headers: {
         ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(needsCsrf ? { 'x-csrf-token': csrfToken } : {}),
         ...(options.headers ?? {}),
       },
     });
@@ -1431,6 +1437,11 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     } catch {
       data = null;
     }
+  }
+  if (res.ok) {
+    const token = (data as { csrf_token?: unknown } | null)?.csrf_token;
+    if (typeof token === 'string' && token) csrfToken = token;
+    if (path === '/api/auth/logout') csrfToken = '';
   }
   if (!res.ok) {
     const body = (data ?? {}) as { error?: string; message?: string; issues?: { path: string; message: string }[] };
@@ -1683,13 +1694,22 @@ export interface PushSettings {
 }
 
 export const api = {
-  me: () => request<{ user: SessionUser }>('/api/auth/me'),
+  me: () => request<{ user: SessionUser; csrf_token: string }>('/api/auth/me'),
   login: (email: string, password: string) =>
-    request<{ user: SessionUser }>('/api/auth/login', {
+    request<{ user: SessionUser; csrf_token: string }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     }),
+  signup: (payload: { agency_name: string; full_name: string; email: string; password: string; plan: string }) =>
+    request<{ user: SessionUser; csrf_token: string; billing: BillingState }>('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  billingPlans: () => request<{ plans: PlanDef[] }>('/api/billing/plans'),
+  billingStatus: () => request<{ billing: BillingState; plans: PlanDef[] }>('/api/billing/status'),
+  billingUpdatePlan: (plan: string) =>
+    request<{ billing: BillingState; plans: PlanDef[] }>('/api/billing/plan', { method: 'PATCH', body: JSON.stringify({ plan }) }),
   setLocale: (locale: Lang) =>
     request<{ ok: boolean; locale: Lang }>('/api/auth/locale', {
       method: 'PATCH',
@@ -2302,6 +2322,23 @@ export const api = {
     request<{ ok: true }>(`/api/growth/inquiries/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
 };
 
+export interface BillingState {
+  plan: 'starter' | 'growth' | 'agency';
+  plan_name: string;
+  status: 'none' | 'trialing' | 'active' | 'past_due' | 'canceled';
+  active: boolean;
+  trial_ends_at: string | null;
+  current_period_end: string | null;
+  features: string[];
+}
+
+export interface PlanDef {
+  key: 'starter' | 'growth' | 'agency';
+  name: string;
+  price_cents: number;
+  features: string[];
+}
+
 export interface GrowthSettings {
   reviews_enabled: boolean;
   review_delay_days: number;
@@ -2321,6 +2358,22 @@ export interface GrowthSettings {
   payments_enabled: boolean;
   payment_instructions: string;
   social_auto_publish: boolean;
+  stripe_key_set: boolean;
+  social_publish_url: string;
+  social_token_set: boolean;
+  social_worker_token_set: boolean;
+  ai_api_key_set: boolean;
+  ai_model: string;
+  ai_base_url: string;
+  // Writable fields only. Secrets are sent when set and never returned.
+  stripe_secret_key?: string;
+  clear_stripe_secret_key?: boolean;
+  social_publish_token?: string;
+  clear_social_publish_token?: boolean;
+  social_worker_token?: string;
+  clear_social_worker_token?: boolean;
+  ai_api_key?: string;
+  clear_ai_api_key?: boolean;
 }
 
 export interface ReviewRequest {
@@ -2490,8 +2543,10 @@ export interface GrowthOverview {
     stripe_configured: boolean;
     social_webhook_configured: boolean;
     social_worker_configured: boolean;
+    ai_configured: boolean;
     email_ready: boolean;
   };
+  billing: BillingState;
 }
 
 export interface AutomationSetting {

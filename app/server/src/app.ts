@@ -12,7 +12,7 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, coachScenarioGenSchema, coachScenarioSaveSchema, coachLineSchema, coachPlanSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaVoiceImportSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, mediaPhotoAvatarSchema, mediaProjectSchema, mediaProjectUpdateSchema, mediaScriptAssistSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
+import { loginSchema, signupSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, coachScenarioGenSchema, coachScenarioSaveSchema, coachLineSchema, coachPlanSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaVoiceImportSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, mediaPhotoAvatarSchema, mediaProjectSchema, mediaProjectUpdateSchema, mediaScriptAssistSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
   dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema,
   contactUpdateSchema, leadEmailSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
@@ -104,12 +104,52 @@ import {
   renderLandingHtml, renderPaymentHtml, reportScheduleSchema, reportScheduleUpdateInputSchema, reviewCreateSchema,
   reviewPageHtml, reviewSubmitSchema, reviewUpdateRequestSchema, runDueReportSchedules, runDueWorkflowEnrollments,
   runEnabledWorkflows, runWorkflowNow, saveStripeCheckout, sendReportSchedule, sendReviewRequest, socialDraftSchema,
-  socialPostSchema, socialPostUpdateSchema, socialStatus, socialWorkerAuthorized, submitLandingPage, submitReview,
+  socialPostSchema, socialPostUpdateSchema, submitLandingPage, submitReview,
   suggestReviewReplyFlow, updateGrowthSettings, updateInquiry, updateLandingPage, updateReportSchedule, updateReviewRequest,
   updateSocialPost, updateWorkflow, workflowDraftSchema, workflowSaveSchema, workflowUpdateInputSchema,
+  findTenantByLandingSlug, findTenantByPaymentToken, findTenantByReviewToken, resolveReceptionistTenant, resolveSocialWorkerTenant,
 } from './growth.js';
+import {
+  PLAN_LIST, checkGrowthAccess, createTrialSubscription, getBilling, isPlanKey, listActiveGrowthTenants, setTenantPlan,
+  type FeatureKey,
+} from './billing.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    sessionUser?: SessionUser | null;
+    tenantId?: string;
+  }
+}
+
+/** Tenant for this request: the logged-in user's agency, or the platform agency for public routes. */
+function tenantIdOf(req: FastifyRequest): string {
+  return req.tenantId ?? config.tenantId;
+}
+
+function csrfMatches(expected: string, actual: string): boolean {
+  if (!expected || !actual) return false;
+  const a = Buffer.from(expected);
+  const b = Buffer.from(actual);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/** Plan features required by a Growth route. Empty means the subscription must only be active. */
+function growthFeatureFor(_method: string, path: string): FeatureKey | FeatureKey[] | undefined {
+  if (path === '/api/growth/overview' || path === '/api/growth/settings') return undefined;
+  if (path.startsWith('/api/growth/reviews/') && path.endsWith('/ai-reply')) return ['reviews', 'ai'];
+  if (path.startsWith('/api/growth/reviews')) return 'reviews';
+  if (path === '/api/growth/social/ai-draft') return ['social', 'ai'];
+  if (path.startsWith('/api/growth/social')) return 'social';
+  if (path.startsWith('/api/growth/sites')) return 'sites';
+  if (path.startsWith('/api/growth/payments')) return 'payments';
+  if (path.startsWith('/api/growth/reports')) return 'reports';
+  if (path.startsWith('/api/growth/workflows/ai')) return ['workflows', 'ai'];
+  if (path.startsWith('/api/growth/workflows')) return 'workflows';
+  if (path.startsWith('/api/growth/inquiries')) return 'receptionist';
+  return undefined;
+}
 
 // Deliver queued phone alerts soon after a lead or message arrives. Never blocks the request.
 function kickPushOutbox(): void {
@@ -190,9 +230,7 @@ function cookieOptions(req: FastifyRequest) {
 }
 
 async function currentUser(req: FastifyRequest): Promise<SessionUser | null> {
-  const token = req.cookies?.[SESSION_COOKIE];
-  if (!token) return null;
-  return withTenant(config.tenantId, (c) => getUserBySession(c, hashToken(token), config.tenantId));
+  return req.sessionUser ?? null;
 }
 
 async function requireUser(req: FastifyRequest, reply: FastifyReply): Promise<SessionUser | null> {
@@ -233,16 +271,16 @@ async function requireAdmin(req: FastifyRequest, reply: FastifyReply): Promise<S
   return user;
 }
 
-/** Resolve an active API key to its lead source. Works for any ingest or booking key. */
-async function findApiKey(client: Db, apiKey: string, tenantId: string): Promise<{ source_key: string } | null> {
+/** Resolve an active API key to its agency and lead source. Works for any ingest or booking key. */
+async function findApiKey(client: Db, apiKey: string): Promise<{ source_key: string; tenant_id: string } | null> {
   const keyHash = crypto.createHash('sha256').update(apiKey).digest('hex');
   const keyRow = await client.query(
-    `select ls.source_key
-       from api_keys k join lead_sources ls on ls.id = k.lead_source_id
-      where k.key_hash = $1 and k.revoked_at is null and k.tenant_id = $2 and ls.tenant_id = $2 limit 1`,
-    [keyHash, tenantId],
+    `select ls.source_key, k.tenant_id
+       from api_keys k join lead_sources ls on ls.id = k.lead_source_id and ls.tenant_id = k.tenant_id
+      where k.key_hash = $1 and k.revoked_at is null limit 1`,
+    [keyHash],
   );
-  return (keyRow.rows[0] as { source_key: string } | undefined) ?? null;
+  return (keyRow.rows[0] as { source_key: string; tenant_id: string } | undefined) ?? null;
 }
 
 export async function buildApp(): Promise<FastifyInstance> {
@@ -261,6 +299,49 @@ export async function buildApp(): Promise<FastifyInstance> {
     reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
   });
 
+  // Resolve the session once per API request and set the agency for tenant-scoped queries.
+  app.addHook('preHandler', async (req, reply) => {
+    if (!req.url.startsWith('/api/')) return;
+    const token = req.cookies?.[SESSION_COOKIE];
+    if (token) {
+      try {
+        const user = await getUserBySession(pool, hashToken(token));
+        if (user) {
+          req.sessionUser = user;
+          req.tenantId = user.tenant_id;
+        }
+      } catch {
+        // Treat a bad session lookup as signed out.
+      }
+    }
+    const path = req.url.split('?')[0];
+    const isGrowth = path.startsWith('/api/growth/');
+    const isBillingWrite = path.startsWith('/api/billing/') && !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    if (!isGrowth && !isBillingWrite) return;
+    const user = req.sessionUser;
+    if (!user) return; // The route returns 401.
+    const isWrite = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    if (isGrowth && isWrite) {
+      // CSRF protection for cookie-authenticated Growth writes: the header must match the session token.
+      const csrf = String(req.headers['x-csrf-token'] ?? '');
+      if (!csrfMatches(String(user.csrf_token ?? ''), csrf)) {
+        return reply.code(403).send({ error: 'csrf_invalid', message: 'Refresh the page and try again.' });
+      }
+    }
+    if (isGrowth) {
+      const feature = growthFeatureFor(req.method, path);
+      const gate = await withTenant(user.tenant_id, (c) => checkGrowthAccess(c, user.tenant_id, feature));
+      if (!gate.ok) {
+        return reply.code(gate.status ?? 402).send({ error: gate.error, message: gate.message, billing: gate.billing });
+      }
+    } else {
+      const csrf = String(req.headers['x-csrf-token'] ?? '');
+      if (!csrfMatches(String(user.csrf_token ?? ''), csrf)) {
+        return reply.code(403).send({ error: 'csrf_invalid', message: 'Refresh the page and try again.' });
+      }
+    }
+  });
+
   // ---------- health and meta ----------
   app.get('/api/health', async () => {
     await pool.query('select 1');
@@ -276,9 +357,9 @@ export async function buildApp(): Promise<FastifyInstance> {
   }));
 
   // ---------- public branding (login page) ----------
-  app.get('/api/branding', async (_req, reply) => {
+  app.get('/api/branding', async (req, reply) => {
     reply.header('Cache-Control', 'no-cache');
-    return withTenant(config.tenantId, (c) => getBranding(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => getBranding(c, tenantIdOf(req)));
   });
 
   // ---------- auth ----------
@@ -292,35 +373,100 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
 
     const result = await withTenant(config.tenantId, async (client) => {
+      // Email is the login name across all agencies. Reject duplicates until they are fixed.
       const { rows } = await client.query(
-        `select id, email, full_name, role, locale, can_delete_leads, password_hash
-           from users where email_normalized = $1 and is_active = 1 and tenant_id = $2 limit 1`,
-        [emailNorm, config.tenantId],
+        `select id, tenant_id, email, full_name, role, locale, can_delete_leads, password_hash
+           from users where email_normalized = $1 and is_active = 1 order by created_at asc limit 2`,
+        [emailNorm],
       );
+      if (rows.length === 0) return null;
+      if (rows.length > 1) return { ambiguous: true as const };
       const user = rows[0];
-      if (!user) return null;
       const ok = await verifyPassword(parsed.data.password, user.password_hash);
       if (!ok) return null;
-      const session = await createSession(client, config.tenantId, user.id, {
+      const session = await createSession(client, String(user.tenant_id), String(user.id), {
         ip: req.ip,
         userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
       });
       return {
+        ambiguous: false as const,
         user: publicUser(user as { id: string; email: string; full_name: string; role: string; locale: string; can_delete_leads?: number | boolean }),
         ...session,
       };
     });
 
     if (!result) return reply.code(401).send({ error: 'invalid_credentials' });
+    if (result.ambiguous) {
+      return reply.code(409).send({ error: 'ambiguous_account', message: 'More than one agency uses this email. Contact support to fix the account.' });
+    }
     clearLoginAttempts(throttleKey);
     reply.setCookie(SESSION_COOKIE, result.token, cookieOptions(req));
-    return { user: result.user };
+    return { user: result.user, csrf_token: result.csrfToken };
+  });
+
+  // Self-service signup: creates a new agency, its owner account and a 14-day trial.
+  app.post('/api/auth/signup', async (req, reply) => {
+    const parsed = signupSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(422).send({ error: 'validation_error', message: parsed.error.issues[0]?.message ?? 'Check the form.' });
+    }
+    const signupKey = `signup|${req.ip ?? 'unknown'}`;
+    if (!throttleLogin(signupKey)) return reply.code(429).send({ error: 'too_many_attempts' });
+    const emailNorm = parsed.data.email.toLowerCase();
+    try {
+      const result = await withTenant(config.tenantId, async (client) => {
+        const existing = await client.query('select id from users where email_normalized = $1 limit 1', [emailNorm]);
+        if (existing.rows[0]) return null;
+        const tenantId = crypto.randomUUID();
+        const userId = crypto.randomUUID();
+        const now = new Date().toISOString();
+        const hash = await hashPassword(parsed.data.password);
+        await client.query(
+          `insert into tenants (id, name, brand_name, default_locale, created_at) values ($1, $2, $2, 'en', $3)`,
+          [tenantId, parsed.data.agency_name, now],
+        );
+        await client.query(
+          `insert into users (id, tenant_id, email, email_normalized, password_hash, full_name, role, locale, created_at, updated_at)
+           values ($1, $2, $3, $4, $5, $6, 'owner', 'en', $7, $7)`,
+          [userId, tenantId, parsed.data.email, emailNorm, hash, parsed.data.full_name, now],
+        );
+        await client.query(
+          "insert into lead_sources (id, tenant_id, source_key, label, channel) values ($1, $2, 'manual', 'Manual', 'manual')",
+          [crypto.randomUUID(), tenantId],
+        );
+        await client.query('insert into growth_settings (tenant_id) values ($1) on conflict (tenant_id) do nothing', [tenantId]);
+        const billing = await createTrialSubscription(client, tenantId, parsed.data.plan);
+        const session = await createSession(client, tenantId, userId, {
+          ip: req.ip,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        await client.query(
+          `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+           values ($1, 'user', $2, 'auth.signup', 'tenant', $1, $3, $4)`,
+          [tenantId, userId, JSON.stringify({ plan: parsed.data.plan, agency: parsed.data.agency_name }), req.ip ?? null],
+        );
+        return {
+          user: publicUser({ id: userId, email: parsed.data.email, full_name: parsed.data.full_name, role: 'owner', locale: 'en', can_delete_leads: true }),
+          ...session,
+          billing,
+        };
+      });
+      if (!result) {
+        return reply.code(409).send({ error: 'email_in_use', message: 'This email already has an account. Log in instead.' });
+      }
+      clearLoginAttempts(signupKey);
+      reply.setCookie(SESSION_COOKIE, result.token, cookieOptions(req));
+      return reply.code(201).send({ user: result.user, csrf_token: result.csrfToken, billing: result.billing });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
   });
 
   app.post('/api/auth/logout', async (req, reply) => {
     const token = req.cookies?.[SESSION_COOKIE];
     if (token) {
-      await withTenant(config.tenantId, (c) => deleteSession(c, hashToken(token), config.tenantId));
+      await withTenant(tenantIdOf(req), (c) => deleteSession(c, hashToken(token)));
     }
     reply.clearCookie(SESSION_COOKIE, { path: '/' });
     return { ok: true };
@@ -331,6 +477,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return reply.code(401).send({ error: 'unauthorized' });
     return {
       user: publicUser(user),
+      csrf_token: user.csrf_token ?? '',
     };
   });
 
@@ -348,12 +495,12 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/team', async (req, reply) => {
     const user = await requireAdmin(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, async (c) => {
+    return withTenant(tenantIdOf(req), async (c) => {
       const { rows } = await c.query(
         `select id, email, full_name, role, is_active, can_delete_leads, created_at
            from users where tenant_id = $1
           order by case role when 'owner' then 0 when 'admin' then 1 else 2 end, created_at asc`,
-        [config.tenantId],
+        [tenantIdOf(req)],
       );
       return { team: rows.map(teamMember) };
     });
@@ -366,8 +513,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     const emailNorm = parsed.data.email.toLowerCase();
     try {
-      const created = await withTenant(config.tenantId, async (c) => {
-        const exists = await c.query('select id from users where tenant_id = $1 and email_normalized = $2 limit 1', [config.tenantId, emailNorm]);
+      const created = await withTenant(tenantIdOf(req), async (c) => {
+        const exists = await c.query('select id from users where tenant_id = $1 and email_normalized = $2 limit 1', [tenantIdOf(req), emailNorm]);
         if (exists.rows.length > 0) return null;
         const id = crypto.randomUUID();
         const hash = await hashPassword(parsed.data.password);
@@ -375,12 +522,12 @@ export async function buildApp(): Promise<FastifyInstance> {
         await c.query(
           `insert into users (id, tenant_id, email, email_normalized, password_hash, full_name, role, can_delete_leads)
            values ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [id, config.tenantId, parsed.data.email, emailNorm, hash, parsed.data.full_name, parsed.data.role, canDelete],
+          [id, tenantIdOf(req), parsed.data.email, emailNorm, hash, parsed.data.full_name, parsed.data.role, canDelete],
         );
         await c.query(
           `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
            values ($1, 'user', $2, 'user.created', 'user', $3, $4, $5)`,
-          [config.tenantId, user.id, id, JSON.stringify({ email: parsed.data.email, role: parsed.data.role, can_delete_leads: Boolean(canDelete) }), req.ip ?? null],
+          [tenantIdOf(req), user.id, id, JSON.stringify({ email: parsed.data.email, role: parsed.data.role, can_delete_leads: Boolean(canDelete) }), req.ip ?? null],
         );
         const row = await c.query('select id, email, full_name, role, is_active, can_delete_leads, created_at from users where id = $1', [id]);
         return teamMember(row.rows[0] as Record<string, unknown>);
@@ -403,8 +550,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (parsed.data.can_delete_leads === undefined && parsed.data.is_active === undefined) {
       return reply.code(422).send({ error: 'validation_error' });
     }
-    const result = await withTenant(config.tenantId, async (c) => {
-      const cur = await c.query('select id, role, can_delete_leads, is_active from users where id = $1 and tenant_id = $2 limit 1', [id, config.tenantId]);
+    const result = await withTenant(tenantIdOf(req), async (c) => {
+      const cur = await c.query('select id, role, can_delete_leads, is_active from users where id = $1 and tenant_id = $2 limit 1', [id, tenantIdOf(req)]);
       const target = cur.rows[0] as { id: string; role: string; can_delete_leads: number; is_active: number } | undefined;
       if (!target) return { status: 404, error: 'not_found' } as const;
       if (target.role === 'owner') return { status: 403, error: 'forbidden' } as const;
@@ -413,13 +560,13 @@ export async function buildApp(): Promise<FastifyInstance> {
       const nextActive = parsed.data.is_active === undefined ? target.is_active : parsed.data.is_active ? 1 : 0;
       await c.query(
         'update users set can_delete_leads = $1, is_active = $2, updated_at = $3 where id = $4 and tenant_id = $5',
-        [nextCanDelete, nextActive, new Date().toISOString(), id, config.tenantId],
+        [nextCanDelete, nextActive, new Date().toISOString(), id, tenantIdOf(req)],
       );
       await c.query(
         `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, before, after, ip)
          values ($1, 'user', $2, 'user.updated', 'user', $3, $4, $5, $6)`,
         [
-          config.tenantId, user.id, id,
+          tenantIdOf(req), user.id, id,
           JSON.stringify({ can_delete_leads: Boolean(target.can_delete_leads), is_active: Boolean(target.is_active) }),
           JSON.stringify({ can_delete_leads: Boolean(nextCanDelete), is_active: Boolean(nextActive) }),
           req.ip ?? null,
@@ -437,8 +584,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = localeSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    await withTenant(config.tenantId, (c) =>
-      c.query('update users set locale = $1 where id = $2 and tenant_id = $3', [parsed.data.locale, user.id, config.tenantId]),
+    await withTenant(tenantIdOf(req), (c) =>
+      c.query('update users set locale = $1 where id = $2 and tenant_id = $3', [parsed.data.locale, user.id, tenantIdOf(req)]),
     );
     return { ok: true, locale: parsed.data.locale };
   });
@@ -448,22 +595,22 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = passwordChangeSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    const changed = await withTenant(config.tenantId, async (client) => {
+    const changed = await withTenant(tenantIdOf(req), async (client) => {
       const { rows } = await client.query(
         'select password_hash from users where id = $1 and tenant_id = $2',
-        [user.id, config.tenantId],
+        [user.id, tenantIdOf(req)],
       );
       if (!rows[0]) return false;
       if (!(await verifyPassword(parsed.data.current_password, rows[0].password_hash))) return false;
       await client.query('update users set password_hash = $1 where id = $2 and tenant_id = $3', [
         await hashPassword(parsed.data.new_password),
         user.id,
-        config.tenantId,
+        tenantIdOf(req),
       ]);
       await client.query(
         `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, ip)
          values ($1, 'user', $2, 'user.password_changed', 'user', $2, $3)`,
-        [config.tenantId, user.id, req.ip],
+        [tenantIdOf(req), user.id, req.ip],
       );
       return true;
     });
@@ -489,14 +636,15 @@ export async function buildApp(): Promise<FastifyInstance> {
     const idempotencyKey = typeof idemHeader === 'string' && idemHeader.trim() ? idemHeader.trim().slice(0, 200) : null;
 
     const result = await withTenant(config.tenantId, async (client) => {
-      const keyRow = await findApiKey(client, apiKey, config.tenantId);
+      const keyRow = await findApiKey(client, apiKey);
       if (!keyRow) return { authError: true as const };
+      const tid = keyRow.tenant_id;
 
       const owner = await client.query(
         "select id from users where role = 'owner' and is_active = 1 and tenant_id = $1 order by created_at asc limit 1",
-        [config.tenantId],
+        [tid],
       );
-      const r = await createLead(client, config.tenantId, parsed.data, {
+      const r = await createLead(client, tid, parsed.data, {
         sourceKey: keyRow.source_key,
         assignedUserId: owner.rows[0]?.id ?? null,
         idempotencyKey,
@@ -543,13 +691,14 @@ export async function buildApp(): Promise<FastifyInstance> {
     const idempotencyKey = typeof idemHeader === 'string' && idemHeader.trim() ? idemHeader.trim().slice(0, 200) : null;
     try {
       const result = await withTenant(config.tenantId, async (client) => {
-        const keyRow = await findApiKey(client, apiKey, config.tenantId);
+        const keyRow = await findApiKey(client, apiKey);
         if (!keyRow) return { authError: true as const };
+        const tid = keyRow.tenant_id;
         const owner = await client.query(
           "select id from users where role = 'owner' and is_active = 1 and tenant_id = $1 order by created_at asc limit 1",
-          [config.tenantId],
+          [tid],
         );
-        const r = await ingestBusinessAssessment(client, config.tenantId, parsed.data, {
+        const r = await ingestBusinessAssessment(client, tid, parsed.data, {
           sourceKey: keyRow.source_key,
           assignedUserId: owner.rows[0]?.id ?? null,
           idempotencyKey,
@@ -588,9 +737,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const providerHint = typeof providerQuery === 'string' && providerQuery.trim() ? providerQuery.trim() : null;
     try {
       const result = await withTenant(config.tenantId, async (client) => {
-        const keyRow = await findApiKey(client, apiKey, config.tenantId);
+        const keyRow = await findApiKey(client, apiKey);
         if (!keyRow) return { authError: true as const };
-        const r = await ingestBooking(client, config.tenantId, req.body, {
+        const r = await ingestBooking(client, keyRow.tenant_id, req.body, {
           providerHint,
           actorType: 'api',
           ip: req.ip,
@@ -622,9 +771,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     return reply.code(204).send();
   });
 
-  app.get('/api/v1/chat/config', async (_req, reply) => {
+  app.get('/api/v1/chat/config', async (req, reply) => {
     setChatCors(reply);
-    const b = await withTenant(config.tenantId, (c) => getBranding(c, config.tenantId));
+    const b = await withTenant(tenantIdOf(req), (c) => getBranding(c, tenantIdOf(req)));
     return {
       brand_name: b.brand_name,
       color_primary: b.color_primary,
@@ -639,8 +788,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = chatStartSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) =>
-        startChat(c, config.tenantId, parsed.data, {
+      const result = await withTenant(tenantIdOf(req), (c) =>
+        startChat(c, tenantIdOf(req), parsed.data, {
           ip: req.ip,
           userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
         }),
@@ -659,7 +808,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (typeof token !== 'string') return reply.code(401).send({ error: 'unauthorized' });
     const after = (req.query as { after?: string }).after ?? null;
     try {
-      return await withTenant(config.tenantId, (c) => visitorMessages(c, config.tenantId, token, after));
+      return await withTenant(tenantIdOf(req), (c) => visitorMessages(c, tenantIdOf(req), token, after));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -674,7 +823,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = chatMessageSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      const message = await withTenant(config.tenantId, (c) => visitorSend(c, config.tenantId, token, parsed.data.body));
+      const message = await withTenant(tenantIdOf(req), (c) => visitorSend(c, tenantIdOf(req), token, parsed.data.body));
       kickPushOutbox();
       return reply.code(201).send({ message });
     } catch (e) {
@@ -687,7 +836,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/inbox/conversations', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const rows = await withTenant(config.tenantId, (c) => listConversations(c, config.tenantId));
+    const rows = await withTenant(tenantIdOf(req), (c) => listConversations(c, tenantIdOf(req)));
     return { conversations: rows };
   });
 
@@ -696,7 +845,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
-    const result = await withTenant(config.tenantId, (c) => getConversation(c, config.tenantId, id));
+    const result = await withTenant(tenantIdOf(req), (c) => getConversation(c, tenantIdOf(req), id));
     if (!result) return reply.code(404).send({ error: 'not_found' });
     return result;
   });
@@ -709,8 +858,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = inboxReplySchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      const message = await withTenant(config.tenantId, (c) =>
-        agentReply(c, config.tenantId, id, parsed.data.body, user.id, req.ip),
+      const message = await withTenant(tenantIdOf(req), (c) =>
+        agentReply(c, tenantIdOf(req), id, parsed.data.body, user.id, req.ip),
       );
       return reply.code(201).send({ message });
     } catch (e) {
@@ -723,14 +872,14 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/calls/list', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const leads = await withTenant(config.tenantId, (c) => callList(c, config.tenantId));
+    const leads = await withTenant(tenantIdOf(req), (c) => callList(c, tenantIdOf(req)));
     return { leads };
   });
 
   app.get('/api/calls/history', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const calls = await withTenant(config.tenantId, (c) => callHistory(c, config.tenantId));
+    const calls = await withTenant(tenantIdOf(req), (c) => callHistory(c, tenantIdOf(req)));
     return { calls };
   });
 
@@ -742,8 +891,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = callLogSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const call = await withTenant(config.tenantId, (c) =>
-        logCall(c, config.tenantId, id, parsed.data, user.id, req.ip),
+      const call = await withTenant(tenantIdOf(req), (c) =>
+        logCall(c, tenantIdOf(req), id, parsed.data, user.id, req.ip),
       );
       return reply.code(201).send({ call });
     } catch (e) {
@@ -781,7 +930,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/voice/calls', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const calls = await withTenant(config.tenantId, (c) => listVoiceCalls(c, config.tenantId));
+    const calls = await withTenant(tenantIdOf(req), (c) => listVoiceCalls(c, tenantIdOf(req)));
     return { calls };
   });
 
@@ -790,7 +939,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = voiceEventSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => ingestVoiceEvent(c, config.tenantId, parsed.data, { ip: req.ip }));
+      const result = await withTenant(tenantIdOf(req), (c) => ingestVoiceEvent(c, tenantIdOf(req), parsed.data, { ip: req.ip }));
       kickPushOutbox();
       return reply.code(result.duplicate ? 200 : 201).send(result);
     } catch (e) {
@@ -804,7 +953,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = voiceAvailabilitySchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => voiceAvailability(c, config.tenantId, parsed.data));
+      return await withTenant(tenantIdOf(req), (c) => voiceAvailability(c, tenantIdOf(req), parsed.data));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -816,8 +965,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = voiceBookSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) =>
-        voiceBook(c, config.tenantId, parsed.data, {
+      const result = await withTenant(tenantIdOf(req), (c) =>
+        voiceBook(c, tenantIdOf(req), parsed.data, {
           ip: req.ip,
           userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
         }),
@@ -833,13 +982,13 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/dialer/status', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => dialerStatus(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => dialerStatus(c, tenantIdOf(req)));
   });
 
   app.get('/api/dialer/jobs', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const jobs = await withTenant(config.tenantId, (c) => listDialerJobs(c, config.tenantId));
+    const jobs = await withTenant(tenantIdOf(req), (c) => listDialerJobs(c, tenantIdOf(req)));
     return { jobs };
   });
 
@@ -850,7 +999,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = dialerQueueSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => queueDialerJobs(c, config.tenantId, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => queueDialerJobs(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -864,7 +1013,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => cancelDialerJob(c, config.tenantId, id, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => cancelDialerJob(c, tenantIdOf(req), id, user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -877,7 +1026,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!voiceStatus().webhook_configured) return reply.code(503).send({ error: 'voice_not_configured' });
     const parsed = dialerPauseSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    const status = await withTenant(config.tenantId, (c) => setDialerPaused(c, config.tenantId, parsed.data, user.id, req.ip));
+    const status = await withTenant(tenantIdOf(req), (c) => setDialerPaused(c, tenantIdOf(req), parsed.data, user.id, req.ip));
     return { status };
   });
 
@@ -885,8 +1034,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!voiceGate(req, reply)) return;
     const parsed = dialerClaimSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    const result = await withTenant(config.tenantId, (c) =>
-      claimDialerJob(c, config.tenantId, parsed.data.worker_id || 'agent'),
+    const result = await withTenant(tenantIdOf(req), (c) =>
+      claimDialerJob(c, tenantIdOf(req), parsed.data.worker_id || 'agent'),
     );
     return result;
   });
@@ -898,7 +1047,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = dialerCompleteSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => completeDialerJob(c, config.tenantId, id, parsed.data));
+      return await withTenant(tenantIdOf(req), (c) => completeDialerJob(c, tenantIdOf(req), id, parsed.data));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -914,7 +1063,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = contactUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => updateLeadContact(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => updateLeadContact(c, tenantIdOf(req), id, parsed.data, user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -930,7 +1079,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = leadEmailSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => sendLeadEmail(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => sendLeadEmail(c, tenantIdOf(req), id, parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -942,13 +1091,13 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/email/overview', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => getEmailOverview(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => getEmailOverview(c, tenantIdOf(req)));
   });
 
   app.get('/api/email/settings', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => getEmailSettings(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => getEmailSettings(c, tenantIdOf(req)));
   });
 
   app.patch('/api/email/settings', async (req, reply) => {
@@ -957,7 +1106,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = emailSettingsSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => updateEmailSettings(c, config.tenantId, parsed.data, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => updateEmailSettings(c, tenantIdOf(req), parsed.data, user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -967,7 +1116,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/email/mailboxes', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const mailboxes = await withTenant(config.tenantId, (c) => listEmailMailboxes(c, config.tenantId));
+    const mailboxes = await withTenant(tenantIdOf(req), (c) => listEmailMailboxes(c, tenantIdOf(req)));
     return { mailboxes };
   });
 
@@ -977,7 +1126,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = emailMailboxSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const mailbox = await withTenant(config.tenantId, (c) => addEmailMailbox(c, config.tenantId, parsed.data, user.id, req.ip));
+      const mailbox = await withTenant(tenantIdOf(req), (c) => addEmailMailbox(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send({ mailbox });
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -993,7 +1142,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = emailMailboxUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const mailbox = await withTenant(config.tenantId, (c) => updateEmailMailbox(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      const mailbox = await withTenant(tenantIdOf(req), (c) => updateEmailMailbox(c, tenantIdOf(req), id, parsed.data, user.id, req.ip));
       return { mailbox };
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -1007,7 +1156,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteEmailMailbox(c, config.tenantId, id, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => deleteEmailMailbox(c, tenantIdOf(req), id, user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -1017,7 +1166,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/email/campaigns', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const campaigns = await withTenant(config.tenantId, (c) => listEmailCampaigns(c, config.tenantId));
+    const campaigns = await withTenant(tenantIdOf(req), (c) => listEmailCampaigns(c, tenantIdOf(req)));
     return { campaigns };
   });
 
@@ -1027,7 +1176,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = emailCampaignSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => createEmailCampaign(c, config.tenantId, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => createEmailCampaign(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -1041,7 +1190,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => cancelEmailCampaign(c, config.tenantId, id, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => cancelEmailCampaign(c, tenantIdOf(req), id, user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -1067,7 +1216,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!emailGate(req, reply)) return;
     const parsed = emailWorkerClaimSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    const result = await withTenant(config.tenantId, (c) => claimEmailJob(c, config.tenantId, parsed.data.worker_id || 'worker'));
+    const result = await withTenant(tenantIdOf(req), (c) => claimEmailJob(c, tenantIdOf(req), parsed.data.worker_id || 'worker'));
     return result;
   });
 
@@ -1078,7 +1227,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = emailWorkerCompleteSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => completeEmailJob(c, config.tenantId, id, parsed.data));
+      return await withTenant(tenantIdOf(req), (c) => completeEmailJob(c, tenantIdOf(req), id, parsed.data));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -1090,7 +1239,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = emailEventSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => recordEmailEvent(c, config.tenantId, parsed.data));
+      return await withTenant(tenantIdOf(req), (c) => recordEmailEvent(c, tenantIdOf(req), parsed.data));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -1119,7 +1268,7 @@ export async function buildApp(): Promise<FastifyInstance> {
 
   app.post('/api/email/unsubscribe/:token', async (req, reply) => {
     const { token } = req.params as { token: string };
-    const email = await withTenant(config.tenantId, (c) => unsubscribeByToken(c, config.tenantId, token));
+    const email = await withTenant(tenantIdOf(req), (c) => unsubscribeByToken(c, tenantIdOf(req), token));
     const wantsHtml = String(req.headers.accept ?? '').includes('text/html');
     if (wantsHtml) {
       return reply
@@ -1135,7 +1284,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/reports', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => getReports(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => getReports(c, tenantIdOf(req)));
   });
 
   // ---------- Phase 2: AI assistant, reply drafts, coach, call scoring ----------
@@ -1152,7 +1301,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = aiAssistantSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => assistantAsk(c, config.tenantId, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => assistantAsk(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return result;
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -1167,7 +1316,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = aiCoachSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await coachReply(pool, config.tenantId, parsed.data);
+      return await coachReply(pool, tenantIdOf(req), parsed.data);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1181,7 +1330,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = aiScoreSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await scoreCall(parsed.data, pool, config.tenantId, user.id, req.ip);
+      return await scoreCall(parsed.data, pool, tenantIdOf(req), user.id, req.ip);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1195,7 +1344,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = aiCaseSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await caseReview(pool, config.tenantId, parsed.data, user.id, req.ip);
+      return await caseReview(pool, tenantIdOf(req), parsed.data, user.id, req.ip);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -1206,7 +1355,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const user = await requireUser(req, reply);
     if (!user) return;
     try {
-      return await coachProgress(pool, config.tenantId, user.id);
+      return await coachProgress(pool, tenantIdOf(req), user.id);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1216,14 +1365,14 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/coach/certifications', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const certifications = await withTenant(config.tenantId, (c) => listCoachCertifications(c, config.tenantId, user.id));
+    const certifications = await withTenant(tenantIdOf(req), (c) => listCoachCertifications(c, tenantIdOf(req), user.id));
     return { certifications };
   });
 
   app.get('/api/coach/team', async (req, reply) => {
     const user = await requireAdmin(req, reply);
     if (!user) return;
-    return await withTenant(config.tenantId, (c) => coachTeam(c, config.tenantId));
+    return await withTenant(tenantIdOf(req), (c) => coachTeam(c, tenantIdOf(req)));
   });
 
   app.get('/api/coach/team/:userId', async (req, reply) => {
@@ -1232,7 +1381,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { userId } = req.params as { userId: string };
     if (!UUID_RE.test(userId)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => coachTeamMember(c, config.tenantId, userId));
+      return await withTenant(tenantIdOf(req), (c) => coachTeamMember(c, tenantIdOf(req), userId));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1246,8 +1395,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const q = req.query as { all?: string };
     const wantAll = q.all === '1' || q.all === 'true';
     if (wantAll && !isAdminRole(user.role)) return reply.code(403).send({ error: 'forbidden' });
-    const tasks = await withTenant(config.tenantId, (c) =>
-      listCoachTasks(c, config.tenantId, wantAll ? {} : { assignedTo: user.id }),
+    const tasks = await withTenant(tenantIdOf(req), (c) =>
+      listCoachTasks(c, tenantIdOf(req), wantAll ? {} : { assignedTo: user.id }),
     );
     return tasks;
   });
@@ -1258,7 +1407,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = coachTaskCreateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const task = await withTenant(config.tenantId, (c) => createCoachTask(c, config.tenantId, user.id, parsed.data, req.ip));
+      const task = await withTenant(tenantIdOf(req), (c) => createCoachTask(c, tenantIdOf(req), user.id, parsed.data, req.ip));
       return reply.code(201).send({ task });
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1274,8 +1423,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = coachTaskUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const task = await withTenant(config.tenantId, (c) =>
-        updateCoachTask(c, config.tenantId, { id: user.id, role: user.role }, id, parsed.data, req.ip),
+      const task = await withTenant(tenantIdOf(req), (c) =>
+        updateCoachTask(c, tenantIdOf(req), { id: user.id, role: user.role }, id, parsed.data, req.ip),
       );
       return { task };
     } catch (e) {
@@ -1290,7 +1439,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteCoachTask(c, config.tenantId, user.id, id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => deleteCoachTask(c, tenantIdOf(req), user.id, id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1300,13 +1449,13 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/coach/scorecards', async (req, reply) => {
     const user = await requireAdmin(req, reply);
     if (!user) return;
-    return await withTenant(config.tenantId, (c) => coachScorecards(c, config.tenantId));
+    return await withTenant(tenantIdOf(req), (c) => coachScorecards(c, tenantIdOf(req)));
   });
 
   app.get('/api/coach/gate', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return await withTenant(config.tenantId, (c) => coachGateStatus(c, config.tenantId, user.id, user.role));
+    return await withTenant(tenantIdOf(req), (c) => coachGateStatus(c, tenantIdOf(req), user.id, user.role));
   });
 
   app.put('/api/coach/gate', async (req, reply) => {
@@ -1314,7 +1463,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = coachGateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
-    const settings = await withTenant(config.tenantId, (c) => setCoachGate(c, config.tenantId, user.id, parsed.data, req.ip));
+    const settings = await withTenant(tenantIdOf(req), (c) => setCoachGate(c, tenantIdOf(req), user.id, parsed.data, req.ip));
     return { settings };
   });
 
@@ -1326,7 +1475,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessCoachSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const brief = await withTenant(config.tenantId, (c) => businessCoachBrief(c, config.tenantId, user.id, parsed.data, req.ip));
+      const brief = await withTenant(tenantIdOf(req), (c) => businessCoachBrief(c, tenantIdOf(req), user.id, parsed.data, req.ip));
       return { brief };
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1342,7 +1491,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = coachScenarioGenSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => coachGenerateScenario(parsed.data, c, config.tenantId, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => coachGenerateScenario(parsed.data, c, tenantIdOf(req), user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1352,7 +1501,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/coach/scenarios', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const scenarios = await withTenant(config.tenantId, (c) => listCoachScenarios(c, config.tenantId, user.id));
+    const scenarios = await withTenant(tenantIdOf(req), (c) => listCoachScenarios(c, tenantIdOf(req), user.id));
     return { scenarios };
   });
 
@@ -1362,7 +1511,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = coachScenarioSaveSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const scenario = await withTenant(config.tenantId, (c) => saveCoachScenario(c, config.tenantId, user.id, parsed.data, req.ip));
+      const scenario = await withTenant(tenantIdOf(req), (c) => saveCoachScenario(c, tenantIdOf(req), user.id, parsed.data, req.ip));
       return reply.code(201).send({ scenario });
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1376,7 +1525,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteCoachScenario(c, config.tenantId, user.id, id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => deleteCoachScenario(c, tenantIdOf(req), user.id, id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1400,7 +1549,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/coach/plan', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const plan = await withTenant(config.tenantId, (c) => latestCoachPlan(c, config.tenantId, user.id));
+    const plan = await withTenant(tenantIdOf(req), (c) => latestCoachPlan(c, tenantIdOf(req), user.id));
     return { plan };
   });
 
@@ -1410,7 +1559,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const session = await withTenant(config.tenantId, (c) => coachSessionDetail(c, config.tenantId, user.id, id));
+      const session = await withTenant(tenantIdOf(req), (c) => coachSessionDetail(c, tenantIdOf(req), user.id, id));
       return { session };
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1425,7 +1574,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = coachPlanSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => coachPlan(c, config.tenantId, user.id, parsed.data, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => coachPlan(c, tenantIdOf(req), user.id, parsed.data, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1441,7 +1590,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = inboxSuggestSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => suggestReply(c, config.tenantId, id, parsed.data.model ?? null));
+      const result = await withTenant(tenantIdOf(req), (c) => suggestReply(c, tenantIdOf(req), id, parsed.data.model ?? null));
       return result;
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -1453,7 +1602,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/kb/documents', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => listDocuments(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => listDocuments(c, tenantIdOf(req)));
   });
 
   app.post('/api/kb/documents', async (req, reply) => {
@@ -1462,7 +1611,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = kbDocumentSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const doc = await withTenant(config.tenantId, (c) => addDocument(c, config.tenantId, parsed.data, user.id, req.ip));
+      const doc = await withTenant(tenantIdOf(req), (c) => addDocument(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send({ document: doc });
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -1476,7 +1625,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteDocument(c, config.tenantId, id, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => deleteDocument(c, tenantIdOf(req), id, user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -1490,7 +1639,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = aiStudySchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await studyAnswer(pool, config.tenantId, parsed.data, user.id, req.ip);
+      return await studyAnswer(pool, tenantIdOf(req), parsed.data, user.id, req.ip);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -1504,7 +1653,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = aiLiveSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await liveSuggest(pool, config.tenantId, parsed.data, user.id, req.ip);
+      return await liveSuggest(pool, tenantIdOf(req), parsed.data, user.id, req.ip);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -1515,13 +1664,13 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/media/status', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => mediaStatus(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => mediaStatus(c, tenantIdOf(req)));
   });
 
   app.get('/api/media/voices', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const voices = await withTenant(config.tenantId, (c) => listVoices(c, config.tenantId));
+    const voices = await withTenant(tenantIdOf(req), (c) => listVoices(c, tenantIdOf(req)));
     return { voices };
   });
 
@@ -1531,7 +1680,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = mediaVoiceCloneSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => createVoiceClone(c, config.tenantId, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => createVoiceClone(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1545,7 +1694,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = mediaVoiceImportSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => importVoice(c, config.tenantId, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => importVoice(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1556,7 +1705,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/media/catalog', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => getMediaCatalog(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => getMediaCatalog(c, tenantIdOf(req)));
   });
 
   app.post('/api/media/avatars/photo', { bodyLimit: 12 * 1024 * 1024 }, async (req, reply) => {
@@ -1565,7 +1714,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = mediaPhotoAvatarSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => createPhotoAvatar(c, config.tenantId, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => createPhotoAvatar(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1589,7 +1738,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/media/projects', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const projects = await withTenant(config.tenantId, (c) => listProjects(c, config.tenantId));
+    const projects = await withTenant(tenantIdOf(req), (c) => listProjects(c, tenantIdOf(req)));
     return { projects };
   });
 
@@ -1599,7 +1748,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = mediaProjectSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => createProject(c, config.tenantId, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => createProject(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1615,7 +1764,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = mediaProjectUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => updateProject(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => updateProject(c, tenantIdOf(req), id, parsed.data, user.id, req.ip));
       return result;
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1629,7 +1778,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteProject(c, config.tenantId, id, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => deleteProject(c, tenantIdOf(req), id, user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1639,7 +1788,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/media/jobs', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const jobs = await withTenant(config.tenantId, (c) => listJobs(c, config.tenantId));
+    const jobs = await withTenant(tenantIdOf(req), (c) => listJobs(c, tenantIdOf(req)));
     return { jobs };
   });
 
@@ -1649,7 +1798,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = mediaSpeechSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => createSpeechJob(c, config.tenantId, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => createSpeechJob(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1663,7 +1812,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => getJob(c, config.tenantId, id));
+      return await withTenant(tenantIdOf(req), (c) => getJob(c, tenantIdOf(req), id));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -1676,7 +1825,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = mediaAvatarSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => createAvatarVideoJob(c, config.tenantId, parsed.data, user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => createAvatarVideoJob(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -1690,7 +1839,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const media = await withTenant(config.tenantId, (c) => getJobAudio(c, config.tenantId, id));
+      const media = await withTenant(tenantIdOf(req), (c) => getJobAudio(c, tenantIdOf(req), id));
       reply.header('Content-Type', media.mime);
       reply.header('Content-Disposition', `inline; filename="aqtively-${id}.media"`);
       reply.header('Cache-Control', 'private, no-store');
@@ -1746,8 +1895,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const user = await requireUser(req, reply);
     if (!user) return;
     const q = req.query as { tab?: string; q?: string; sort?: string; language?: string; business?: string };
-    const rows = await withTenant(config.tenantId, (c) =>
-      listLeads(c, { tab: q.tab, q: q.q, sort: q.sort, language: q.language, business: q.business }, config.tenantId),
+    const rows = await withTenant(tenantIdOf(req), (c) =>
+      listLeads(c, { tab: q.tab, q: q.q, sort: q.sort, language: q.language, business: q.business }, tenantIdOf(req)),
     );
     return { leads: rows };
   });
@@ -1756,7 +1905,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/bookings', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const rows = await withTenant(config.tenantId, (c) => listBookings(c, config.tenantId));
+    const rows = await withTenant(tenantIdOf(req), (c) => listBookings(c, tenantIdOf(req)));
     return { bookings: rows };
   });
 
@@ -1764,10 +1913,10 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/appointments/alerts', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, async (c) => {
-      await processDueAppointmentAlerts(c, config.tenantId);
-      const popups = await listAppointmentAlertPopups(c, config.tenantId);
-      const recent = await listRecentAppointmentAlerts(c, config.tenantId);
+    return withTenant(tenantIdOf(req), async (c) => {
+      await processDueAppointmentAlerts(c, tenantIdOf(req));
+      const popups = await listAppointmentAlertPopups(c, tenantIdOf(req));
+      const recent = await listRecentAppointmentAlerts(c, tenantIdOf(req));
       return { popups, recent };
     });
   });
@@ -1777,7 +1926,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
-    const ok = await withTenant(config.tenantId, (c) => acknowledgeAppointmentAlert(c, config.tenantId, id));
+    const ok = await withTenant(tenantIdOf(req), (c) => acknowledgeAppointmentAlert(c, tenantIdOf(req), id));
     if (!ok) return reply.code(404).send({ error: 'not_found' });
     return { ok: true };
   });
@@ -1785,14 +1934,14 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/appointments/missed', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const missed = await withTenant(config.tenantId, async (c) => {
+    const missed = await withTenant(tenantIdOf(req), async (c) => {
       try {
-        await syncJdiMissedTriggers(c, config.tenantId);
-        await processDueJdiSends(c, config.tenantId);
+        await syncJdiMissedTriggers(c, tenantIdOf(req));
+        await processDueJdiSends(c, tenantIdOf(req));
       } catch {
         // JDI automation is best effort; missed appointments list must still load.
       }
-      return listMissedAppointments(c, config.tenantId);
+      return listMissedAppointments(c, tenantIdOf(req));
     });
     return { missed };
   });
@@ -1807,8 +1956,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime()) || fromDate >= toDate) {
       return reply.code(422).send({ error: 'validation_error' });
     }
-    const events = await withTenant(config.tenantId, (c) =>
-      listCalendarEvents(c, config.tenantId, fromDate.toISOString(), toDate.toISOString()),
+    const events = await withTenant(tenantIdOf(req), (c) =>
+      listCalendarEvents(c, tenantIdOf(req), fromDate.toISOString(), toDate.toISOString()),
     );
     return { events };
   });
@@ -1819,9 +1968,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = calendarEventCreateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const event = await withTenant(config.tenantId, async (c) => {
-        const created = await createLeadEvent(c, config.tenantId, parsed.data, user.id, req.ip);
-        await processDueAppointmentAlerts(c, config.tenantId);
+      const event = await withTenant(tenantIdOf(req), async (c) => {
+        const created = await createLeadEvent(c, tenantIdOf(req), parsed.data, user.id, req.ip);
+        await processDueAppointmentAlerts(c, tenantIdOf(req));
         return created;
       });
       return reply.code(201).send({ event });
@@ -1839,9 +1988,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = calendarEventUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const event = await withTenant(config.tenantId, async (c) => {
-        const updated = await updateLeadEvent(c, config.tenantId, id, parsed.data, user.id, req.ip);
-        await processDueAppointmentAlerts(c, config.tenantId);
+      const event = await withTenant(tenantIdOf(req), async (c) => {
+        const updated = await updateLeadEvent(c, tenantIdOf(req), id, parsed.data, user.id, req.ip);
+        await processDueAppointmentAlerts(c, tenantIdOf(req));
         return updated;
       });
       return { event };
@@ -1857,7 +2006,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteLeadEvent(c, config.tenantId, id, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => deleteLeadEvent(c, tenantIdOf(req), id, user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -1868,7 +2017,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/settings/branding', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const branding = await withTenant(config.tenantId, (c) => getBranding(c, config.tenantId));
+    const branding = await withTenant(tenantIdOf(req), (c) => getBranding(c, tenantIdOf(req)));
     return { branding };
   });
 
@@ -1882,8 +2031,8 @@ export async function buildApp(): Promise<FastifyInstance> {
         issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
       });
     }
-    const branding = await withTenant(config.tenantId, (c) =>
-      updateBranding(c, config.tenantId, parsed.data, user.id, req.ip),
+    const branding = await withTenant(tenantIdOf(req), (c) =>
+      updateBranding(c, tenantIdOf(req), parsed.data, user.id, req.ip),
     );
     return { branding };
   });
@@ -1912,8 +2061,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
     const { source_key, ...leadData } = parsed.data;
     try {
-      const result = await withTenant(config.tenantId, (c) =>
-        createLead(c, config.tenantId, leadData, {
+      const result = await withTenant(tenantIdOf(req), (c) =>
+        createLead(c, tenantIdOf(req), leadData, {
           sourceKey: source_key?.trim() || 'manual',
           assignedUserId: user.id,
           actorType: 'user',
@@ -1944,8 +2093,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!parsed.success) {
       return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     }
-    const sourceRows = await withTenant(config.tenantId, (c) =>
-      c.query('select source_key from lead_sources where tenant_id = $1', [config.tenantId]),
+    const sourceRows = await withTenant(tenantIdOf(req), (c) =>
+      c.query('select source_key from lead_sources where tenant_id = $1', [tenantIdOf(req)]),
     );
     const validSources = new Set(sourceRows.rows.map((r) => String(r.source_key)));
     const requested = parsed.data.source_key;
@@ -1961,8 +2110,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const results: ImportRowOutcome[] = [];
     for (let i = 0; i < prepared.rows.length; i += IMPORT_BATCH_SIZE) {
       const batch = prepared.rows.slice(i, i + IMPORT_BATCH_SIZE);
-      const batchResults = await withTenant(config.tenantId, (c) =>
-        runLeadImportBatch(c, config.tenantId, batch, { userId: user.id, ip: req.ip }),
+      const batchResults = await withTenant(tenantIdOf(req), (c) =>
+        runLeadImportBatch(c, tenantIdOf(req), batch, { userId: user.id, ip: req.ip }),
       );
       results.push(...batchResults);
     }
@@ -1977,12 +2126,12 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
-    const detail = await withTenant(config.tenantId, (c) => getLeadDetail(c, id, config.tenantId));
+    const detail = await withTenant(tenantIdOf(req), (c) => getLeadDetail(c, id, tenantIdOf(req)));
     if (!detail) return reply.code(404).send({ error: 'not_found' });
     const lead = (detail as { lead?: { product_interest?: string | null } }).lead;
     const certificate_gate = lead
-      ? await withTenant(config.tenantId, (c) =>
-          coachGateForLead(c, config.tenantId, user.id, user.role, lead.product_interest ?? null),
+      ? await withTenant(tenantIdOf(req), (c) =>
+          coachGateForLead(c, tenantIdOf(req), user.id, user.role, lead.product_interest ?? null),
         )
       : { applies: false, missing: [] };
     return { ...(detail as Record<string, unknown>), certificate_gate };
@@ -1997,11 +2146,11 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = leadUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await withTenant(config.tenantId, async (c) => {
+      return await withTenant(tenantIdOf(req), async (c) => {
         if (parsed.data.status) {
-          await assertCertificateGate(c, config.tenantId, { id: user.id, role: user.role }, id, parsed.data.status);
+          await assertCertificateGate(c, tenantIdOf(req), { id: user.id, role: user.role }, id, parsed.data.status);
         }
-        return updateLead(c, config.tenantId, id, parsed.data, user.id, req.ip);
+        return updateLead(c, tenantIdOf(req), id, parsed.data, user.id, req.ip);
       });
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
@@ -2018,9 +2167,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = referralCreateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const referral = await withTenant(config.tenantId, (c) =>
+      const referral = await withTenant(tenantIdOf(req), (c) =>
         createReferral(
-          c, config.tenantId, id, parsed.data, user.id, req.ip,
+          c, tenantIdOf(req), id, parsed.data, user.id, req.ip,
           typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
         ),
       );
@@ -2035,7 +2184,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/carriers', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const carriers = await withTenant(config.tenantId, (c) => listCarriers(c, config.tenantId));
+    const carriers = await withTenant(tenantIdOf(req), (c) => listCarriers(c, tenantIdOf(req)));
     return { carriers };
   });
 
@@ -2045,8 +2194,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = carrierSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const carrier = await withTenant(config.tenantId, (c) =>
-        createCarrier(c, config.tenantId, parsed.data, user.id, req.ip),
+      const carrier = await withTenant(tenantIdOf(req), (c) =>
+        createCarrier(c, tenantIdOf(req), parsed.data, user.id, req.ip),
       );
       return reply.code(201).send({ carrier });
     } catch (e) {
@@ -2063,8 +2212,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = carrierSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const carrier = await withTenant(config.tenantId, (c) =>
-        updateCarrier(c, config.tenantId, id, parsed.data, user.id, req.ip),
+      const carrier = await withTenant(tenantIdOf(req), (c) =>
+        updateCarrier(c, tenantIdOf(req), id, parsed.data, user.id, req.ip),
       );
       return { carrier };
     } catch (e) {
@@ -2079,7 +2228,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteCarrier(c, config.tenantId, id, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => deleteCarrier(c, tenantIdOf(req), id, user.id, req.ip));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -2101,7 +2250,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = qualifyAnswersSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) => matchForTenant(c, config.tenantId, parsed.data));
+      const result = await withTenant(tenantIdOf(req), (c) => matchForTenant(c, tenantIdOf(req), parsed.data));
       return { result };
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -2118,9 +2267,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = qualifyAnswersSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const saved = await withTenant(config.tenantId, async (c) => {
-        const result = await matchForTenant(c, config.tenantId, parsed.data);
-        return saveQualification(c, config.tenantId, id, parsed.data, result, user.id, req.ip);
+      const saved = await withTenant(tenantIdOf(req), async (c) => {
+        const result = await matchForTenant(c, tenantIdOf(req), parsed.data);
+        return saveQualification(c, tenantIdOf(req), id, parsed.data, result, user.id, req.ip);
       });
       return { qualification: saved };
     } catch (e) {
@@ -2138,8 +2287,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = chosenCarrierSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) =>
-        setChosenCarrier(c, config.tenantId, id, parsed.data.carrier_id, user.id, req.ip),
+      const result = await withTenant(tenantIdOf(req), (c) =>
+        setChosenCarrier(c, tenantIdOf(req), id, parsed.data.carrier_id, user.id, req.ip),
       );
       return result;
     } catch (e) {
@@ -2157,7 +2306,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/businesses', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const businesses = await withTenant(config.tenantId, (c) => listBusinesses(c, config.tenantId));
+    const businesses = await withTenant(tenantIdOf(req), (c) => listBusinesses(c, tenantIdOf(req)));
     return { businesses };
   });
 
@@ -2167,7 +2316,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, (c) => createBusiness(c, config.tenantId, parsed.data, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => createBusiness(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send({ business });
     } catch (e) {
       return businessFail(reply, e);
@@ -2180,7 +2329,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const business = await withTenant(config.tenantId, (c) => getBusinessDetail(c, config.tenantId, id));
+      const business = await withTenant(tenantIdOf(req), (c) => getBusinessDetail(c, tenantIdOf(req), id));
       return { business };
     } catch (e) {
       return businessFail(reply, e);
@@ -2195,7 +2344,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, (c) => updateBusiness(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => updateBusiness(c, tenantIdOf(req), id, parsed.data, user.id, req.ip));
       return { business };
     } catch (e) {
       return businessFail(reply, e);
@@ -2208,7 +2357,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteBusiness(c, config.tenantId, id, user.id, req.ip));
+      return await withTenant(tenantIdOf(req), (c) => deleteBusiness(c, tenantIdOf(req), id, user.id, req.ip));
     } catch (e) {
       return businessFail(reply, e);
     }
@@ -2222,7 +2371,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessPersonSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, (c) => addBusinessPerson(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => addBusinessPerson(c, tenantIdOf(req), id, parsed.data, user.id, req.ip));
       return reply.code(201).send({ business });
     } catch (e) {
       return businessFail(reply, e);
@@ -2237,7 +2386,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessPersonSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, (c) => updateBusinessPerson(c, config.tenantId, id, personRowId, parsed.data, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => updateBusinessPerson(c, tenantIdOf(req), id, personRowId, parsed.data, user.id, req.ip));
       return { business };
     } catch (e) {
       return businessFail(reply, e);
@@ -2250,7 +2399,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id, personRowId } = req.params as { id: string; personRowId: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const business = await withTenant(config.tenantId, (c) => deleteBusinessPerson(c, config.tenantId, id, personRowId, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => deleteBusinessPerson(c, tenantIdOf(req), id, personRowId, user.id, req.ip));
       return { business };
     } catch (e) {
       return businessFail(reply, e);
@@ -2265,7 +2414,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessAdvisorSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, (c) => addBusinessAdvisor(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => addBusinessAdvisor(c, tenantIdOf(req), id, parsed.data, user.id, req.ip));
       return reply.code(201).send({ business });
     } catch (e) {
       return businessFail(reply, e);
@@ -2280,7 +2429,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessAdvisorSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, (c) => updateBusinessAdvisor(c, config.tenantId, id, advisorId, parsed.data, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => updateBusinessAdvisor(c, tenantIdOf(req), id, advisorId, parsed.data, user.id, req.ip));
       return { business };
     } catch (e) {
       return businessFail(reply, e);
@@ -2293,7 +2442,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id, advisorId } = req.params as { id: string; advisorId: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const business = await withTenant(config.tenantId, (c) => deleteBusinessAdvisor(c, config.tenantId, id, advisorId, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => deleteBusinessAdvisor(c, tenantIdOf(req), id, advisorId, user.id, req.ip));
       return { business };
     } catch (e) {
       return businessFail(reply, e);
@@ -2308,7 +2457,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessCoverageSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, (c) => addBusinessCoverage(c, config.tenantId, id, parsed.data, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => addBusinessCoverage(c, tenantIdOf(req), id, parsed.data, user.id, req.ip));
       return reply.code(201).send({ business });
     } catch (e) {
       return businessFail(reply, e);
@@ -2323,7 +2472,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessCoverageSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, (c) => updateBusinessCoverage(c, config.tenantId, id, coverageId, parsed.data, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => updateBusinessCoverage(c, tenantIdOf(req), id, coverageId, parsed.data, user.id, req.ip));
       return { business };
     } catch (e) {
       return businessFail(reply, e);
@@ -2336,7 +2485,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id, coverageId } = req.params as { id: string; coverageId: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const business = await withTenant(config.tenantId, (c) => deleteBusinessCoverage(c, config.tenantId, id, coverageId, user.id, req.ip));
+      const business = await withTenant(tenantIdOf(req), (c) => deleteBusinessCoverage(c, tenantIdOf(req), id, coverageId, user.id, req.ip));
       return { business };
     } catch (e) {
       return businessFail(reply, e);
@@ -2352,9 +2501,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = assessmentSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, async (c) => {
-        await saveAssessment(c, config.tenantId, id, parsed.data, { userId: user.id, ip: req.ip, source: 'crm' });
-        return getBusinessDetail(c, config.tenantId, id);
+      const business = await withTenant(tenantIdOf(req), async (c) => {
+        await saveAssessment(c, tenantIdOf(req), id, parsed.data, { userId: user.id, ip: req.ip, source: 'crm' });
+        return getBusinessDetail(c, tenantIdOf(req), id);
       });
       return { business };
     } catch (e) {
@@ -2371,9 +2520,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessMatchSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, async (c) => {
-        await saveBusinessMatch(c, config.tenantId, id, parsed.data, user.id, req.ip);
-        return getBusinessDetail(c, config.tenantId, id);
+      const business = await withTenant(tenantIdOf(req), async (c) => {
+        await saveBusinessMatch(c, tenantIdOf(req), id, parsed.data, user.id, req.ip);
+        return getBusinessDetail(c, tenantIdOf(req), id);
       });
       return reply.code(201).send({ business });
     } catch (e) {
@@ -2387,9 +2536,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id, matchId } = req.params as { id: string; matchId: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const business = await withTenant(config.tenantId, async (c) => {
-        await deleteBusinessMatch(c, config.tenantId, id, matchId, user.id, req.ip);
-        return getBusinessDetail(c, config.tenantId, id);
+      const business = await withTenant(tenantIdOf(req), async (c) => {
+        await deleteBusinessMatch(c, tenantIdOf(req), id, matchId, user.id, req.ip);
+        return getBusinessDetail(c, tenantIdOf(req), id);
       });
       return { business };
     } catch (e) {
@@ -2405,9 +2554,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessMatchCarrierSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, async (c) => {
-        await chooseBusinessMatchCarrier(c, config.tenantId, id, matchId, parsed.data.carrier_id, user.id, req.ip);
-        return getBusinessDetail(c, config.tenantId, id);
+      const business = await withTenant(tenantIdOf(req), async (c) => {
+        await chooseBusinessMatchCarrier(c, tenantIdOf(req), id, matchId, parsed.data.carrier_id, user.id, req.ip);
+        return getBusinessDetail(c, tenantIdOf(req), id);
       });
       return { business };
     } catch (e) {
@@ -2423,9 +2572,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessMatchRequirementCreateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, async (c) => {
-        await addBusinessMatchRequirement(c, config.tenantId, id, matchId, parsed.data, user.id, req.ip);
-        return getBusinessDetail(c, config.tenantId, id);
+      const business = await withTenant(tenantIdOf(req), async (c) => {
+        await addBusinessMatchRequirement(c, tenantIdOf(req), id, matchId, parsed.data, user.id, req.ip);
+        return getBusinessDetail(c, tenantIdOf(req), id);
       });
       return reply.code(201).send({ business });
     } catch (e) {
@@ -2441,9 +2590,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessMatchRequirementUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, async (c) => {
-        await updateBusinessMatchRequirement(c, config.tenantId, id, matchId, requirementId, parsed.data, user.id, req.ip);
-        return getBusinessDetail(c, config.tenantId, id);
+      const business = await withTenant(tenantIdOf(req), async (c) => {
+        await updateBusinessMatchRequirement(c, tenantIdOf(req), id, matchId, requirementId, parsed.data, user.id, req.ip);
+        return getBusinessDetail(c, tenantIdOf(req), id);
       });
       return { business };
     } catch (e) {
@@ -2458,7 +2607,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const caseFile = await withTenant(config.tenantId, (c) => getBusinessCaseFile(c, config.tenantId, id));
+      const caseFile = await withTenant(tenantIdOf(req), (c) => getBusinessCaseFile(c, tenantIdOf(req), id));
       return { case_file: caseFile };
     } catch (e) {
       return businessFail(reply, e);
@@ -2473,9 +2622,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = businessDocumentSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const business = await withTenant(config.tenantId, async (c) => {
-        await addBusinessDocument(c, config.tenantId, id, parsed.data, user.id, req.ip);
-        return getBusinessDetail(c, config.tenantId, id);
+      const business = await withTenant(tenantIdOf(req), async (c) => {
+        await addBusinessDocument(c, tenantIdOf(req), id, parsed.data, user.id, req.ip);
+        return getBusinessDetail(c, tenantIdOf(req), id);
       });
       return reply.code(201).send({ business });
     } catch (e) {
@@ -2489,7 +2638,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id, docId } = req.params as { id: string; docId: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const document = await withTenant(config.tenantId, (c) => getBusinessDocumentData(c, config.tenantId, id, docId, user.id, req.ip));
+      const document = await withTenant(tenantIdOf(req), (c) => getBusinessDocumentData(c, tenantIdOf(req), id, docId, user.id, req.ip));
       return { document };
     } catch (e) {
       return businessFail(reply, e);
@@ -2502,9 +2651,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id, docId } = req.params as { id: string; docId: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const business = await withTenant(config.tenantId, async (c) => {
-        await deleteBusinessDocument(c, config.tenantId, id, docId, user.id, req.ip);
-        return getBusinessDetail(c, config.tenantId, id);
+      const business = await withTenant(tenantIdOf(req), async (c) => {
+        await deleteBusinessDocument(c, tenantIdOf(req), id, docId, user.id, req.ip);
+        return getBusinessDetail(c, tenantIdOf(req), id);
       });
       return { business };
     } catch (e) {
@@ -2518,7 +2667,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const brief = await withTenant(config.tenantId, (c) => latestBusinessBrief(c, config.tenantId, id));
+      const brief = await withTenant(tenantIdOf(req), (c) => latestBusinessBrief(c, tenantIdOf(req), id));
       return { brief };
     } catch (e) {
       return businessFail(reply, e);
@@ -2529,7 +2678,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/scripts', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const scripts = await withTenant(config.tenantId, (c) => listScripts(c, config.tenantId));
+    const scripts = await withTenant(tenantIdOf(req), (c) => listScripts(c, tenantIdOf(req)));
     return { scripts };
   });
 
@@ -2539,8 +2688,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = scriptCreateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const script = await withTenant(config.tenantId, (c) =>
-        createScript(c, config.tenantId, parsed.data, user.id, req.ip),
+      const script = await withTenant(tenantIdOf(req), (c) =>
+        createScript(c, tenantIdOf(req), parsed.data, user.id, req.ip),
       );
       return reply.code(201).send({ script });
     } catch (e) {
@@ -2557,8 +2706,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = scriptRenameSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const script = await withTenant(config.tenantId, (c) =>
-        renameScript(c, config.tenantId, id, parsed.data, user.id, req.ip),
+      const script = await withTenant(tenantIdOf(req), (c) =>
+        renameScript(c, tenantIdOf(req), id, parsed.data, user.id, req.ip),
       );
       return { script };
     } catch (e) {
@@ -2573,8 +2722,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) =>
-        deleteScript(c, config.tenantId, id, user.id, req.ip),
+      return await withTenant(tenantIdOf(req), (c) =>
+        deleteScript(c, tenantIdOf(req), id, user.id, req.ip),
       );
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -2591,8 +2740,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = leadScriptsSetSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const scripts = await withTenant(config.tenantId, (c) =>
-        setLeadScripts(c, config.tenantId, id, parsed.data.script_ids, user.id, req.ip),
+      const scripts = await withTenant(tenantIdOf(req), (c) =>
+        setLeadScripts(c, tenantIdOf(req), id, parsed.data.script_ids, user.id, req.ip),
       );
       return { scripts };
     } catch (e) {
@@ -2605,7 +2754,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/dial/settings', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return await withTenant(config.tenantId, (c) => getDialSettings(c, config.tenantId, user.id));
+    return await withTenant(tenantIdOf(req), (c) => getDialSettings(c, tenantIdOf(req), user.id));
   });
 
   app.put('/api/dial/settings', async (req, reply) => {
@@ -2614,8 +2763,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = dialPhoneSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) =>
-        setDialPhone(c, config.tenantId, user.id, parsed.data.phone, req.ip),
+      return await withTenant(tenantIdOf(req), (c) =>
+        setDialPhone(c, tenantIdOf(req), user.id, parsed.data.phone, req.ip),
       );
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
@@ -2629,8 +2778,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = dialCallSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      const call = await withTenant(config.tenantId, (c) =>
-        startBridgeCall(c, config.tenantId, user.id, parsed.data.lead_id, req.ip),
+      const call = await withTenant(tenantIdOf(req), (c) =>
+        startBridgeCall(c, tenantIdOf(req), user.id, parsed.data.lead_id, req.ip),
       );
       return call;
     } catch (e) {
@@ -2657,7 +2806,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!canDeleteOneLead(user)) return reply.code(403).send({ error: 'forbidden' });
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
-    const result = await withTenant(config.tenantId, (c) => softDeleteLeads(c, config.tenantId, [id], user.id, req.ip));
+    const result = await withTenant(tenantIdOf(req), (c) => softDeleteLeads(c, tenantIdOf(req), [id], user.id, req.ip));
     if (result.deleted.length === 0) return reply.code(404).send({ error: 'not_found' });
     return { deleted: result.deleted, not_found: result.not_found };
   });
@@ -2667,8 +2816,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = leadIdsSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    const result = await withTenant(config.tenantId, (c) =>
-      softDeleteLeads(c, config.tenantId, parsed.data.lead_ids, user.id, req.ip),
+    const result = await withTenant(tenantIdOf(req), (c) =>
+      softDeleteLeads(c, tenantIdOf(req), parsed.data.lead_ids, user.id, req.ip),
     );
     return result;
   });
@@ -2679,8 +2828,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = leadLanguageBulkSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    const result = await withTenant(config.tenantId, (c) =>
-      bulkUpdateLeadLanguage(c, config.tenantId, parsed.data.lead_ids, parsed.data.language, user.id, req.ip),
+    const result = await withTenant(tenantIdOf(req), (c) =>
+      bulkUpdateLeadLanguage(c, tenantIdOf(req), parsed.data.lead_ids, parsed.data.language, user.id, req.ip),
     );
     return result;
   });
@@ -2689,15 +2838,15 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/jdi/status', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    await withTenant(config.tenantId, async (c) => {
+    await withTenant(tenantIdOf(req), async (c) => {
       try {
-        await syncJdiMissedTriggers(c, config.tenantId);
-        await processDueJdiSends(c, config.tenantId);
+        await syncJdiMissedTriggers(c, tenantIdOf(req));
+        await processDueJdiSends(c, tenantIdOf(req));
       } catch {
         // Status must load even if the timer work fails.
       }
     });
-    return withTenant(config.tenantId, (c) => getJdiStatus(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => getJdiStatus(c, tenantIdOf(req)));
   });
 
   app.patch('/api/jdi/settings', async (req, reply) => {
@@ -2705,7 +2854,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = jdiSettingsSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', details: parsed.error.flatten() });
-    return withTenant(config.tenantId, (c) => updateJdiSettings(c, config.tenantId, parsed.data, req.ip));
+    return withTenant(tenantIdOf(req), (c) => updateJdiSettings(c, tenantIdOf(req), parsed.data, req.ip));
   });
 
   app.post('/api/jdi/audio/upload', { bodyLimit: 14 * 1024 * 1024 }, async (req, reply) => {
@@ -2713,7 +2862,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = jdiAudioUploadSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    return withTenant(config.tenantId, (c) => uploadJdiAudio(c, config.tenantId, parsed.data));
+    return withTenant(tenantIdOf(req), (c) => uploadJdiAudio(c, tenantIdOf(req), parsed.data));
   });
 
   app.post('/api/jdi/audio/tts', async (req, reply) => {
@@ -2721,7 +2870,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = jdiTtsSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    return withTenant(config.tenantId, (c) => generateJdiTts(c, config.tenantId, parsed.data));
+    return withTenant(tenantIdOf(req), (c) => generateJdiTts(c, tenantIdOf(req), parsed.data));
   });
 
   app.post('/api/jdi/send', async (req, reply) => {
@@ -2729,12 +2878,12 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = jdiSendSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    const result = await withTenant(config.tenantId, async (c) => {
-      const out = await createJdiSends(c, config.tenantId, parsed.data.lead_ids, {
+    const result = await withTenant(tenantIdOf(req), async (c) => {
+      const out = await createJdiSends(c, tenantIdOf(req), parsed.data.lead_ids, {
         trigger: 'manual', scheduled_at: parsed.data.scheduled_at ?? null, channel: parsed.data.channel,
       }, user.id, req.ip);
       try {
-        await processDueJdiSends(c, config.tenantId);
+        await processDueJdiSends(c, tenantIdOf(req));
       } catch {
         // Scheduled send stays in the queue if immediate processing fails.
       }
@@ -2748,14 +2897,14 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = jdiSendActionSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    return withTenant(config.tenantId, (c) => actOnJdiSend(c, config.tenantId, String((req.params as { id: string }).id), parsed.data.action));
+    return withTenant(tenantIdOf(req), (c) => actOnJdiSend(c, tenantIdOf(req), String((req.params as { id: string }).id), parsed.data.action));
   });
 
   // ---------- Phase 8: texts (SMS) and voice drops ----------
   app.get('/api/messages/status', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => getMessageStatus(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => getMessageStatus(c, tenantIdOf(req)));
   });
 
   app.post('/api/messages/campaigns', async (req, reply) => {
@@ -2764,8 +2913,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = messageCampaignSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      const result = await withTenant(config.tenantId, (c) =>
-        createMessageCampaign(c, config.tenantId, parsed.data, user.id, req.ip),
+      const result = await withTenant(tenantIdOf(req), (c) =>
+        createMessageCampaign(c, tenantIdOf(req), parsed.data, user.id, req.ip),
       );
       return reply.code(201).send(result);
     } catch (e) {
@@ -2793,7 +2942,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!messageGate(req, reply)) return;
     const parsed = messageWorkerClaimSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    return withTenant(config.tenantId, (c) => claimMessageJob(c, config.tenantId, parsed.data.worker_id || 'worker'));
+    return withTenant(tenantIdOf(req), (c) => claimMessageJob(c, tenantIdOf(req), parsed.data.worker_id || 'worker'));
   });
 
   app.post('/api/messages/worker/jobs/:id/complete', async (req, reply) => {
@@ -2803,7 +2952,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = messageWorkerCompleteSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => completeMessageJob(c, config.tenantId, id, parsed.data));
+      return await withTenant(tenantIdOf(req), (c) => completeMessageJob(c, tenantIdOf(req), id, parsed.data));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -2818,8 +2967,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = noteSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      const activity = await withTenant(config.tenantId, (c) =>
-        addNote(c, config.tenantId, id, parsed.data.body, user.id, req.ip),
+      const activity = await withTenant(tenantIdOf(req), (c) =>
+        addNote(c, tenantIdOf(req), id, parsed.data.body, user.id, req.ip),
       );
       return reply.code(201).send({ activity });
     } catch (e) {
@@ -2831,7 +2980,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/dashboard', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => getDashboard(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => getDashboard(c, tenantIdOf(req)));
   });
 
   // ---------- Web push notifications (phone alerts for new leads and new messages) ----------
@@ -2839,20 +2988,20 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/automations', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, async (c) => ({ automations: await listAutomations(c, config.tenantId) }));
+    return withTenant(tenantIdOf(req), async (c) => ({ automations: await listAutomations(c, tenantIdOf(req)) }));
   });
 
   app.get('/api/automations/runs', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const q = req.query as { key?: string };
-    return withTenant(config.tenantId, async (c) => ({ runs: await listRuns(c, config.tenantId, q.key ?? null) }));
+    return withTenant(tenantIdOf(req), async (c) => ({ runs: await listRuns(c, tenantIdOf(req), q.key ?? null) }));
   });
 
   app.get('/api/automations/followups', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, async (c) => ({ due: await listFollowupDue(c, config.tenantId) }));
+    return withTenant(tenantIdOf(req), async (c) => ({ due: await listFollowupDue(c, tenantIdOf(req)) }));
   });
 
   app.post('/api/automations/reactivation/preview', async (req, reply) => {
@@ -2860,7 +3009,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = reactivationPreviewSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    return withTenant(config.tenantId, (c) => previewReactivation(c, config.tenantId, parsed.data));
+    return withTenant(tenantIdOf(req), (c) => previewReactivation(c, tenantIdOf(req), parsed.data));
   });
 
   app.post('/api/automations/reactivation/send', async (req, reply) => {
@@ -2868,15 +3017,15 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = reactivationSendSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    return withTenant(config.tenantId, async (c) => sendReactivation(c, config.tenantId, parsed.data, user.id));
+    return withTenant(tenantIdOf(req), async (c) => sendReactivation(c, tenantIdOf(req), parsed.data, user.id));
   });
 
   app.get('/api/automations/digest/preview', async (req, reply) => {
     const user = await requireAdmin(req, reply);
     if (!user) return;
     const q = req.query as { locale?: string };
-    return withTenant(config.tenantId, async (c) => {
-      const res = await sendWeeklyDigest(c, config.tenantId, user.id, { previewLocale: q.locale === 'es' ? 'es' : 'en' });
+    return withTenant(tenantIdOf(req), async (c) => {
+      const res = await sendWeeklyDigest(c, tenantIdOf(req), user.id, { previewLocale: q.locale === 'es' ? 'es' : 'en' });
       return { text: res.text };
     });
   });
@@ -2884,8 +3033,8 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.post('/api/automations/digest/send', async (req, reply) => {
     const user = await requireAdmin(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, async (c) => {
-      const res = await sendWeeklyDigest(c, config.tenantId, user.id);
+    return withTenant(tenantIdOf(req), async (c) => {
+      const res = await sendWeeklyDigest(c, tenantIdOf(req), user.id);
       return { sent: res.sent, reason: res.reason ?? null, text: res.text };
     });
   });
@@ -2894,7 +3043,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const user = await requireAdmin(req, reply);
     if (!user) return;
     const { key } = req.params as { key: string };
-    return withTenant(config.tenantId, async (c) => ({ result: await runAutomationNow(c, config.tenantId, key, user.id) }));
+    return withTenant(tenantIdOf(req), async (c) => ({ result: await runAutomationNow(c, tenantIdOf(req), key, user.id) }));
   });
 
   app.patch('/api/automations/:key', async (req, reply) => {
@@ -2903,8 +3052,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { key } = req.params as { key: string };
     const parsed = automationUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    return withTenant(config.tenantId, async (c) => ({
-      automation: await updateAutomation(c, config.tenantId, key, parsed.data, user.id, req.ip ?? null),
+    return withTenant(tenantIdOf(req), async (c) => ({
+      automation: await updateAutomation(c, tenantIdOf(req), key, parsed.data, user.id, req.ip ?? null),
     }));
   });
 
@@ -2914,7 +3063,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
-    return withTenant(config.tenantId, async (c) => ({ tasks: await listLeadTasks(c, config.tenantId, id) }));
+    return withTenant(tenantIdOf(req), async (c) => ({ tasks: await listLeadTasks(c, tenantIdOf(req), id) }));
   });
 
   app.patch('/api/leads/:id/tasks/:taskId', async (req, reply) => {
@@ -2925,13 +3074,13 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!UUID_RE.test(taskId) || (status !== 'open' && status !== 'done' && status !== 'dismissed')) {
       return reply.code(422).send({ error: 'validation_error' });
     }
-    return withTenant(config.tenantId, async (c) => ({ task: await updateLeadTaskStatus(c, config.tenantId, taskId, status) }));
+    return withTenant(tenantIdOf(req), async (c) => ({ task: await updateLeadTaskStatus(c, tenantIdOf(req), taskId, status) }));
   });
 
   app.get('/api/push/settings', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => getPushSettings(c, config.tenantId, user.id));
+    return withTenant(tenantIdOf(req), (c) => getPushSettings(c, tenantIdOf(req), user.id));
   });
 
   app.post('/api/push/subscribe', async (req, reply) => {
@@ -2940,8 +3089,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = pushSubscribeSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      const settings = await withTenant(config.tenantId, (c) =>
-        savePushSubscription(c, config.tenantId, user.id, parsed.data, typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null),
+      const settings = await withTenant(tenantIdOf(req), (c) =>
+        savePushSubscription(c, tenantIdOf(req), user.id, parsed.data, typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null),
       );
       return reply.code(201).send(settings);
     } catch (e) {
@@ -2955,7 +3104,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = pushUnsubscribeSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
-    return withTenant(config.tenantId, (c) => removePushSubscription(c, config.tenantId, user.id, parsed.data.endpoint));
+    return withTenant(tenantIdOf(req), (c) => removePushSubscription(c, tenantIdOf(req), user.id, parsed.data.endpoint));
   });
 
   app.patch('/api/push/preferences', async (req, reply) => {
@@ -2964,7 +3113,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = pushPreferencesSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => updatePushPreferences(c, config.tenantId, user.id, parsed.data));
+      return await withTenant(tenantIdOf(req), (c) => updatePushPreferences(c, tenantIdOf(req), user.id, parsed.data));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;
@@ -2975,9 +3124,35 @@ export async function buildApp(): Promise<FastifyInstance> {
     const user = await requireUser(req, reply);
     if (!user) return;
     try {
-      return await withTenant(config.tenantId, (c) => sendTestPush(c, config.tenantId, user.id));
+      return await withTenant(tenantIdOf(req), (c) => sendTestPush(c, tenantIdOf(req), user.id));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- Billing plans and subscription state ----------
+  app.get('/api/billing/plans', async () => ({ plans: PLAN_LIST }));
+
+  app.get('/api/billing/status', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(user.tenant_id, async (c) => ({
+      billing: await getBilling(c, user.tenant_id),
+      plans: PLAN_LIST,
+    }));
+  });
+
+  app.patch('/api/billing/plan', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const plan = (req.body as { plan?: unknown } | null)?.plan;
+    if (!isPlanKey(plan)) return reply.code(422).send({ error: 'invalid_plan', message: 'Choose a paid plan.' });
+    try {
+      const billing = await withTenant(user.tenant_id, (c) => setTenantPlan(c, user.tenant_id, plan));
+      return { billing, plans: PLAN_LIST };
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
   });
@@ -3000,10 +3175,12 @@ export async function buildApp(): Promise<FastifyInstance> {
   };
   const validationMessage = (issues: { message?: string }[]) => issues[0]?.message ?? 'validation_error';
 
-  // Public review page and API.
+  // Public review page and API. Review tokens are unique across all agencies.
   app.get('/r/:token', async (req, reply) => {
     const { token } = req.params as { token: string };
-    const data = await withTenant(config.tenantId, (c) => getPublicReview(c, config.tenantId, token));
+    const tenantId = await findTenantByReviewToken(pool, token);
+    if (!tenantId) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>Review link not found.</p>');
+    const data = await withTenant(tenantId, (c) => getPublicReview(c, tenantId, token));
     if (!data) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>Review link not found.</p>');
     return reply
       .header('Cache-Control', 'no-store')
@@ -3017,16 +3194,20 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = reviewSubmitSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: 'Choose a star rating from 1 to 5.' });
     try {
-      return await withTenant(config.tenantId, (c) => submitReview(c, config.tenantId, token, parsed.data));
+      const tenantId = await findTenantByReviewToken(pool, token);
+      if (!tenantId) return reply.code(404).send({ error: 'not_found', message: 'Review link not found.' });
+      return await withTenant(tenantId, (c) => submitReview(c, tenantId, token, parsed.data));
     } catch (e) {
       return growthError(reply, e);
     }
   });
 
-  // Public landing pages.
+  // Public landing pages. Public page slugs are unique across all agencies.
   app.get('/s/:slug', async (req, reply) => {
     const { slug } = req.params as { slug: string };
-    const data = await withTenant(config.tenantId, (c) => getPublicLandingPage(c, config.tenantId, slug));
+    const tenantId = await findTenantByLandingSlug(pool, slug);
+    if (!tenantId) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>This page is not published.</p>');
+    const data = await withTenant(tenantId, (c) => getPublicLandingPage(c, tenantId, slug));
     if (!data) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>This page is not published.</p>');
     return reply.header('Cache-Control', 'no-store').type('text/html').send(renderLandingHtml(data.page, data.brand));
   });
@@ -3037,8 +3218,12 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = landingSubmitSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const result = await withTenant(config.tenantId, (c) =>
-        submitLandingPage(c, config.tenantId, slug, parsed.data, {
+      const tenantId = await findTenantByLandingSlug(pool, slug);
+      if (!tenantId) return reply.code(404).send({ error: 'not_found', message: 'Landing page not found.' });
+      const gate = await withTenant(tenantId, (c) => checkGrowthAccess(c, tenantId, 'sites'));
+      if (!gate.ok) return reply.code(gate.status ?? 402).send({ error: gate.error, message: gate.message });
+      const result = await withTenant(tenantId, (c) =>
+        submitLandingPage(c, tenantId, slug, parsed.data, {
           ip: req.ip, userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
         }),
       );
@@ -3049,17 +3234,21 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
-  // Public payment page.
+  // Public payment page. Payment tokens are unique across all agencies.
   app.get('/pay/:token', async (req, reply) => {
     const { token } = req.params as { token: string };
-    const data = await withTenant(config.tenantId, (c) => getPublicPayment(c, config.tenantId, token));
+    const tenantId = await findTenantByPaymentToken(pool, token);
+    if (!tenantId) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>Payment link not found.</p>');
+    const data = await withTenant(tenantId, (c) => getPublicPayment(c, tenantId, token));
     if (!data) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>Payment link not found.</p>');
     return reply.header('Cache-Control', 'no-store').type('text/html').send(renderPaymentHtml(data, growthBaseUrl(req)));
   });
 
   app.get('/api/v1/payments/:token', async (req, reply) => {
     const { token } = req.params as { token: string };
-    const data = await withTenant(config.tenantId, (c) => getPublicPayment(c, config.tenantId, token));
+    const tenantId = await findTenantByPaymentToken(pool, token);
+    if (!tenantId) return reply.code(404).send({ error: 'not_found' });
+    const data = await withTenant(tenantId, (c) => getPublicPayment(c, tenantId, token));
     if (!data) return reply.code(404).send({ error: 'not_found' });
     return { status: data.payment.status, description: data.payment.description, amount_cents: data.payment.amount_cents, currency: data.payment.currency, brand_name: data.brand.brand_name };
   });
@@ -3068,13 +3257,15 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
     const { token } = req.params as { token: string };
     try {
-      const existing = await withTenant(config.tenantId, (c) => getPaymentRequestByToken(c, config.tenantId, token));
+      const tenantId = await findTenantByPaymentToken(pool, token);
+      if (!tenantId) return reply.code(404).send({ error: 'not_found', message: 'Payment link not found.' });
+      const existing = await withTenant(tenantId, (c) => getPaymentRequestByToken(c, tenantId, token));
       if (!existing) return reply.code(404).send({ error: 'not_found', message: 'Payment link not found.' });
       if (existing.status !== 'paid' && existing.stripe_session_id) {
         // Network call runs outside the database transaction.
-        const paid = await fetchStripeSessionPaid(existing.stripe_session_id);
+        const paid = await fetchStripeSessionPaid(tenantId, existing.stripe_session_id);
         if (paid) {
-          const updated = await withTenant(config.tenantId, (c) => applyStripePaid(c, config.tenantId, existing.id));
+          const updated = await withTenant(tenantId, (c) => applyStripePaid(c, tenantId, existing.id));
           return { status: updated.status };
         }
       }
@@ -3084,86 +3275,97 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
-  // Public AI receptionist chat and missed-call text-back hook. Each agency website origin must be on the allowlist.
-  const receptionistCors = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
+  // Public AI receptionist chat and missed-call text-back hook.
+  // Each agency has its own allowed website origins. The origin picks the agency.
+  const receptionistTenantAndCors = async (req: FastifyRequest, reply: FastifyReply): Promise<string | null> => {
     const origin = String(req.headers.origin ?? '').trim().replace(/\/+$/, '');
-    if (!origin) return;
-    let allowed: string[] = [];
-    try {
-      const settings = await withTenant(config.tenantId, (c) => getGrowthSettings(c, config.tenantId));
-      allowed = settings.receptionist_allowed_origins.split(/[\s,]+/).map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean);
-    } catch {
-      allowed = [];
+    const tenantId = await resolveReceptionistTenant(pool, origin);
+    if (tenantId && origin) {
+      reply.header('Access-Control-Allow-Origin', origin);
+      reply.header('Vary', 'Origin');
+      reply.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      reply.header('Access-Control-Allow-Headers', 'content-type');
+      reply.header('Access-Control-Max-Age', '600');
     }
-    if (!allowed.includes(origin)) return;
-    reply.header('Access-Control-Allow-Origin', origin);
-    reply.header('Vary', 'Origin');
-    reply.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
-    reply.header('Access-Control-Allow-Headers', 'content-type');
-    reply.header('Access-Control-Max-Age', '600');
+    return tenantId;
   };
 
   app.options('/api/v1/receptionist/chat', async (req, reply) => {
-    await receptionistCors(req, reply);
+    await receptionistTenantAndCors(req, reply);
     return reply.code(204).send();
   });
 
   app.post('/api/v1/receptionist/chat', async (req, reply) => {
-    await receptionistCors(req, reply);
+    const tenantId = await receptionistTenantAndCors(req, reply);
+    if (!tenantId) return reply.code(403).send({ error: 'origin_not_allowed', message: 'This website is not allowed to call the receptionist.' });
     if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
     const parsed = receptionistChatSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const gate = await withTenant(tenantId, (c) => checkGrowthAccess(c, tenantId, 'receptionist'));
+    if (!gate.ok) return reply.code(gate.status ?? 402).send({ error: gate.error, message: gate.message });
     try {
-      return await receptionistAnswerFlow(config.tenantId, parsed.data);
+      return await receptionistAnswerFlow(tenantId, parsed.data);
     } catch (e) {
       return growthError(reply, e);
     }
   });
 
   app.options('/api/v1/receptionist/missed-call', async (req, reply) => {
-    await receptionistCors(req, reply);
+    await receptionistTenantAndCors(req, reply);
     return reply.code(204).send();
   });
 
   app.post('/api/v1/receptionist/missed-call', async (req, reply) => {
-    await receptionistCors(req, reply);
+    const tenantId = await receptionistTenantAndCors(req, reply);
+    if (!tenantId) return reply.code(403).send({ error: 'origin_not_allowed', message: 'This website is not allowed to call the receptionist.' });
     if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
     const parsed = missedCallSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    const gate = await withTenant(tenantId, (c) => checkGrowthAccess(c, tenantId, 'receptionist'));
+    if (!gate.ok) return reply.code(gate.status ?? 402).send({ error: gate.error, message: gate.message });
     try {
-      return await withTenant(config.tenantId, (c) => recordMissedCall(c, config.tenantId, parsed.data));
+      return await withTenant(tenantId, (c) => recordMissedCall(c, tenantId, parsed.data));
     } catch (e) {
       return growthError(reply, e);
     }
   });
 
-  // Social publishing worker (x-social-token).
-  const socialGate = (req: FastifyRequest, reply: FastifyReply): boolean => {
-    if (!socialStatus().worker_configured) {
+  // Social publishing worker (x-social-token). Each agency has its own worker token.
+  const socialGate = async (req: FastifyRequest, reply: FastifyReply): Promise<string | null> => {
+    const resolved = await resolveSocialWorkerTenant(req.headers['x-social-token']);
+    if (!resolved.configured) {
       reply.code(503).send({ error: 'social_not_configured' });
-      return false;
+      return null;
     }
-    if (!socialWorkerAuthorized(req.headers['x-social-token'])) {
+    if (!resolved.tenantId) {
       reply.code(401).send({ error: 'social_worker_unauthorized' });
-      return false;
+      return null;
     }
-    return true;
+    const tenantId = resolved.tenantId;
+    const gate = await withTenant(tenantId, (c) => checkGrowthAccess(c, tenantId, 'social'));
+    if (!gate.ok) {
+      reply.code(gate.status ?? 402).send({ error: gate.error, message: gate.message });
+      return null;
+    }
+    return tenantId;
   };
 
   app.post('/api/social/worker/claim', async (req, reply) => {
-    if (!socialGate(req, reply)) return;
+    const tenantId = await socialGate(req, reply);
+    if (!tenantId) return;
     const workerId = String((req.body as { worker_id?: string } | null)?.worker_id ?? 'worker').slice(0, 80);
-    return withTenant(config.tenantId, (c) => claimSocialPost(c, config.tenantId, workerId));
+    return withTenant(tenantId, (c) => claimSocialPost(c, tenantId, workerId));
   });
 
   app.post('/api/social/worker/posts/:id/complete', async (req, reply) => {
-    if (!socialGate(req, reply)) return;
+    const tenantId = await socialGate(req, reply);
+    if (!tenantId) return;
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     const body = (req.body ?? {}) as { ok?: boolean; external_id?: string; error?: string };
     try {
-      return await withTenant(config.tenantId, (c) =>
-        completeSocialPost(c, config.tenantId, id, { ok: body.ok !== false, external_id: body.external_id ?? null, error: body.error ?? null }),
+      return await withTenant(tenantId, (c) =>
+        completeSocialPost(c, tenantId, id, { ok: body.ok !== false, external_id: body.external_id ?? null, error: body.error ?? null }),
       );
     } catch (e) {
       return growthError(reply, e);
@@ -3174,7 +3376,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get('/api/growth/overview', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    return withTenant(config.tenantId, (c) => getGrowthOverview(c, config.tenantId));
+    return withTenant(tenantIdOf(req), (c) => getGrowthOverview(c, tenantIdOf(req)));
   });
 
   app.patch('/api/growth/settings', async (req, reply) => {
@@ -3183,7 +3385,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = growthSettingsSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const settings = await withTenant(config.tenantId, (c) => updateGrowthSettings(c, config.tenantId, parsed.data, user.id, req.ip));
+      const settings = await withTenant(tenantIdOf(req), (c) => updateGrowthSettings(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return { settings };
     } catch (e) {
       return growthError(reply, e);
@@ -3196,7 +3398,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = reviewCreateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const review = await withTenant(config.tenantId, (c) => createReviewRequest(c, config.tenantId, parsed.data, user.id, req.ip));
+      const review = await withTenant(tenantIdOf(req), (c) => createReviewRequest(c, tenantIdOf(req), parsed.data, user.id, req.ip));
       return reply.code(201).send({ review });
     } catch (e) {
       return growthError(reply, e);
@@ -3209,7 +3411,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const result = await withTenant(config.tenantId, (c) => sendReviewRequest(c, config.tenantId, id, growthBaseUrl(req), user.id, req.ip));
+      const result = await withTenant(tenantIdOf(req), (c) => sendReviewRequest(c, tenantIdOf(req), id, growthBaseUrl(req), user.id, req.ip));
       return result;
     } catch (e) {
       return growthError(reply, e);
@@ -3224,7 +3426,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     const model = String((req.body as { model?: string } | null)?.model ?? '').trim() || null;
     try {
-      return await suggestReviewReplyFlow(config.tenantId, id, model);
+      return await suggestReviewReplyFlow(tenantIdOf(req), id, model);
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3238,7 +3440,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = reviewUpdateRequestSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      const review = await withTenant(config.tenantId, (c) => updateReviewRequest(c, config.tenantId, id, parsed.data));
+      const review = await withTenant(tenantIdOf(req), (c) => updateReviewRequest(c, tenantIdOf(req), id, parsed.data));
       return { review };
     } catch (e) {
       return growthError(reply, e);
@@ -3251,7 +3453,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteReviewRequest(c, config.tenantId, id));
+      return await withTenant(tenantIdOf(req), (c) => deleteReviewRequest(c, tenantIdOf(req), id));
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3263,13 +3465,13 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = socialPostSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const created = await withTenant(config.tenantId, (c) => createSocialPost(c, config.tenantId, parsed.data, user.id, req.ip, growthBaseUrl(req)));
+      const created = await withTenant(tenantIdOf(req), (c) => createSocialPost(c, tenantIdOf(req), parsed.data, user.id, req.ip, growthBaseUrl(req)));
       let post = created;
       if (parsed.data.publish_now) {
         try {
-          post = await publishSocialPostFlow(config.tenantId, created.id);
+          post = await publishSocialPostFlow(tenantIdOf(req), created.id);
         } catch (e) {
-          await withTenant(config.tenantId, (c) => deleteSocialPost(c, config.tenantId, created.id)).catch(() => {});
+          await withTenant(tenantIdOf(req), (c) => deleteSocialPost(c, tenantIdOf(req), created.id)).catch(() => {});
           throw e;
         }
       }
@@ -3286,7 +3488,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = socialDraftSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      return await draftSocialPosts(parsed.data);
+      return await draftSocialPosts(tenantIdOf(req), parsed.data);
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3300,9 +3502,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = socialPostUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      let post = await withTenant(config.tenantId, (c) => updateSocialPost(c, config.tenantId, id, parsed.data, growthBaseUrl(req)));
+      let post = await withTenant(tenantIdOf(req), (c) => updateSocialPost(c, tenantIdOf(req), id, parsed.data, growthBaseUrl(req)));
       if (post.status === 'queued') {
-        post = await publishSocialPostFlow(config.tenantId, id);
+        post = await publishSocialPostFlow(tenantIdOf(req), id);
       }
       return { post };
     } catch (e) {
@@ -3316,7 +3518,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const post = await publishSocialPostFlow(config.tenantId, id);
+      const post = await publishSocialPostFlow(tenantIdOf(req), id);
       return { post };
     } catch (e) {
       return growthError(reply, e);
@@ -3329,7 +3531,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteSocialPost(c, config.tenantId, id));
+      return await withTenant(tenantIdOf(req), (c) => deleteSocialPost(c, tenantIdOf(req), id));
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3341,7 +3543,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = landingPageSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const page = await withTenant(config.tenantId, (c) => createLandingPage(c, config.tenantId, parsed.data, user.id));
+      const page = await withTenant(tenantIdOf(req), (c) => createLandingPage(c, tenantIdOf(req), parsed.data, user.id));
       return reply.code(201).send({ page });
     } catch (e) {
       return growthError(reply, e);
@@ -3356,7 +3558,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = landingPageUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const page = await withTenant(config.tenantId, (c) => updateLandingPage(c, config.tenantId, id, parsed.data));
+      const page = await withTenant(tenantIdOf(req), (c) => updateLandingPage(c, tenantIdOf(req), id, parsed.data));
       return { page };
     } catch (e) {
       return growthError(reply, e);
@@ -3369,7 +3571,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteLandingPage(c, config.tenantId, id));
+      return await withTenant(tenantIdOf(req), (c) => deleteLandingPage(c, tenantIdOf(req), id));
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3381,16 +3583,16 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = paymentCreateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const payment = await withTenant(config.tenantId, (c) => createPaymentRequest(c, config.tenantId, parsed.data, user.id, req.ip, growthBaseUrl(req)));
+      const payment = await withTenant(tenantIdOf(req), (c) => createPaymentRequest(c, tenantIdOf(req), parsed.data, user.id, req.ip, growthBaseUrl(req)));
       if (parsed.data.create_checkout) {
         try {
           // Network call runs outside the database transaction.
-          const session = await createStripeCheckoutSession(payment, config.tenantId, growthBaseUrl(req));
-          const saved = await withTenant(config.tenantId, (c) => saveStripeCheckout(c, config.tenantId, payment.id, session.id, session.url));
+          const session = await createStripeCheckoutSession(payment, tenantIdOf(req), growthBaseUrl(req));
+          const saved = await withTenant(tenantIdOf(req), (c) => saveStripeCheckout(c, tenantIdOf(req), payment.id, session.id, session.url));
           return reply.code(201).send({ payment: saved });
         } catch (e) {
           // Do not leave a payment row without the checkout the owner asked for.
-          await withTenant(config.tenantId, (c) => deletePaymentRequest(c, config.tenantId, payment.id)).catch(() => {});
+          await withTenant(tenantIdOf(req), (c) => deletePaymentRequest(c, tenantIdOf(req), payment.id)).catch(() => {});
           throw e;
         }
       }
@@ -3406,13 +3608,13 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const existing = await withTenant(config.tenantId, (c) => getPaymentRequest(c, config.tenantId, id));
+      const existing = await withTenant(tenantIdOf(req), (c) => getPaymentRequest(c, tenantIdOf(req), id));
       if (!existing) return reply.code(404).send({ error: 'not_found', message: 'Payment request not found.' });
       if (existing.status !== 'paid' && existing.stripe_session_id) {
         // Network call runs outside the database transaction.
-        const paid = await fetchStripeSessionPaid(existing.stripe_session_id);
+        const paid = await fetchStripeSessionPaid(tenantIdOf(req), existing.stripe_session_id);
         if (paid) {
-          const payment = await withTenant(config.tenantId, (c) => applyStripePaid(c, config.tenantId, id));
+          const payment = await withTenant(tenantIdOf(req), (c) => applyStripePaid(c, tenantIdOf(req), id));
           return { payment };
         }
       }
@@ -3428,7 +3630,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const payment = await withTenant(config.tenantId, (c) => markPaymentPaid(c, config.tenantId, id, user.id, req.ip));
+      const payment = await withTenant(tenantIdOf(req), (c) => markPaymentPaid(c, tenantIdOf(req), id, user.id, req.ip));
       return { payment };
     } catch (e) {
       return growthError(reply, e);
@@ -3441,7 +3643,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const payment = await withTenant(config.tenantId, (c) => cancelPayment(c, config.tenantId, id));
+      const payment = await withTenant(tenantIdOf(req), (c) => cancelPayment(c, tenantIdOf(req), id));
       return { payment };
     } catch (e) {
       return growthError(reply, e);
@@ -3454,7 +3656,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = reportScheduleSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const schedule = await withTenant(config.tenantId, (c) => createReportSchedule(c, config.tenantId, parsed.data, user.id));
+      const schedule = await withTenant(tenantIdOf(req), (c) => createReportSchedule(c, tenantIdOf(req), parsed.data, user.id));
       return reply.code(201).send({ schedule });
     } catch (e) {
       return growthError(reply, e);
@@ -3469,7 +3671,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = reportScheduleUpdateInputSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const schedule = await withTenant(config.tenantId, (c) => updateReportSchedule(c, config.tenantId, id, parsed.data));
+      const schedule = await withTenant(tenantIdOf(req), (c) => updateReportSchedule(c, tenantIdOf(req), id, parsed.data));
       return { schedule };
     } catch (e) {
       return growthError(reply, e);
@@ -3482,7 +3684,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteReportSchedule(c, config.tenantId, id));
+      return await withTenant(tenantIdOf(req), (c) => deleteReportSchedule(c, tenantIdOf(req), id));
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3494,7 +3696,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => sendReportSchedule(c, config.tenantId, id));
+      return await withTenant(tenantIdOf(req), (c) => sendReportSchedule(c, tenantIdOf(req), id));
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3507,7 +3709,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = workflowDraftSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      return await draftWorkflow(parsed.data);
+      return await draftWorkflow(tenantIdOf(req), parsed.data);
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3519,7 +3721,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = workflowSaveSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const workflow = await withTenant(config.tenantId, (c) => createWorkflow(c, config.tenantId, parsed.data, user.id));
+      const workflow = await withTenant(tenantIdOf(req), (c) => createWorkflow(c, tenantIdOf(req), parsed.data, user.id));
       return reply.code(201).send({ workflow });
     } catch (e) {
       return growthError(reply, e);
@@ -3534,7 +3736,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = workflowUpdateInputSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const workflow = await withTenant(config.tenantId, (c) => updateWorkflow(c, config.tenantId, id, parsed.data));
+      const workflow = await withTenant(tenantIdOf(req), (c) => updateWorkflow(c, tenantIdOf(req), id, parsed.data));
       return { workflow };
     } catch (e) {
       return growthError(reply, e);
@@ -3547,7 +3749,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => deleteWorkflow(c, config.tenantId, id));
+      return await withTenant(tenantIdOf(req), (c) => deleteWorkflow(c, tenantIdOf(req), id));
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3559,7 +3761,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      return await withTenant(config.tenantId, (c) => runWorkflowNow(c, config.tenantId, id, user.id));
+      return await withTenant(tenantIdOf(req), (c) => runWorkflowNow(c, tenantIdOf(req), id, user.id));
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3573,7 +3775,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const status = (req.body as { status?: string } | null)?.status;
     if (status !== 'open' && status !== 'done') return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => updateInquiry(c, config.tenantId, id, status));
+      return await withTenant(tenantIdOf(req), (c) => updateInquiry(c, tenantIdOf(req), id, status));
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3625,19 +3827,29 @@ export async function buildApp(): Promise<FastifyInstance> {
   const scheduledBaseUrl = config.publicBaseUrl || process.env.RENDER_EXTERNAL_URL?.trim() || 'http://localhost:3000';
   app.addHook('onReady', async () => {
     automationTimer = setInterval(() => {
-      withTenant(config.tenantId, async (c) => {
-        await runScheduledAutomations(c, config.tenantId);
+      // Run Growth jobs for every agency with an active subscription or trial.
+      void (async () => {
         try {
-          await runDueReportSchedules(c, config.tenantId);
-          await runEnabledWorkflows(c, config.tenantId);
-          await runDueWorkflowEnrollments(c, config.tenantId);
-          await processDueReviewRequests(c, config.tenantId, scheduledBaseUrl);
+          const activeTenants = await listActiveGrowthTenants(pool);
+          for (const tid of activeTenants.slice(0, 200)) {
+            await withTenant(tid, async (c) => {
+              await runScheduledAutomations(c, tid);
+              try {
+                await runDueReportSchedules(c, tid);
+                await runEnabledWorkflows(c, tid);
+                await runDueWorkflowEnrollments(c, tid);
+                await processDueReviewRequests(c, tid, scheduledBaseUrl);
+              } catch {
+                // Growth suite jobs are best effort; prospecting automations must still run.
+              }
+            }).catch(() => {});
+            // Social publish uses its own transactions so the webhook call never holds a database write lock.
+            await processDueSocialPosts(tid).catch(() => {});
+          }
         } catch {
-          // Growth suite jobs are best effort; prospecting automations must still run.
+          // A timer failure must not stop the server.
         }
-      }).catch(() => {});
-      // Social publish uses its own transactions so the webhook call never holds a database write lock.
-      void processDueSocialPosts(config.tenantId).catch(() => {});
+      })();
     }, 5 * 60_000);
     automationTimer.unref?.();
     alertTimer = setInterval(() => {

@@ -38,6 +38,7 @@ export interface SessionUser {
   role: string;
   locale: 'en' | 'es';
   can_delete_leads: number | boolean;
+  csrf_token?: string;
 }
 
 export async function createSession(
@@ -45,37 +46,38 @@ export async function createSession(
   tenantId: string,
   userId: string,
   meta: { ip?: string | null; userAgent?: string | null },
-): Promise<{ token: string; expiresAt: Date }> {
+): Promise<{ token: string; csrfToken: string; expiresAt: Date }> {
   const token = crypto.randomBytes(32).toString('base64url');
+  const csrfToken = crypto.randomBytes(32).toString('base64url');
   const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000);
   await client.query(
-    `insert into sessions (id, tenant_id, user_id, token_hash, expires_at, ip, user_agent)
-     values ($1, $2, $3, $4, $5, $6, $7)`,
-    [crypto.randomUUID(), tenantId, userId, hashToken(token), expiresAt, meta.ip ?? null, meta.userAgent ?? null],
+    `insert into sessions (id, tenant_id, user_id, token_hash, csrf_token, expires_at, ip, user_agent)
+     values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [crypto.randomUUID(), tenantId, userId, hashToken(token), csrfToken, expiresAt, meta.ip ?? null, meta.userAgent ?? null],
   );
-  return { token, expiresAt };
+  return { token, csrfToken, expiresAt };
 }
 
+/** Resolve a session token to its user and tenant. Sessions carry their own tenant id. */
 export async function getUserBySession(
   client: Db,
   tokenHash: string,
-  tenantId: string,
+  tenantId?: string,
 ): Promise<SessionUser | null> {
   const { rows } = await client.query(
-    `select u.id, u.tenant_id, u.email, u.full_name, u.role, u.locale, u.can_delete_leads
+    `select u.id, u.tenant_id, u.email, u.full_name, u.role, u.locale, u.can_delete_leads, s.csrf_token
        from sessions s
-       join users u on u.id = s.user_id
+       join users u on u.id = s.user_id and u.tenant_id = s.tenant_id
       where s.token_hash = $1
         and s.expires_at > $2
         and u.is_active = 1
-        and s.tenant_id = $3
-        and u.tenant_id = $3
+        and ($3 is null or s.tenant_id = $3)
       limit 1`,
-    [tokenHash, new Date().toISOString(), tenantId],
+    [tokenHash, new Date().toISOString(), tenantId ?? null],
   );
   return (rows[0] as SessionUser | undefined) ?? null;
 }
 
-export async function deleteSession(client: Db, tokenHash: string, tenantId: string): Promise<void> {
-  await client.query('delete from sessions where token_hash = $1 and tenant_id = $2', [tokenHash, tenantId]);
+export async function deleteSession(client: Db, tokenHash: string, tenantId?: string): Promise<void> {
+  await client.query('delete from sessions where token_hash = $1 and ($2 is null or tenant_id = $2)', [tokenHash, tenantId ?? null]);
 }

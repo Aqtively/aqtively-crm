@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { withTenant, type Db } from './db.js';
+import { config } from './config.js';
 import { DomainError } from './errors.js';
+import { getBilling } from './billing.js';
 import { PRODUCTS } from './constants.js';
 import { isEmail, normalizeEmail, normalizePhone } from './normalize.js';
 import { createLead } from './leads.js';
@@ -48,6 +50,14 @@ export interface GrowthSettings {
   payments_enabled: boolean;
   payment_instructions: string;
   social_auto_publish: boolean;
+  // Provider settings for this agency. Secrets are never returned; only "set" flags are shown.
+  stripe_key_set: boolean;
+  social_publish_url: string;
+  social_token_set: boolean;
+  social_worker_token_set: boolean;
+  ai_api_key_set: boolean;
+  ai_model: string;
+  ai_base_url: string;
   updated_at?: string;
 }
 
@@ -78,8 +88,127 @@ export async function getGrowthSettings(client: Db, tenantId: string): Promise<G
     payments_enabled: Boolean(r.payments_enabled),
     payment_instructions: String(r.payment_instructions ?? ''),
     social_auto_publish: Boolean(r.social_auto_publish),
+    stripe_key_set: Boolean(String(r.stripe_secret_key ?? '').trim()),
+    social_publish_url: String(r.social_publish_url ?? ''),
+    social_token_set: Boolean(String(r.social_publish_token ?? '').trim()),
+    social_worker_token_set: Boolean(String(r.social_worker_token ?? '').trim()),
+    ai_api_key_set: Boolean(String(r.ai_api_key ?? '').trim()),
+    ai_model: String(r.ai_model ?? ''),
+    ai_base_url: String(r.ai_base_url ?? ''),
     updated_at: r.updated_at,
   };
+}
+
+export interface GrowthProviderConfig {
+  stripeKey: string;
+  socialUrl: string;
+  socialToken: string;
+  socialWorkerToken: string;
+  aiKey: string;
+  aiModel: string;
+  aiBaseUrl: string;
+  isPlatformTenant: boolean;
+}
+
+/** Per-agency provider config. The platform tenant may fall back to server env vars. */
+export async function getGrowthProviderConfig(client: Db, tenantId: string): Promise<GrowthProviderConfig> {
+  const r = await settingsRow(client, tenantId);
+  const platform = tenantId === config.tenantId;
+  const env = (name: string) => (platform ? String(process.env[name] ?? '').trim() : '');
+  return {
+    stripeKey: String(r.stripe_secret_key ?? '').trim() || env('STRIPE_SECRET_KEY'),
+    socialUrl: String(r.social_publish_url ?? '').trim() || env('SOCIAL_PUBLISH_URL'),
+    socialToken: String(r.social_publish_token ?? '').trim() || env('SOCIAL_PUBLISH_TOKEN'),
+    socialWorkerToken: String(r.social_worker_token ?? '').trim() || env('SOCIAL_WORKER_TOKEN'),
+    aiKey: String(r.ai_api_key ?? '').trim(),
+    aiModel: String(r.ai_model ?? '').trim() || env('AI_MODEL') || 'gpt-4o-mini',
+    aiBaseUrl: String(r.ai_base_url ?? '').trim() || env('AI_BASE_URL') || 'https://api.openai.com/v1',
+    isPlatformTenant: platform,
+  };
+}
+
+async function providerConfigForTenant(tenantId: string): Promise<GrowthProviderConfig> {
+  return withTenant(tenantId, (c) => getGrowthProviderConfig(c, tenantId));
+}
+
+// ---------- per-agency AI ----------
+
+function parseLooseJson(text: string): Record<string, unknown> {
+  const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '');
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start < 0 || end <= start) return {};
+  try {
+    const v = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function callTenantAi(
+  cfg: GrowthProviderConfig,
+  system: string,
+  user: string,
+  temperature: number,
+  maxTokens: number,
+): Promise<{ text: string; model: string; model_id: string }> {
+  if (!cfg.aiKey) {
+    throw new DomainError('ai_not_configured', 409, 'Add your AI provider key in Growth settings to use AI drafts.');
+  }
+  const url = `${cfg.aiBaseUrl.replace(/\/+$/, '')}/chat/completions`;
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.aiKey}` },
+      body: JSON.stringify({
+        model: cfg.aiModel,
+        messages: [
+          { role: 'system', content: `Never invent rates, carrier facts, guaranteed outcomes, testimonials or legal, tax or medical advice.\n\n${system}` },
+          { role: 'user', content: user },
+        ],
+        temperature,
+        max_tokens: maxTokens,
+      }),
+      signal: AbortSignal.timeout(25_000),
+    });
+  } catch {
+    throw new DomainError('ai_unavailable', 502, 'Could not reach your AI provider. Check the AI base URL and key in Growth settings.');
+  }
+  if (!res.ok) {
+    throw new DomainError('ai_unavailable', 502, `AI provider error (${res.status}). Check the AI key and model in Growth settings.`);
+  }
+  const data = (await res.json().catch(() => ({}))) as { choices?: { message?: { content?: string | null } }[] };
+  const text = data.choices?.[0]?.message?.content?.trim() ?? '';
+  if (!text) throw new DomainError('ai_unavailable', 502, 'The AI provider returned an empty answer.');
+  return { text, model: cfg.aiModel, model_id: `tenant:${cfg.aiModel}` };
+}
+
+/** Use the agency's own OpenAI-compatible key. The platform tenant falls back to server AI keys. */
+export async function tenantAiDraft(
+  cfg: GrowthProviderConfig,
+  system: string,
+  user: string,
+  modelId?: string | null,
+): Promise<{ text: string; model: string; model_id: string }> {
+  if (cfg.aiKey) return callTenantAi(cfg, system, user, 0.4, 800);
+  if (cfg.isPlatformTenant) return aiDraft(system, user, modelId);
+  throw new DomainError('ai_not_configured', 409, 'Add your AI provider key in Growth settings to use AI drafts.');
+}
+
+export async function tenantAiDraftJson(
+  cfg: GrowthProviderConfig,
+  system: string,
+  user: string,
+  modelId?: string | null,
+): Promise<{ obj: Record<string, unknown>; model: string; model_id: string }> {
+  if (cfg.aiKey) {
+    const out = await callTenantAi(cfg, system, user, 0.2, 1400);
+    return { obj: parseLooseJson(out.text), model: out.model, model_id: out.model_id };
+  }
+  if (cfg.isPlatformTenant) return aiDraftJson(system, user, modelId);
+  throw new DomainError('ai_not_configured', 409, 'Add your AI provider key in Growth settings to use AI drafts.');
 }
 
 export const growthSettingsSchema = z.object({
@@ -101,6 +230,18 @@ export const growthSettingsSchema = z.object({
   payments_enabled: z.boolean().optional(),
   payment_instructions: z.string().trim().max(2000).optional(),
   social_auto_publish: z.boolean().optional(),
+  // Provider settings. A non-empty secret replaces the saved value. Clear flags remove it.
+  stripe_secret_key: z.string().trim().max(300).optional().nullable(),
+  clear_stripe_secret_key: z.boolean().optional(),
+  social_publish_url: z.string().trim().max(500).optional().nullable(),
+  social_publish_token: z.string().trim().max(500).optional().nullable(),
+  clear_social_publish_token: z.boolean().optional(),
+  social_worker_token: z.string().trim().max(500).optional().nullable(),
+  clear_social_worker_token: z.boolean().optional(),
+  ai_api_key: z.string().trim().max(500).optional().nullable(),
+  clear_ai_api_key: z.boolean().optional(),
+  ai_model: z.string().trim().max(120).optional(),
+  ai_base_url: z.string().trim().max(500).optional(),
 });
 
 export async function updateGrowthSettings(
@@ -111,11 +252,25 @@ export async function updateGrowthSettings(
   ip?: string | null,
 ): Promise<GrowthSettings> {
   const cur = await getGrowthSettings(client, tenantId);
+  const raw = await settingsRow(client, tenantId);
   const cleanUrl = (v: string | null | undefined, fallback: string | null): string | null => {
     if (v === undefined) return fallback;
     if (v === null || v === '') return null;
     return /^https?:\/\//i.test(v) ? v : null;
   };
+  const nextSecret = (v: string | null | undefined, clear: boolean | undefined, fallback: string | null): string | null => {
+    if (clear) return null;
+    if (v === undefined) return fallback;
+    if (v === null || v === '') return fallback;
+    return v;
+  };
+  const stripeSecret = nextSecret(input.stripe_secret_key, input.clear_stripe_secret_key, (raw.stripe_secret_key as string | null) ?? null);
+  const socialToken = nextSecret(input.social_publish_token, input.clear_social_publish_token, (raw.social_publish_token as string | null) ?? null);
+  const socialWorkerToken = nextSecret(input.social_worker_token, input.clear_social_worker_token, (raw.social_worker_token as string | null) ?? null);
+  const aiKey = nextSecret(input.ai_api_key, input.clear_ai_api_key, (raw.ai_api_key as string | null) ?? null);
+  const socialUrl = input.social_publish_url === undefined ? ((raw.social_publish_url as string | null) ?? null) : cleanUrl(input.social_publish_url, null);
+  const aiModel = input.ai_model === undefined ? String(raw.ai_model ?? '') : input.ai_model;
+  const aiBaseUrl = input.ai_base_url === undefined ? String(raw.ai_base_url ?? '') : cleanUrl(input.ai_base_url, '') || '';
   const next: GrowthSettings = {
     reviews_enabled: input.reviews_enabled ?? cur.reviews_enabled,
     review_delay_days: input.review_delay_days ?? cur.review_delay_days,
@@ -137,13 +292,22 @@ export async function updateGrowthSettings(
     payments_enabled: input.payments_enabled ?? cur.payments_enabled,
     payment_instructions: input.payment_instructions ?? cur.payment_instructions,
     social_auto_publish: input.social_auto_publish ?? cur.social_auto_publish,
+    stripe_key_set: Boolean(stripeSecret),
+    social_publish_url: socialUrl ?? '',
+    social_token_set: Boolean(socialToken),
+    social_worker_token_set: Boolean(socialWorkerToken),
+    ai_api_key_set: Boolean(aiKey),
+    ai_model: aiModel,
+    ai_base_url: aiBaseUrl,
   };
   await client.query(
     `update growth_settings set reviews_enabled = $2, review_delay_days = $3, review_subject_en = $4, review_body_en = $5,
        review_subject_es = $6, review_body_es = $7, google_review_url = $8, facebook_review_url = $9,
        receptionist_enabled = $10, receptionist_ai_enabled = $11, receptionist_greeting = $12, receptionist_after_hours = $13,
        receptionist_forward_phone = $14, receptionist_sms_reply = $15, payments_enabled = $16, payment_instructions = $17,
-       social_auto_publish = $18, receptionist_allowed_origins = $19, updated_at = $20
+       social_auto_publish = $18, receptionist_allowed_origins = $19,
+       stripe_secret_key = $20, social_publish_url = $21, social_publish_token = $22, social_worker_token = $23,
+       ai_api_key = $24, ai_model = $25, ai_base_url = $26, updated_at = $27
      where tenant_id = $1`,
     [
       tenantId, next.reviews_enabled ? 1 : 0, next.review_delay_days, next.review_subject_en, next.review_body_en,
@@ -151,7 +315,8 @@ export async function updateGrowthSettings(
       next.receptionist_enabled ? 1 : 0, next.receptionist_ai_enabled ? 1 : 0, next.receptionist_greeting,
       next.receptionist_after_hours, next.receptionist_forward_phone, next.receptionist_sms_reply,
       next.payments_enabled ? 1 : 0, next.payment_instructions, next.social_auto_publish ? 1 : 0,
-      next.receptionist_allowed_origins, nowIso(),
+      next.receptionist_allowed_origins, stripeSecret, socialUrl, socialToken, socialWorkerToken,
+      aiKey, aiModel, aiBaseUrl, nowIso(),
     ],
   );
   await client.query(
@@ -476,9 +641,15 @@ export async function suggestReviewReplyFlow(
     const row = res.rows[0];
     if (!row) throw new DomainError('not_found', 404, 'Review request not found.');
     if (!row.feedback) throw new DomainError('no_feedback', 422, 'This customer has not left written feedback yet.');
-    return { rating: row.rating ?? 'unknown', feedback: String(row.feedback), agency: await tenantName(c, tenantId) };
+    return {
+      rating: row.rating ?? 'unknown',
+      feedback: String(row.feedback),
+      agency: await tenantName(c, tenantId),
+      cfg: await getGrowthProviderConfig(c, tenantId),
+    };
   });
-  const result = await aiDraft(
+  const result = await tenantAiDraft(
+    info.cfg,
     'Write a short, warm public reply from the insurance agency to a customer review. 2 to 4 sentences. Thank the customer, ' +
       'never confirm policy details or promises, never give medical or legal advice, and never ask for private information in the reply. ' +
       'If the review is negative, invite the customer to call the office. Reply in the language of the review. Return only the reply text.',
@@ -616,49 +787,67 @@ export async function deleteSocialPost(client: Db, tenantId: string, id: string)
   return { ok: true };
 }
 
-export function socialWorkerAuthorized(token: unknown): boolean {
-  const expected = process.env.SOCIAL_WORKER_TOKEN?.trim() ?? '';
-  if (!expected || typeof token !== 'string' || !token) return false;
+function safeTokenMatch(expected: string, actual: string): boolean {
+  if (!expected || !actual) return false;
   const a = Buffer.from(expected);
-  const b = Buffer.from(token);
+  const b = Buffer.from(actual);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-export function socialStatus() {
+/** Resolve the agency that owns a social worker token. Worker tokens are per agency. */
+export async function resolveSocialWorkerTenant(token: unknown): Promise<{ tenantId: string | null; configured: boolean }> {
+  const raw = typeof token === 'string' ? token.trim() : '';
+  const res = await withTenant(config.tenantId, (c) =>
+    c.query("select tenant_id, social_worker_token from growth_settings where social_worker_token is not null and social_worker_token <> ''"),
+  );
+  for (const row of res.rows) {
+    if (raw && safeTokenMatch(String(row.social_worker_token ?? ''), raw)) {
+      return { tenantId: String(row.tenant_id), configured: true };
+    }
+  }
+  const envToken = process.env.SOCIAL_WORKER_TOKEN?.trim() ?? '';
+  if (raw && envToken && safeTokenMatch(envToken, raw)) return { tenantId: config.tenantId, configured: true };
+  return { tenantId: null, configured: res.rows.length > 0 || Boolean(envToken) };
+}
+
+export function socialStatus(cfg: GrowthProviderConfig) {
   return {
-    webhook_configured: Boolean(process.env.SOCIAL_PUBLISH_URL?.trim()),
-    worker_configured: Boolean(process.env.SOCIAL_WORKER_TOKEN?.trim()),
+    webhook_configured: Boolean(cfg.socialUrl),
+    worker_configured: Boolean(cfg.socialWorkerToken),
   };
 }
 
 type SocialPublishResult = { ok: boolean; externalId: string | null; errorText: string };
 
-async function prepareSocialPublish(client: Db, tenantId: string, id: string): Promise<{ post: SocialPost; needsWebhook: boolean }> {
+async function prepareSocialPublish(
+  client: Db,
+  tenantId: string,
+  id: string,
+): Promise<{ post: SocialPost; needsWebhook: boolean; webhook: string; token: string }> {
   const cur = await client.query('select * from social_posts where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
   const row = cur.rows[0];
   if (!row) throw new DomainError('not_found', 404, 'Post not found.');
-  if (row.status === 'published') return { post: mapSocial(row), needsWebhook: false };
-  const webhook = process.env.SOCIAL_PUBLISH_URL?.trim();
+  if (row.status === 'published') return { post: mapSocial(row), needsWebhook: false, webhook: '', token: '' };
+  const cfg = await getGrowthProviderConfig(client, tenantId);
+  const webhook = cfg.socialUrl;
   if (!webhook) {
-    const worker = process.env.SOCIAL_WORKER_TOKEN?.trim();
-    if (!worker) {
-      throw new DomainError('social_not_configured', 409, 'Set SOCIAL_PUBLISH_URL or SOCIAL_WORKER_TOKEN on the server to publish posts. You can still save posts and schedule them.');
+    if (!cfg.socialWorkerToken) {
+      throw new DomainError('social_not_configured', 409, 'Add your social webhook address or worker token in Growth settings to publish posts. You can still save posts and schedule them.');
     }
     await client.query("update social_posts set status = 'queued', error = null, updated_at = $1 where id = $2 and tenant_id = $3", [nowIso(), id, tenantId]);
     const next = await client.query('select * from social_posts where id = $1 and tenant_id = $2', [id, tenantId]);
-    return { post: mapSocial(next.rows[0]), needsWebhook: false };
+    return { post: mapSocial(next.rows[0]), needsWebhook: false, webhook: '', token: '' };
   }
-  return { post: mapSocial(row), needsWebhook: row.status === 'published' ? false : true };
+  return { post: mapSocial(row), needsWebhook: row.status === 'published' ? false : true, webhook, token: cfg.socialToken };
 }
 
 /** Network call only. Run this outside a database transaction. */
-async function sendSocialWebhook(webhook: string, post: SocialPost): Promise<SocialPublishResult> {
+async function sendSocialWebhook(webhook: string, token: string, post: SocialPost): Promise<SocialPublishResult> {
   let ok = false;
   let errorText = '';
   let externalId: string | null = null;
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const token = process.env.SOCIAL_PUBLISH_TOKEN?.trim();
     if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch(webhook, {
       method: 'POST',
@@ -711,18 +900,18 @@ async function finishSocialPublish(client: Db, tenantId: string, id: string, res
 export async function publishSocialPostFlow(tenantId: string, id: string): Promise<SocialPost> {
   const prepared = await withTenant(tenantId, (c) => prepareSocialPublish(c, tenantId, id));
   if (!prepared.needsWebhook) return prepared.post;
-  const webhook = process.env.SOCIAL_PUBLISH_URL?.trim() ?? '';
-  const result = await sendSocialWebhook(webhook, prepared.post);
+  const result = await sendSocialWebhook(prepared.webhook, prepared.token, prepared.post);
   const out = await withTenant(tenantId, (c) => finishSocialPublish(c, tenantId, id, result));
   if (out.error !== null) {
-    throw new DomainError('social_publish_failed', 502, `The social webhook failed (${out.error}). Check SOCIAL_PUBLISH_URL and SOCIAL_PUBLISH_TOKEN.`);
+    throw new DomainError('social_publish_failed', 502, `The social webhook failed (${out.error}). Check your social webhook settings in Growth.`);
   }
   return out.post;
 }
 
 /** Timer hook: publish due posts when a webhook is configured. Worker tokens use the claim routes instead. */
 export async function processDueSocialPosts(tenantId: string): Promise<number> {
-  if (!process.env.SOCIAL_PUBLISH_URL?.trim()) return 0;
+  const cfg = await providerConfigForTenant(tenantId);
+  if (!cfg.socialUrl) return 0;
   const due = await withTenant(tenantId, (c) =>
     c.query(
       "select id from social_posts where tenant_id = $1 and status = 'scheduled' and scheduled_at is not null and scheduled_at <= $2 order by scheduled_at asc limit 10",
@@ -789,10 +978,13 @@ export const socialDraftSchema = z.object({
 });
 
 export async function draftSocialPosts(
+  tenantId: string,
   input: z.infer<typeof socialDraftSchema>,
 ): Promise<{ posts: { body: string }[]; model: string }> {
   const count = input.count ?? 3;
-  const { obj, model } = await aiDraftJson(
+  const cfg = await providerConfigForTenant(tenantId);
+  const { obj, model } = await tenantAiDraftJson(
+    cfg,
     'You write social media posts for a licensed US life-insurance agency. Never promise rates or approval, never invent carrier facts or testimonials, ' +
       'and never give legal, tax or medical advice. Return ONLY JSON in this shape: {"posts":[{"body":"..."}]}. ' +
       'Each post is short, useful and friendly. No hashtags spam; at most 3 relevant hashtags.',
@@ -887,7 +1079,8 @@ export async function createLandingPage(
   _userId: string | null,
 ): Promise<LandingPage> {
   if (!SLUG_RE.test(input.slug)) throw new DomainError('invalid_slug', 422, 'Use lowercase letters, numbers and dashes for the page address.');
-  const exists = await client.query('select id from landing_pages where tenant_id = $1 and slug = $2 limit 1', [tenantId, input.slug]);
+  // One public page per address across all agencies, so /s/:slug is always clear.
+  const exists = await client.query('select id from landing_pages where slug = $1 limit 1', [input.slug]);
   if (exists.rows[0]) throw new DomainError('slug_in_use', 409, 'Another landing page already uses this address.');
   const id = uuid();
   const now = nowIso();
@@ -921,7 +1114,7 @@ export async function updateLandingPage(
   const slug = input.slug ?? page.slug;
   if (!SLUG_RE.test(slug)) throw new DomainError('invalid_slug', 422, 'Use lowercase letters, numbers and dashes for the page address.');
   if (slug !== page.slug) {
-    const dup = await client.query('select id from landing_pages where tenant_id = $1 and slug = $2 and id <> $3 limit 1', [tenantId, slug, id]);
+    const dup = await client.query('select id from landing_pages where slug = $1 and id <> $2 limit 1', [slug, id]);
     if (dup.rows[0]) throw new DomainError('slug_in_use', 409, 'Another landing page already uses this address.');
   }
   const accent = /^#[0-9a-fA-F]{3,8}$/.test(input.accent_color ?? '') ? input.accent_color! : page.accent_color;
@@ -1164,18 +1357,15 @@ export const paymentCreateSchema = z.object({
   create_checkout: z.boolean().optional(),
 });
 
-export function stripeConfigured(): boolean {
-  return Boolean(process.env.STRIPE_SECRET_KEY?.trim());
-}
-
 /** Network call only. Run this outside a database transaction so a slow Stripe reply cannot lock writes. */
 export async function createStripeCheckoutSession(
   payment: PaymentRequest,
   tenantId: string,
   baseUrl: string,
 ): Promise<{ id: string; url: string }> {
-  const key = process.env.STRIPE_SECRET_KEY?.trim();
-  if (!key) throw new DomainError('stripe_not_configured', 409, 'Add STRIPE_SECRET_KEY on the server to take card payments online.');
+  const cfg = await providerConfigForTenant(tenantId);
+  const key = cfg.stripeKey;
+  if (!key) throw new DomainError('stripe_not_configured', 409, 'Add your Stripe secret key in Growth settings to take card payments online.');
   const origin = (baseUrl || '').replace(/\/+$/, '');
   const params = new URLSearchParams();
   params.set('mode', 'payment');
@@ -1256,7 +1446,8 @@ export async function createPaymentRequest(
   }
   const currency = /^[a-z]{3}$/.test(input.currency ?? 'usd') ? (input.currency ?? 'usd').toLowerCase() : 'usd';
   if (input.create_checkout) {
-    if (!stripeConfigured()) throw new DomainError('stripe_not_configured', 409, 'Add STRIPE_SECRET_KEY on the server to take card payments online.');
+    const cfg = await getGrowthProviderConfig(client, tenantId);
+    if (!cfg.stripeKey) throw new DomainError('stripe_not_configured', 409, 'Add your Stripe secret key in Growth settings to take card payments online.');
     const online = await getGrowthSettings(client, tenantId);
     if (!online.payments_enabled) throw new DomainError('payments_disabled', 409, 'Turn on online card payments in Payment settings first.');
   }
@@ -1287,8 +1478,9 @@ export async function getPaymentRequestByToken(client: Db, tenantId: string, tok
 }
 
 /** Network call only. Run this outside a database transaction. */
-export async function fetchStripeSessionPaid(sessionId: string): Promise<boolean> {
-  const key = process.env.STRIPE_SECRET_KEY?.trim();
+export async function fetchStripeSessionPaid(tenantId: string, sessionId: string): Promise<boolean> {
+  const cfg = await providerConfigForTenant(tenantId);
+  const key = cfg.stripeKey;
   if (!key || !sessionId) return false;
   try {
     const res = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
@@ -1662,9 +1854,12 @@ export const workflowDraftSchema = z.object({
 });
 
 export async function draftWorkflow(
+  tenantId: string,
   input: z.infer<typeof workflowDraftSchema>,
 ): Promise<{ name: string; trigger_type: WorkflowTrigger; steps: WorkflowStep[]; summary: string; model: string }> {
-  const { obj, model } = await aiDraftJson(
+  const cfg = await providerConfigForTenant(tenantId);
+  const { obj, model } = await tenantAiDraftJson(
+    cfg,
     'You build simple follow-up workflows for a life-insurance CRM. Choose one trigger: new_lead, appointment_booked, policy_issued, no_contact. ' +
       'Choose 2 to 6 steps in order from these types only: "wait" (delay_days 1-30), "task" (title for the agent), "email" (subject and body draft for the agent to review; it does not send email), "review_request" (create a review request; use it only when trigger_type is policy_issued). ' +
       'Never invent rates, carrier facts, or guaranteed outcomes. Return ONLY JSON in this shape: ' +
@@ -2043,7 +2238,7 @@ export async function receptionistAnswerFlow(
 ): Promise<{ answer: string; model: string | null }> {
   type Prep =
     | { done: true; answer: string }
-    | { done: false; settings: GrowthSettings; context: string; agency: string };
+    | { done: false; settings: GrowthSettings; context: string; agency: string; cfg: GrowthProviderConfig };
   const prep: Prep = await withTenant(tenantId, async (c) => {
     const settings = await getGrowthSettings(c, tenantId);
     if (!settings.receptionist_enabled) {
@@ -2062,6 +2257,7 @@ export async function receptionistAnswerFlow(
       settings,
       context: hits.map((h) => `[${h.title}] ${h.content}`).join('\n').slice(0, 6000),
       agency: await tenantName(c, tenantId),
+      cfg: await getGrowthProviderConfig(c, tenantId),
     };
   });
   if (prep.done) return { answer: prep.answer, model: null };
@@ -2069,7 +2265,8 @@ export async function receptionistAnswerFlow(
   let model: string | null = null;
   try {
     const history = (input.history ?? []).map((h) => `${h.role === 'user' ? 'Visitor' : 'Agent'}: ${h.content}`).join('\n');
-    const result = await aiDraft(
+    const result = await tenantAiDraft(
+      prep.cfg,
       'You are the friendly after-hours receptionist for a life-insurance agency. Answer briefly (1 to 3 sentences) using ONLY the knowledge ' +
         'context below. Never invent rates, carriers, coverage, legal, tax or medical advice. Never ask for Social Security numbers, ' +
         'medical details or payment card numbers. If the answer is not in the context, say the team will follow up and offer a call back. ' +
@@ -2124,10 +2321,50 @@ export async function updateInquiry(
   return { ok: true };
 }
 
+// ---------- public tenant lookup ----------
+
+/** Find the agency that owns a review link token (tokens are unique across all agencies). */
+export async function findTenantByReviewToken(client: Db, token: string): Promise<string | null> {
+  const res = await client.query('select tenant_id from review_requests where token = $1 limit 1', [token]);
+  return res.rows[0] ? String(res.rows[0].tenant_id) : null;
+}
+
+export async function findTenantByPaymentToken(client: Db, token: string): Promise<string | null> {
+  const res = await client.query('select tenant_id from payment_requests where token = $1 limit 1', [token]);
+  return res.rows[0] ? String(res.rows[0].tenant_id) : null;
+}
+
+export async function findTenantByLandingSlug(client: Db, slug: string): Promise<string | null> {
+  const res = await client.query('select tenant_id from landing_pages where slug = $1 and published = 1 order by created_at asc limit 1', [slug]);
+  return res.rows[0] ? String(res.rows[0].tenant_id) : null;
+}
+
+/** Resolve the agency that allows this browser origin for the public receptionist. */
+export async function resolveReceptionistTenant(client: Db, originRaw: string): Promise<string | null> {
+  const origin = originRaw.trim().replace(/\/+$/, '');
+  if (!origin) return config.tenantId;
+  const res = await client.query(
+    "select tenant_id, receptionist_allowed_origins from growth_settings where receptionist_allowed_origins is not null and receptionist_allowed_origins <> ''",
+  );
+  for (const row of res.rows) {
+    const allowed = String(row.receptionist_allowed_origins ?? '')
+      .split(/[\s,]+/)
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+    if (allowed.includes(origin)) return String(row.tenant_id);
+  }
+  return null;
+}
+
 // ---------- overview ----------
 
 export async function getGrowthOverview(client: Db, tenantId: string) {
   const settings = await getGrowthSettings(client, tenantId);
+  const cfg = await getGrowthProviderConfig(client, tenantId);
+  const billing = await getBilling(client, tenantId);
+  const platformAi = cfg.isPlatformTenant &&
+    ['OPENROUTER_API_KEY', 'GROQ_API_KEY', 'GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'POE_API_KEY', 'GLOBALGPT_API_KEY', 'AI_API_KEY']
+      .some((k) => Boolean(process.env[k]?.trim()));
   // Run one query at a time: all of them share one SQLite write transaction, and libSQL
   // does not allow parallel statements on a single transaction.
   const reviews = await listReviews(client, tenantId);
@@ -2160,11 +2397,13 @@ export async function getGrowthOverview(client: Db, tenantId: string) {
     enrollments,
     leads: leadsRes.rows as { id: string; first_name: string; last_name: string; email: string | null; status: string }[],
     status: {
-      stripe_configured: stripeConfigured(),
-      social_webhook_configured: socialStatus().webhook_configured,
-      social_worker_configured: socialStatus().worker_configured,
+      stripe_configured: Boolean(cfg.stripeKey),
+      social_webhook_configured: socialStatus(cfg).webhook_configured,
+      social_worker_configured: socialStatus(cfg).worker_configured,
+      ai_configured: Boolean(cfg.aiKey) || platformAi,
       email_ready: Boolean(mailbox),
     },
+    billing,
   };
 }
 

@@ -15,7 +15,9 @@ const BASE_URL = 'https://crm.example.test';
 
 let app: FastifyInstance;
 let ownerCookie = '';
+let ownerCsrf = '';
 let agentCookie = '';
+let agentCsrf = '';
 let phoneCounter = 0;
 const uuid = () => crypto.randomUUID();
 
@@ -35,14 +37,18 @@ async function resetDb() {
     `INSERT INTO lead_sources (id, tenant_id, source_key, label, channel) VALUES ($1, $2, 'manual', 'Manual', 'manual')`,
     [uuid(), TENANT_A],
   );
+  await db.query(`INSERT INTO tenant_subscriptions (tenant_id, plan, status) VALUES ($1, 'agency', 'active')`, [TENANT_A]);
   phoneCounter = 0;
 }
 
-async function login(email: string): Promise<string> {
+async function login(email: string): Promise<{ cookie: string; csrf: string }> {
   const res = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email, password: PASSWORD } });
   expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
   const raw = res.headers['set-cookie'];
-  return (Array.isArray(raw) ? raw[0] : String(raw)).split(';')[0];
+  return {
+    cookie: (Array.isArray(raw) ? raw[0] : String(raw)).split(';')[0],
+    csrf: String(res.json().csrf_token ?? ''),
+  };
 }
 
 async function createLead(payload: { email?: string | null; status?: string } = {}): Promise<string> {
@@ -50,7 +56,7 @@ async function createLead(payload: { email?: string | null; status?: string } = 
   const res = await app.inject({
     method: 'POST',
     url: '/api/leads',
-    headers: { cookie: ownerCookie },
+    headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf },
     payload: {
       first_name: 'Maria', last_name: 'Lopez',
       phone: `+1813555${String(phoneCounter).padStart(4, '0')}`,
@@ -68,7 +74,7 @@ async function createWorkflow(steps: Record<string, unknown>[], trigger = 'polic
   const res = await app.inject({
     method: 'POST',
     url: '/api/growth/workflows',
-    headers: { cookie: ownerCookie },
+    headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf },
     payload: { name: 'Test workflow', trigger_type: trigger, steps, enabled: false },
   });
   expect(res.statusCode, JSON.stringify(res.json())).toBe(201);
@@ -76,13 +82,13 @@ async function createWorkflow(steps: Record<string, unknown>[], trigger = 'polic
 }
 
 async function setGrowthSettings(payload: Record<string, unknown>) {
-  const res = await app.inject({ method: 'PATCH', url: '/api/growth/settings', headers: { cookie: ownerCookie }, payload });
+  const res = await app.inject({ method: 'PATCH', url: '/api/growth/settings', headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf }, payload });
   expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
 }
 
 async function addMailbox() {
   const res = await app.inject({
-    method: 'POST', url: '/api/email/mailboxes', headers: { cookie: ownerCookie },
+    method: 'POST', url: '/api/email/mailboxes', headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf },
     payload: { label: 'Reviews', email_address: 'reviews@agency.test', role: 'sender' },
   });
   expect(res.statusCode, JSON.stringify(res.json())).toBe(201);
@@ -98,8 +104,8 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await resetDb();
-  ownerCookie = await login(OWNER_EMAIL);
-  agentCookie = await login(AGENT_EMAIL);
+  ({ cookie: ownerCookie, csrf: ownerCsrf } = await login(OWNER_EMAIL));
+  ({ cookie: agentCookie, csrf: agentCsrf } = await login(AGENT_EMAIL));
 });
 
 describe('Growth workflows: waits and every step', () => {
@@ -112,7 +118,7 @@ describe('Growth workflows: waits and every step', () => {
       { type: 'email', subject: 'Checking in', body: 'Hi {{first_name}}, how is your family?' },
       { type: 'review_request' },
     ]);
-    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie } });
+    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf } });
     expect(run.statusCode, JSON.stringify(run.json())).toBe(200);
     expect(run.json().enrolled).toBe(1);
     expect(run.json().waiting).toBe(1);
@@ -154,7 +160,7 @@ describe('Growth workflows: waits and every step', () => {
     expect(done.status).toBe('done');
 
     // A second run does not duplicate tasks or reviews.
-    const again = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie } });
+    const again = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf } });
     expect(again.statusCode).toBe(200);
     expect(again.json().enrolled).toBe(0);
     expect((await db.query('SELECT id FROM lead_tasks WHERE lead_id = $1', [leadId])).rows).toHaveLength(3);
@@ -164,7 +170,7 @@ describe('Growth workflows: waits and every step', () => {
   it('does not create review requests for triggers other than policy_issued', async () => {
     await createLead({ email: 'newlead@example.com' });
     const workflowId = await createWorkflow([{ type: 'task', title: 'Call new lead' }, { type: 'review_request' }], 'new_lead');
-    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie } });
+    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf } });
     expect(run.statusCode).toBe(200);
     expect(run.json().tasks).toBe(1);
     expect(run.json().reviews).toBe(0);
@@ -178,7 +184,7 @@ describe('Growth review delay', () => {
     await addMailbox();
     const leadId = await createLead({ email: 'review@example.com', status: 'issued' });
     const workflowId = await createWorkflow([{ type: 'review_request' }]);
-    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie } });
+    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf } });
     expect(run.statusCode, JSON.stringify(run.json())).toBe(200);
     expect(run.json().reviews).toBe(1);
 
@@ -206,7 +212,7 @@ describe('Growth review delay', () => {
   it('does not auto send while review requests are off', async () => {
     const leadId = await createLead({ email: 'off@example.com', status: 'issued' });
     const workflowId = await createWorkflow([{ type: 'review_request' }]);
-    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie } });
+    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf } });
     expect(run.statusCode).toBe(200);
     const review = (await db.query('SELECT * FROM review_requests WHERE lead_id = $1', [leadId])).rows[0];
     await db.query('UPDATE review_requests SET scheduled_for = $1 WHERE id = $2', [new Date(Date.now() - 1000).toISOString(), review.id]);
@@ -285,15 +291,15 @@ describe('Admin-only Growth actions', () => {
       ['POST', `/api/growth/workflows/${workflowId}/run`, {}],
     ];
     for (const [method, url, payload] of denied) {
-      const res = await app.inject({ method: method as 'POST', url, headers: { cookie: agentCookie }, payload });
+      const res = await app.inject({ method: method as 'POST', url, headers: { cookie: agentCookie, 'x-csrf-token': agentCsrf }, payload });
       expect(res.statusCode, `${method} ${url}`).toBe(403);
     }
     const review = await app.inject({
-      method: 'POST', url: '/api/growth/reviews', headers: { cookie: agentCookie },
+      method: 'POST', url: '/api/growth/reviews', headers: { cookie: agentCookie, 'x-csrf-token': agentCsrf },
       payload: { customer_name: 'Pat Customer', customer_email: 'pat@example.com' },
     });
     expect(review.statusCode, JSON.stringify(review.json())).toBe(201);
-    const overview = await app.inject({ method: 'GET', url: '/api/growth/overview', headers: { cookie: agentCookie } });
+    const overview = await app.inject({ method: 'GET', url: '/api/growth/overview', headers: { cookie: agentCookie, 'x-csrf-token': agentCsrf } });
     expect(overview.statusCode).toBe(200);
   });
 });
@@ -301,7 +307,7 @@ describe('Admin-only Growth actions', () => {
 describe('Landing page consent and spam trap', () => {
   async function createSite(): Promise<string> {
     const res = await app.inject({
-      method: 'POST', url: '/api/growth/sites', headers: { cookie: ownerCookie },
+      method: 'POST', url: '/api/growth/sites', headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf },
       payload: { slug: 'free-quote-test', title: 'Free quote', published: true },
     });
     expect(res.statusCode, JSON.stringify(res.json())).toBe(201);

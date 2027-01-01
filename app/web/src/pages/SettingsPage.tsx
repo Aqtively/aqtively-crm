@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { api, ApiError, type Branding, type IntegrationSettings } from '../api';
+import { api, ApiError, type BillingState, type Branding, type IntegrationSettings, type PlanDef } from '../api';
 import { applyBranding, DEFAULT_BRANDING, useBranding } from '../branding';
 import { useI18n } from '../i18nContext';
 import { ScriptLibrary } from '../components/ScriptLibrary';
@@ -29,6 +29,12 @@ export function SettingsPage({ role }: { role: string }) {
   const [error, setError] = useState<string | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationSettings | null>(null);
   const [integrationsError, setIntegrationsError] = useState(false);
+  const [billing, setBilling] = useState<BillingState | null>(null);
+  const [plans, setPlans] = useState<PlanDef[]>([]);
+  const [planChoice, setPlanChoice] = useState('');
+  const [billingBusy, setBillingBusy] = useState(false);
+  const [billingSaved, setBillingSaved] = useState(false);
+  const [billingError, setBillingError] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
   const [currentPw, setCurrentPw] = useState('');
@@ -62,6 +68,35 @@ export function SettingsPage({ role }: { role: string }) {
       .then((r) => setIntegrations(r))
       .catch(() => setIntegrationsError(true));
   }, []);
+
+  useEffect(() => {
+    api
+      .billingStatus()
+      .then((r) => {
+        setBilling(r.billing);
+        setPlans(r.plans);
+        setPlanChoice(r.billing.plan);
+      })
+      .catch(() => setBillingError(true));
+  }, []);
+
+  async function savePlan() {
+    if (!planChoice) return;
+    setBillingBusy(true);
+    setBillingError(false);
+    setBillingSaved(false);
+    try {
+      const r = await api.billingUpdatePlan(planChoice);
+      setBilling(r.billing);
+      setPlans(r.plans);
+      setPlanChoice(r.billing.plan);
+      setBillingSaved(true);
+    } catch {
+      setBillingError(true);
+    } finally {
+      setBillingBusy(false);
+    }
+  }
 
   function update(patch: Partial<Branding>) {
     setSaved(false);
@@ -433,6 +468,51 @@ export function SettingsPage({ role }: { role: string }) {
           <h3>{t('push.title')} <Hint title={t('settings.hintTitle')} text={t('settings.hint.push')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
           <div className="sub">{t('push.sub')}</div>
           <PushNotifications />
+        </div>
+
+        <div className="panel panelpad">
+          <h3>{t('billing.title')}</h3>
+          <div className="sub">{t('billing.sub')}</div>
+          {billingError && !billing && <div className="form-error">{t('billing.error')}</div>}
+          {billing && (
+            <div className="stack">
+              <div className="grow-card-head">
+                <div>
+                  <b>{t('billing.current')}: {billing.plan_name}</b>
+                  <div className="helper">{t('billing.status')}: {t(`billing.status.${billing.status}`)}{billing.trial_ends_at ? ` · ${t('billing.trialEnds')}: ${new Date(billing.trial_ends_at).toLocaleDateString()}` : ''}</div>
+                </div>
+                <span className={`grow-pill ${billing.active ? 'ok' : 'bad'}`}>{t(`billing.status.${billing.status}`)}</span>
+              </div>
+              <div>
+                <div className="section-title">{t('billing.features')}</div>
+                <ul className="steps">
+                  {billing.features.map((f) => <li key={f}>{t(`billing.feature.${f}`)}</li>)}
+                </ul>
+              </div>
+              <p className="helper">{t('billing.manualNote')}</p>
+              {isAdmin ? (
+                <>
+                  <div className="field">
+                    <label htmlFor="set-plan">{t('billing.change')}</label>
+                    <select id="set-plan" value={planChoice} onChange={(e) => { setPlanChoice(e.target.value); setBillingSaved(false); }} disabled={billingBusy}>
+                      {plans.map((p) => (
+                        <option key={p.key} value={p.key}>{p.name} — ${(p.price_cents / 100).toFixed(0)}/mo</option>
+                      ))}
+                    </select>
+                    <p className="helper">{t('billing.upgradeNote')}</p>
+                  </div>
+                  <div className="logo-upload">
+                    <button type="button" className="btn primary" onClick={() => void savePlan()} disabled={billingBusy || planChoice === billing.plan}>
+                      {billingBusy ? t('settings.saving') : t('billing.save')}
+                    </button>
+                    {billingSaved && <span className="savedmsg">{t('billing.saved')}</span>}
+                  </div>
+                </>
+              ) : (
+                <p className="helper">{t('billing.adminOnly')}</p>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="panel panelpad">
