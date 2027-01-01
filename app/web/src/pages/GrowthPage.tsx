@@ -9,6 +9,7 @@ import {
   type GrowthSettings,
   type LandingPage,
   type ReviewRequest,
+  type SocialConnectionInfo,
   type SocialPost,
   type Workflow,
   type WorkflowDraft,
@@ -274,8 +275,20 @@ function ReviewsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: (
 
 // ---------- Social ----------
 const CHANNELS = ['facebook', 'instagram', 'linkedin', 'google_business', 'x', 'tiktok', 'youtube'];
+const CHANNEL_LIMIT: Record<string, number> = {
+  facebook: 63206, instagram: 2200, linkedin: 3000, google_business: 1500, x: 280, tiktok: 2200, youtube: 5000,
+};
+const CHANNEL_ICON: Record<string, string> = {
+  facebook: 'f', instagram: 'IG', linkedin: 'in', google_business: 'G', x: 'X', tiktok: '♪', youtube: '▶',
+};
+const AYRSHARE_HOME = 'https://app.ayrshare.com/';
+const AYRSHARE_KEY_URL = 'https://app.ayrshare.com/api-key';
 
-function SocialTab({ data, reload }: { data: GrowthOverview; reload: () => Promise<void> }) {
+function channelIcon(key: string): string {
+  return CHANNEL_ICON[key] ?? key.slice(0, 2).toUpperCase();
+}
+
+function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: () => Promise<void>; isAdmin: boolean }) {
   const { t } = useI18n();
   const { notice, busy, setBusy, flash } = useAction();
   const [channel, setChannel] = useState('facebook');
@@ -285,6 +298,67 @@ function SocialTab({ data, reload }: { data: GrowthOverview; reload: () => Promi
   const [scheduledAt, setScheduledAt] = useState('');
   const [topic, setTopic] = useState('');
   const [aiPosts, setAiPosts] = useState<string[]>([]);
+  const [connection, setConnection] = useState<SocialConnectionInfo | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [showKeyForm, setShowKeyForm] = useState(false);
+  const [ayrKey, setAyrKey] = useState('');
+
+  const hasAyr = Boolean(data.status.social_ayrshare_configured);
+  const hasHook = Boolean(data.status.social_webhook_configured);
+  const hasWorker = Boolean(data.status.social_worker_configured);
+  const socialReady = hasAyr || hasHook || hasWorker;
+  const provider: SocialConnectionInfo['provider'] = connection?.provider
+    ?? (hasAyr ? 'ayrshare' : hasHook ? 'webhook' : hasWorker ? 'worker' : 'none');
+  const verified = !hasAyr || !connection || connection.verified;
+  const accounts = connection?.accounts ?? [];
+
+  const checkConnection = useCallback(async () => {
+    if (!socialReady) { setConnection(null); return; }
+    setChecking(true);
+    try {
+      const info = await api.growthSocialConnection();
+      setConnection(info);
+    } catch (e) {
+      setConnection({
+        provider: hasAyr ? 'ayrshare' : hasHook ? 'webhook' : 'worker', connected: true, verified: false,
+        accounts: [], email: null, title: null, post_count: null, post_quota: null, error: errText(e, t('growth.error')),
+      });
+    } finally { setChecking(false); }
+  }, [socialReady, hasAyr, hasHook, t]);
+
+  useEffect(() => { void checkConnection(); }, [checkConnection]);
+
+  const channelLabel = (key: string) => (CHANNELS.includes(key) ? t(`growth.channel.${key}`) : key.charAt(0).toUpperCase() + key.slice(1));
+
+  async function connectAyrshare() {
+    if (!ayrKey.trim()) return;
+    setBusy('connect');
+    try {
+      await api.growthUpdateSettings({ ayrshare_api_key: ayrKey.trim() });
+      setAyrKey('');
+      setShowKeyForm(false);
+      const info = await api.growthSocialConnection();
+      setConnection(info);
+      await reload();
+      if (info.verified) {
+        flash(info.accounts.length > 0 ? t('growth.social.connectedMsg') : t('growth.social.connectedNoAccounts'));
+      } else {
+        flash(info.error || t('growth.social.verifyError'), true);
+      }
+    } catch (e) { flash(errText(e, t('growth.error')), true); } finally { setBusy(null); }
+  }
+
+  async function disconnectAyrshare() {
+    if (!window.confirm(t('growth.social.confirmDisconnect'))) return;
+    setBusy('disconnect');
+    try {
+      await api.growthUpdateSettings({ clear_ayrshare_api_key: true });
+      setConnection(null);
+      setShowKeyForm(false);
+      flash(t('growth.social.disconnected'));
+      await reload();
+    } catch (e) { flash(errText(e, t('growth.error')), true); } finally { setBusy(null); }
+  }
 
   async function create(publishNow: boolean) {
     setBusy(publishNow ? 'publish' : 'save');
@@ -321,85 +395,276 @@ function SocialTab({ data, reload }: { data: GrowthOverview; reload: () => Promi
     finally { setBusy(null); }
   }
 
-  const ready = data.status.social_webhook_configured || data.status.social_worker_configured;
+  function keyForm() {
+    return (
+      <div className="grow-keyform">
+        <label htmlFor="gs-ayr-key">{t('growth.social.apiKey')}</label>
+        <div className="copyrow">
+          <input
+            id="gs-ayr-key" type="password" autoComplete="off" value={ayrKey}
+            onChange={(e) => setAyrKey(e.target.value)} placeholder={t('growth.social.apiKeyPlaceholder')} maxLength={500}
+          />
+          <button type="button" className="btn primary" disabled={!ayrKey.trim() || busy === 'connect'} onClick={() => void connectAyrshare()}>
+            {busy === 'connect' ? t('growth.social.connecting') : t('growth.social.connectBtn')}
+          </button>
+        </div>
+        <p className="helper">{t('growth.social.apiKeyHint')}</p>
+      </div>
+    );
+  }
 
-  const socialReady = data.status.social_webhook_configured || data.status.social_worker_configured;
+  const limit = CHANNEL_LIMIT[channel] ?? 2200;
+  const overLimit = body.length > limit;
   return (
     <div className="grow-grid">
-      <SetupNote
-        tone={socialReady ? 'ok' : 'warn'}
-        title={t(socialReady ? 'growth.setup.socialOk' : 'growth.setup.socialWarn')}
-        items={socialReady
-          ? [t('growth.setup.socialOk1')]
-          : [t('growth.setup.socialWarn1'), t('growth.setup.socialWarn2')]}
-      />
-      <section className="panel panelpad">
+      <section className={`grow-connect${socialReady ? ' is-live' : ''}`}>
+        <div className="grow-connect-glow" aria-hidden="true" />
+        <div className="grow-connect-head">
+          <div className="grow-connect-id">
+            <span className="grow-connect-mark" aria-hidden="true">{socialReady ? '✓' : '↗'}</span>
+            <div>
+              <div className="grow-connect-kicker">{t('growth.social.connectKicker')}</div>
+              <h3>{t(socialReady ? 'growth.social.connectedTitle' : 'growth.social.connectTitle')}</h3>
+              <p>{t(socialReady ? 'growth.social.connectedSub' : 'growth.social.connectSub')}</p>
+            </div>
+          </div>
+          <span className={`grow-connect-status ${socialReady ? (verified ? 'ok' : 'warn') : 'off'}`}>
+            <i aria-hidden="true" />
+            {t(socialReady ? (verified ? 'growth.social.statusConnected' : 'growth.social.statusCheck') : 'growth.social.statusSetup')}
+          </span>
+        </div>
+        <div className="grow-connect-notice"><Notice n={notice} /></div>
+
+        {provider === 'ayrshare' ? (
+          <div className="grow-connect-body single">
+            <div className="grow-connect-main">
+              {connection?.error && <div className="grow-connect-alert" role="alert">{connection.error}</div>}
+              <div className="grow-provider-row">
+                <span className="grow-provider-badge">{t('growth.social.providerLabel')}: <b>{t('growth.social.providerAyrshare')}</b></span>
+                {connection?.title && <span>{connection.title}</span>}
+                {connection?.email && <span>{connection.email}</span>}
+                {connection?.post_quota != null && connection.post_count != null && (
+                  <span>{t('growth.social.quota')}: <b>{connection.post_count} / {connection.post_quota}</b></span>
+                )}
+              </div>
+              <div className="grow-accounts-title">{t('growth.social.accountsTitle')}</div>
+              {accounts.length > 0 ? (
+                <div className="grow-accounts">
+                  {accounts.map((a) => (
+                    <span className="grow-account-chip" key={a}>
+                      <span className="grow-ch-icon" data-channel={a}>{channelIcon(a)}</span>
+                      {channelLabel(a)}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <div className="grow-connect-empty">{connection?.error ? t('growth.social.verifyError') : t('growth.social.accountsEmpty')}</div>
+              )}
+              {!connection?.error && accounts.length === 0 && <p className="grow-connect-hint">{t('growth.social.connectedNoAccounts')}</p>}
+              <div className="grow-connect-actions">
+                <a className="btn primary" href={AYRSHARE_HOME} target="_blank" rel="noreferrer">{t('growth.social.manageAccounts')}</a>
+                <button type="button" className="btn" onClick={() => void checkConnection()} disabled={checking}>
+                  {checking ? t('growth.social.checking') : t('growth.social.refresh')}
+                </button>
+                {isAdmin && <button type="button" className="btn" onClick={() => setShowKeyForm((v) => !v)}>{t('growth.social.changeKey')}</button>}
+              </div>
+              {isAdmin && showKeyForm && keyForm()}
+              <details className="grow-connect-advanced">
+                <summary>{t('growth.social.advancedTitle')}</summary>
+                <p>{t('growth.social.advancedBody')}</p>
+                <button type="button" className="grow-linkbtn" onClick={() => navigateTo('growth', { tab: 'connections' })}>{t('growth.social.openConnections')}</button>
+              </details>
+              {isAdmin && (
+                <button type="button" className="grow-disconnect" onClick={() => void disconnectAyrshare()} disabled={busy === 'disconnect'}>
+                  {t('growth.social.disconnect')}
+                </button>
+              )}
+            </div>
+          </div>
+        ) : provider !== 'none' ? (
+          <div className="grow-connect-body single">
+            <div className="grow-connect-main">
+              <div className="grow-provider-row">
+                <span className="grow-provider-badge">
+                  {t('growth.social.providerLabel')}: <b>{t(provider === 'webhook' ? 'growth.social.providerWebhook' : 'growth.social.providerWorker')}</b>
+                </span>
+              </div>
+              <p className="grow-connect-hint">{t('growth.social.advancedConnected')}</p>
+              <div className="grow-connect-actions">
+                <button type="button" className="btn" onClick={() => navigateTo('growth', { tab: 'connections' })}>{t('growth.social.openConnections')}</button>
+                {isAdmin && <button type="button" className="btn primary" onClick={() => setShowKeyForm((v) => !v)}>{t('growth.social.switchTitle')}</button>}
+              </div>
+              {isAdmin && showKeyForm && keyForm()}
+            </div>
+          </div>
+        ) : !isAdmin ? (
+          <div className="grow-connect-body single"><div className="grow-connect-empty">{t('growth.social.notAdminConnect')}</div></div>
+        ) : (
+          <div className="grow-connect-body">
+            <div className="grow-connect-main">
+              <div className="grow-onboard-steps">
+                <div className="grow-onboard-step">
+                  <span className="grow-onboard-num">1</span>
+                  <div className="grow-onboard-copy">
+                    <b>{t('growth.social.step1Title')}</b>
+                    <p>{t('growth.social.step1Body')}</p>
+                  </div>
+                  <a className="btn sm" href={AYRSHARE_HOME} target="_blank" rel="noreferrer">{t('growth.social.step1Btn')}</a>
+                </div>
+                <div className="grow-onboard-step">
+                  <span className="grow-onboard-num">2</span>
+                  <div className="grow-onboard-copy">
+                    <b>{t('growth.social.step2Title')}</b>
+                    <p>{t('growth.social.step2Body')}</p>
+                  </div>
+                  <a className="btn sm" href={AYRSHARE_HOME} target="_blank" rel="noreferrer">{t('growth.social.step2Btn')}</a>
+                </div>
+                <div className="grow-onboard-step is-key">
+                  <span className="grow-onboard-num">3</span>
+                  <div className="grow-onboard-copy grow-onboard-key">
+                    <b>{t('growth.social.step3Title')}</b>
+                    <p>{t('growth.social.step3Body')}</p>
+                    {keyForm()}
+                    <a className="grow-link-light" href={AYRSHARE_KEY_URL} target="_blank" rel="noreferrer">{t('growth.social.openKeyPage')}</a>
+                  </div>
+                </div>
+              </div>
+              <details className="grow-connect-advanced">
+                <summary>{t('growth.social.advancedTitle')}</summary>
+                <p>{t('growth.social.advancedBody')}</p>
+                <button type="button" className="grow-linkbtn" onClick={() => navigateTo('growth', { tab: 'connections' })}>{t('growth.social.openConnections')}</button>
+              </details>
+            </div>
+            <aside className="grow-connect-side">
+              <div className="grow-connect-side-title">{t('growth.social.whatYouNeed')}</div>
+              <ul>
+                <li>{t('growth.social.need1')}</li>
+                <li>{t('growth.social.need2')}</li>
+                <li>{t('growth.social.need3')}</li>
+              </ul>
+              <p>{t('growth.social.secureNote')}</p>
+            </aside>
+          </div>
+        )}
+      </section>
+
+      <section className="panel panelpad grow-composer">
         <h3>{t('growth.social.newTitle')} <Hint title={t('growth.hintTitle')} text={t('growth.social.hint')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
         <div className="sub">{t('growth.social.newSub')}</div>
-        <Notice n={notice} />
-        {!ready && <div className="grow-msg">{t('growth.social.notReady')}</div>}
-        <div className="grow-form-row">
-          <div className="field">
-            <label htmlFor="gs-channel">{t('growth.social.channel')}</label>
-            <select id="gs-channel" value={channel} onChange={(e) => setChannel(e.target.value)}>
-              {CHANNELS.map((c) => <option key={c} value={c}>{t(`growth.channel.${c}`)}</option>)}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="gs-when">{t('growth.social.schedule')}</label>
-            <input id="gs-when" type="datetime-local" value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} />
+        <div className="field">
+          <label>{t('growth.social.channel')}</label>
+          <div className="grow-channels" role="group" aria-label={t('growth.social.channel')}>
+            {CHANNELS.map((c) => (
+              <button
+                key={c} type="button" className={`grow-channel${channel === c ? ' on' : ''}`}
+                aria-pressed={channel === c} data-channel={c} onClick={() => setChannel(c)}
+              >
+                <span className="grow-ch-icon" data-channel={c} aria-hidden="true">{channelIcon(c)}</span>
+                <span>{t(`growth.channel.${c}`)}</span>
+              </button>
+            ))}
           </div>
         </div>
-        <div className="field">
-          <label htmlFor="gs-topic">{t('growth.social.aiTopic')}</label>
+        <div className="grow-ai-box">
+          <div className="grow-ai-head">
+            <div>
+              <b>{t('growth.social.aiTitle')}</b>
+              <span>{t('growth.social.aiSub')}</span>
+            </div>
+          </div>
           <div className="copyrow">
-            <input id="gs-topic" value={topic} onChange={(e) => setTopic(e.target.value)} placeholder={t('growth.social.aiTopicPlaceholder')} maxLength={500} />
-            <button type="button" className="btn sm" disabled={busy === 'ai' || !topic.trim()} onClick={() => void draftAi()}>
+            <input id="gs-topic" value={topic} onChange={(e) => setTopic(e.target.value)} placeholder={t('growth.social.aiTopicPlaceholder')} maxLength={500} aria-label={t('growth.social.aiTopic')} />
+            <button type="button" className="btn sm primary" disabled={busy === 'ai' || !topic.trim()} onClick={() => void draftAi()}>
               {busy === 'ai' ? t('growth.working') : t('growth.social.aiDraft')}
             </button>
           </div>
+          {aiPosts.length > 1 && (
+            <div className="grow-ai-drafts">
+              {aiPosts.map((p, i) => (
+                <button key={i} type="button" className="grow-ai-draft" onClick={() => setBody(p)}>
+                  <b>{t('growth.social.useDraft')} {i + 1}</b>
+                  <span>{p}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
-        {aiPosts.length > 1 && (
-          <div className="grow-actions" style={{ marginTop: 0, marginBottom: 10 }}>
-            {aiPosts.map((p, i) => (
-              <button key={i} type="button" className="btn sm" onClick={() => setBody(p)}>{t('growth.social.useDraft')} {i + 1}</button>
-            ))}
-          </div>
-        )}
         <div className="field">
-          <label htmlFor="gs-body">{t('growth.social.body')}</label>
+          <div className="grow-label-row">
+            <label htmlFor="gs-body">{t('growth.social.body')}</label>
+            <span className={`grow-char-count${overLimit ? ' over' : ''}`}>{body.length} / {limit}</span>
+          </div>
           <textarea id="gs-body" rows={6} value={body} onChange={(e) => setBody(e.target.value)} maxLength={5000} placeholder={t('growth.social.bodyPlaceholder')} />
         </div>
-        <div className="grow-form-row">
-          <div className="field"><label htmlFor="gs-link">{t('growth.social.link')}</label><input id="gs-link" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://" /></div>
-          <div className="field"><label htmlFor="gs-media">{t('growth.social.media')}</label><input id="gs-media" value={media} onChange={(e) => setMedia(e.target.value)} placeholder="https://" /></div>
+        <div className="grow-preview">
+          <div className="grow-preview-label">{t('growth.social.preview')}</div>
+          <div className="grow-preview-card">
+            <div className="grow-preview-head">
+              <span className="grow-ch-icon" data-channel={channel} aria-hidden="true">{channelIcon(channel)}</span>
+              <b>{channelLabel(channel)}</b>
+            </div>
+            <div className="grow-preview-body">{body.trim() || t('growth.social.previewEmpty')}</div>
+            {(link.trim() || media.trim()) && (
+              <div className="grow-preview-meta">
+                {media.trim() && <span>{t('growth.social.mediaAttached')}</span>}
+                {link.trim() && <span className="grow-preview-link">{link.trim()}</span>}
+              </div>
+            )}
+          </div>
         </div>
+        <div className="grow-form-row">
+          <div className="field">
+            <label htmlFor="gs-when">{t('growth.social.schedule')}</label>
+            <input id="gs-when" type="datetime-local" value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} />
+            <p className="helper">{t('growth.social.scheduleHint')}</p>
+          </div>
+          <div className="field">
+            <label htmlFor="gs-link">{t('growth.social.link')}</label>
+            <input id="gs-link" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://" />
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor="gs-media">{t('growth.social.media')}</label>
+          <input id="gs-media" value={media} onChange={(e) => setMedia(e.target.value)} placeholder="https://" />
+          <p className="helper">{t('growth.social.mediaHint')}</p>
+        </div>
+        {!socialReady && <div className="grow-msg">{t('growth.social.connectFirst')}</div>}
+        {overLimit && <div className="grow-msg err">{t('growth.social.overLimit')}</div>}
         <div className="grow-actions">
-          <button type="button" className="btn" disabled={!body.trim() || busy === 'save'} onClick={() => void create(false)}>
+          <button type="button" className="btn" disabled={!body.trim() || overLimit || busy === 'save'} onClick={() => void create(false)}>
             {scheduledAt ? t('growth.social.scheduleBtn') : t('growth.social.saveDraft')}
           </button>
-          <button type="button" className="btn primary" disabled={!body.trim() || busy === 'publish'} onClick={() => void create(true)}>
+          <button type="button" className="btn primary" disabled={!body.trim() || overLimit || busy === 'publish' || !socialReady} onClick={() => void create(true)}>
             {busy === 'publish' ? t('growth.working') : t('growth.social.publishNow')}
           </button>
         </div>
       </section>
 
       <section className="panel panelpad">
-        <h3>{t('growth.social.listTitle')}</h3>
+        <h3>{t('growth.social.listTitle')} <span className="grow-tabcount">{data.social.length}</span></h3>
         <div className="sub">{t('growth.social.listSub')}</div>
         {data.social.length === 0 ? (
           <div className="grow-empty">{t('growth.social.empty')}</div>
         ) : (
           <div className="grow-list">
             {data.social.map((p: SocialPost) => (
-              <div className="grow-card" key={p.id}>
+              <div className={`grow-card grow-post${p.status === 'published' ? ' is-published' : ''}`} key={p.id}>
                 <div className="grow-card-head">
-                  <b>{t(`growth.channel.${p.channel}`)}</b>
+                  <div className="grow-post-channel">
+                    <span className="grow-ch-icon" data-channel={p.channel} aria-hidden="true">{channelIcon(p.channel)}</span>
+                    <b>{channelLabel(p.channel)}</b>
+                  </div>
                   <span className={`grow-pill ${p.status === 'published' ? 'ok' : p.status === 'failed' ? 'bad' : p.status === 'scheduled' || p.status === 'queued' ? 'warn' : 'info'}`}>
                     {t(`growth.status.${p.status}`)}
                   </span>
                 </div>
                 <div className="grow-body">{p.body}</div>
+                {(p.media_url || p.link_url) && (
+                  <div className="grow-post-attachments">
+                    {p.media_url && <span>{t('growth.social.mediaAttached')}</span>}
+                    {p.link_url && <a className="grow-link" href={p.link_url} target="_blank" rel="noreferrer">{p.link_url}</a>}
+                  </div>
+                )}
                 <div className="grow-meta">
                   {p.scheduled_at && <span>{t('growth.social.when')}: {fmtDate(p.scheduled_at)}</span>}
                   {p.published_at && <span>{t('growth.social.publishedAt')}: {fmtDate(p.published_at)}</span>}
@@ -407,7 +672,7 @@ function SocialTab({ data, reload }: { data: GrowthOverview; reload: () => Promi
                 </div>
                 <div className="grow-actions">
                   {p.status !== 'published' && (
-                    <button type="button" className="btn sm primary" disabled={busy === `pub-${p.id}`} onClick={() => void act(`pub-${p.id}`, () => api.growthPublishSocial(p.id), 'growth.social.published')}>
+                    <button type="button" className="btn sm primary" disabled={busy === `pub-${p.id}` || !socialReady} onClick={() => void act(`pub-${p.id}`, () => api.growthPublishSocial(p.id), 'growth.social.published')}>
                       {busy === `pub-${p.id}` ? t('growth.working') : t('growth.social.publishNow')}
                     </button>
                   )}
@@ -1661,6 +1926,7 @@ function ConnectionsTab({ data, reload, isAdmin }: { data: GrowthOverview; reloa
           </div>
 
           <div className="section-title">{t('growth.connections.socialTitle')}</div>
+          <div className="grow-msg" style={{ marginBottom: 12 }}>{t('growth.connections.socialSimple')}</div>
           <div className="field">
             <label htmlFor="cn-social-url">{t('growth.connections.socialUrl')}</label>
             <input id="cn-social-url" value={socialUrl} onChange={(e) => setSocialUrl(e.target.value)} placeholder="https://" maxLength={500} />
@@ -1841,7 +2107,7 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
       ) : (
         <>
           {tab === 'reviews' && <ReviewsTab data={data} reload={reload} isAdmin={isAdmin} />}
-          {tab === 'social' && <SocialTab data={data} reload={reload} />}
+          {tab === 'social' && <SocialTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'sites' && <SitesTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'forms' && <FormsTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'payments' && <PaymentsTab data={data} reload={reload} isAdmin={isAdmin} />}

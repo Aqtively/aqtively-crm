@@ -56,6 +56,7 @@ export interface GrowthSettings {
   social_publish_url: string;
   social_token_set: boolean;
   social_worker_token_set: boolean;
+  ayrshare_key_set: boolean;
   ai_api_key_set: boolean;
   ai_model: string;
   ai_base_url: string;
@@ -93,6 +94,7 @@ export async function getGrowthSettings(client: Db, tenantId: string): Promise<G
     social_publish_url: String(r.social_publish_url ?? ''),
     social_token_set: Boolean(String(r.social_publish_token ?? '').trim()),
     social_worker_token_set: Boolean(String(r.social_worker_token ?? '').trim()),
+    ayrshare_key_set: Boolean(String(r.ayrshare_api_key ?? '').trim()),
     ai_api_key_set: Boolean(String(r.ai_api_key ?? '').trim()),
     ai_model: String(r.ai_model ?? ''),
     ai_base_url: String(r.ai_base_url ?? ''),
@@ -105,6 +107,7 @@ export interface GrowthProviderConfig {
   socialUrl: string;
   socialToken: string;
   socialWorkerToken: string;
+  ayrshareKey: string;
   aiKey: string;
   aiModel: string;
   aiBaseUrl: string;
@@ -121,6 +124,7 @@ export async function getGrowthProviderConfig(client: Db, tenantId: string): Pro
     socialUrl: String(r.social_publish_url ?? '').trim() || env('SOCIAL_PUBLISH_URL'),
     socialToken: String(r.social_publish_token ?? '').trim() || env('SOCIAL_PUBLISH_TOKEN'),
     socialWorkerToken: String(r.social_worker_token ?? '').trim() || env('SOCIAL_WORKER_TOKEN'),
+    ayrshareKey: String(r.ayrshare_api_key ?? '').trim() || env('AYRSHARE_API_KEY'),
     aiKey: String(r.ai_api_key ?? '').trim(),
     aiModel: String(r.ai_model ?? '').trim() || env('AI_MODEL') || 'gpt-4o-mini',
     aiBaseUrl: String(r.ai_base_url ?? '').trim() || env('AI_BASE_URL') || 'https://api.openai.com/v1',
@@ -239,6 +243,8 @@ export const growthSettingsSchema = z.object({
   clear_social_publish_token: z.boolean().optional(),
   social_worker_token: z.string().trim().max(500).optional().nullable(),
   clear_social_worker_token: z.boolean().optional(),
+  ayrshare_api_key: z.string().trim().max(500).optional().nullable(),
+  clear_ayrshare_api_key: z.boolean().optional(),
   ai_api_key: z.string().trim().max(500).optional().nullable(),
   clear_ai_api_key: z.boolean().optional(),
   ai_model: z.string().trim().max(120).optional(),
@@ -268,6 +274,7 @@ export async function updateGrowthSettings(
   const stripeSecret = nextSecret(input.stripe_secret_key, input.clear_stripe_secret_key, (raw.stripe_secret_key as string | null) ?? null);
   const socialToken = nextSecret(input.social_publish_token, input.clear_social_publish_token, (raw.social_publish_token as string | null) ?? null);
   const socialWorkerToken = nextSecret(input.social_worker_token, input.clear_social_worker_token, (raw.social_worker_token as string | null) ?? null);
+  const ayrshareKey = nextSecret(input.ayrshare_api_key, input.clear_ayrshare_api_key, (raw.ayrshare_api_key as string | null) ?? null);
   const aiKey = nextSecret(input.ai_api_key, input.clear_ai_api_key, (raw.ai_api_key as string | null) ?? null);
   const socialUrl = input.social_publish_url === undefined ? ((raw.social_publish_url as string | null) ?? null) : cleanUrl(input.social_publish_url, null);
   const aiModel = input.ai_model === undefined ? String(raw.ai_model ?? '') : input.ai_model;
@@ -297,6 +304,7 @@ export async function updateGrowthSettings(
     social_publish_url: socialUrl ?? '',
     social_token_set: Boolean(socialToken),
     social_worker_token_set: Boolean(socialWorkerToken),
+    ayrshare_key_set: Boolean(ayrshareKey),
     ai_api_key_set: Boolean(aiKey),
     ai_model: aiModel,
     ai_base_url: aiBaseUrl,
@@ -308,7 +316,7 @@ export async function updateGrowthSettings(
        receptionist_forward_phone = $14, receptionist_sms_reply = $15, payments_enabled = $16, payment_instructions = $17,
        social_auto_publish = $18, receptionist_allowed_origins = $19,
        stripe_secret_key = $20, social_publish_url = $21, social_publish_token = $22, social_worker_token = $23,
-       ai_api_key = $24, ai_model = $25, ai_base_url = $26, updated_at = $27
+       ai_api_key = $24, ai_model = $25, ai_base_url = $26, ayrshare_api_key = $27, updated_at = $28
      where tenant_id = $1`,
     [
       tenantId, next.reviews_enabled ? 1 : 0, next.review_delay_days, next.review_subject_en, next.review_body_en,
@@ -317,7 +325,7 @@ export async function updateGrowthSettings(
       next.receptionist_after_hours, next.receptionist_forward_phone, next.receptionist_sms_reply,
       next.payments_enabled ? 1 : 0, next.payment_instructions, next.social_auto_publish ? 1 : 0,
       next.receptionist_allowed_origins, stripeSecret, socialUrl, socialToken, socialWorkerToken,
-      aiKey, aiModel, aiBaseUrl, nowIso(),
+      aiKey, aiModel, aiBaseUrl, ayrshareKey, nowIso(),
     ],
   );
   await client.query(
@@ -814,6 +822,7 @@ export async function resolveSocialWorkerTenant(token: unknown): Promise<{ tenan
 
 export function socialStatus(cfg: GrowthProviderConfig) {
   return {
+    ayrshare_configured: Boolean(cfg.ayrshareKey),
     webhook_configured: Boolean(cfg.socialUrl),
     worker_configured: Boolean(cfg.socialWorkerToken),
   };
@@ -821,26 +830,139 @@ export function socialStatus(cfg: GrowthProviderConfig) {
 
 type SocialPublishResult = { ok: boolean; externalId: string | null; errorText: string };
 
+type PreparedSocialPublish =
+  | { kind: 'done'; post: SocialPost }
+  | { kind: 'webhook'; post: SocialPost; webhook: string; token: string }
+  | { kind: 'ayrshare'; post: SocialPost; apiKey: string }
+  | { kind: 'worker'; post: SocialPost };
+
+const AYRSHARE_API = 'https://api.ayrshare.com/api';
+const AYRSHARE_PLATFORM: Record<SocialChannel, string> = {
+  facebook: 'facebook',
+  instagram: 'instagram',
+  linkedin: 'linkedin',
+  google_business: 'gmb',
+  x: 'twitter',
+  tiktok: 'tiktok',
+  youtube: 'youtube',
+};
+const AYRSHARE_CHANNEL: Record<string, string> = { gmb: 'google_business', twitter: 'x', google_business: 'google_business', x: 'x' };
+
+function normalizeAyrshareAccounts(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    let raw = '';
+    if (typeof item === 'string') raw = item;
+    else if (item && typeof item === 'object') {
+      const row = item as Record<string, unknown>;
+      raw = String(row.platform ?? row.network ?? row.name ?? row.channel ?? '');
+    }
+    const key = raw.trim().toLowerCase();
+    if (!key) continue;
+    const mapped = AYRSHARE_CHANNEL[key] ?? key;
+    if (!out.includes(mapped)) out.push(mapped);
+  }
+  return out;
+}
+
+function numberOrNull(value: unknown): number | null {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+interface AyrshareProfile {
+  accounts: string[];
+  email: string | null;
+  title: string | null;
+  postCount: number | null;
+  postQuota: number | null;
+}
+
+async function fetchAyrshareProfile(apiKey: string): Promise<AyrshareProfile> {
+  let res: Response;
+  try {
+    res = await fetch(`${AYRSHARE_API}/user`, {
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    throw new DomainError('social_connection_failed', 502, 'Could not reach Ayrshare. Try again in a moment.');
+  }
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) {
+      throw new DomainError('social_key_rejected', 422, 'Ayrshare did not accept this API key. Copy the key again from Ayrshare > API Key.');
+    }
+    throw new DomainError('social_connection_failed', 502, `Ayrshare returned an error (${res.status}). Try again.`);
+  }
+  if (data.status === 'error') {
+    const msg = typeof data.message === 'string' ? data.message.slice(0, 200) : 'Ayrshare rejected the request.';
+    throw new DomainError('social_connection_failed', 502, msg);
+  }
+  const active = normalizeAyrshareAccounts(data.activeSocialAccounts);
+  const linked = normalizeAyrshareAccounts(data.linkedSocialAccounts);
+  return {
+    accounts: active.length > 0 ? active : linked,
+    email: typeof data.email === 'string' && data.email ? data.email : null,
+    title: typeof data.title === 'string' && data.title ? data.title : null,
+    postCount: numberOrNull(data.monthlyPostCount),
+    postQuota: numberOrNull(data.monthlyPostQuota),
+  };
+}
+
+export interface SocialConnectionInfo {
+  provider: 'ayrshare' | 'webhook' | 'worker' | 'none';
+  connected: boolean;
+  verified: boolean;
+  accounts: string[];
+  email: string | null;
+  title: string | null;
+  post_count: number | null;
+  post_quota: number | null;
+  error: string | null;
+}
+
+/** Connection summary for the Social tab. Ayrshare is checked live; the key never leaves the server. */
+export async function getSocialConnectionFlow(tenantId: string): Promise<SocialConnectionInfo> {
+  const cfg = await providerConfigForTenant(tenantId);
+  const empty = { accounts: [] as string[], email: null, title: null, post_count: null, post_quota: null };
+  if (cfg.ayrshareKey) {
+    try {
+      const profile = await fetchAyrshareProfile(cfg.ayrshareKey);
+      return {
+        provider: 'ayrshare', connected: true, verified: true,
+        accounts: profile.accounts, email: profile.email, title: profile.title,
+        post_count: profile.postCount, post_quota: profile.postQuota, error: null,
+      };
+    } catch (e) {
+      const msg = e instanceof DomainError ? e.message : 'Could not verify the Ayrshare key.';
+      return { provider: 'ayrshare', connected: true, verified: false, ...empty, error: msg };
+    }
+  }
+  if (cfg.socialUrl) return { provider: 'webhook', connected: true, verified: true, ...empty, error: null };
+  if (cfg.socialWorkerToken) return { provider: 'worker', connected: true, verified: true, ...empty, error: null };
+  return { provider: 'none', connected: false, verified: false, ...empty, error: null };
+}
+
 async function prepareSocialPublish(
   client: Db,
   tenantId: string,
   id: string,
-): Promise<{ post: SocialPost; needsWebhook: boolean; webhook: string; token: string }> {
+): Promise<PreparedSocialPublish> {
   const cur = await client.query('select * from social_posts where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
   const row = cur.rows[0];
   if (!row) throw new DomainError('not_found', 404, 'Post not found.');
-  if (row.status === 'published') return { post: mapSocial(row), needsWebhook: false, webhook: '', token: '' };
+  if (row.status === 'published') return { kind: 'done', post: mapSocial(row) };
   const cfg = await getGrowthProviderConfig(client, tenantId);
-  const webhook = cfg.socialUrl;
-  if (!webhook) {
-    if (!cfg.socialWorkerToken) {
-      throw new DomainError('social_not_configured', 409, 'Add your social webhook address or worker token in Growth settings to publish posts. You can still save posts and schedule them.');
-    }
+  if (cfg.ayrshareKey) return { kind: 'ayrshare', post: mapSocial(row), apiKey: cfg.ayrshareKey };
+  if (cfg.socialUrl) return { kind: 'webhook', post: mapSocial(row), webhook: cfg.socialUrl, token: cfg.socialToken };
+  if (cfg.socialWorkerToken) {
     await client.query("update social_posts set status = 'queued', error = null, updated_at = $1 where id = $2 and tenant_id = $3", [nowIso(), id, tenantId]);
     const next = await client.query('select * from social_posts where id = $1 and tenant_id = $2', [id, tenantId]);
-    return { post: mapSocial(next.rows[0]), needsWebhook: false, webhook: '', token: '' };
+    return { kind: 'worker', post: mapSocial(next.rows[0]) };
   }
-  return { post: mapSocial(row), needsWebhook: row.status === 'published' ? false : true, webhook, token: cfg.socialToken };
+  throw new DomainError('social_not_configured', 409, 'Connect a social account in the Social tab first. You can still save posts as drafts.');
 }
 
 /** Network call only. Run this outside a database transaction. */
@@ -882,6 +1004,48 @@ async function sendSocialWebhook(webhook: string, token: string, post: SocialPos
   return { ok, externalId, errorText };
 }
 
+/** Publish one post through Ayrshare. Runs outside a database transaction. */
+async function sendAyrsharePost(apiKey: string, post: SocialPost): Promise<SocialPublishResult> {
+  const text = post.link_url && !post.body.includes(post.link_url) ? `${post.body}\n\n${post.link_url}` : post.body;
+  const payload: Record<string, unknown> = {
+    post: text,
+    platforms: [AYRSHARE_PLATFORM[post.channel]],
+  };
+  if (post.media_url) payload.mediaUrls = [post.media_url];
+  if (post.channel === 'youtube') {
+    const title = (post.body.split('\n')[0] || 'Aqtively post').replace(/\s+/g, ' ').trim().slice(0, 95);
+    payload.youTubeOptions = { title: title || 'Aqtively post', visibility: 'public' };
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${AYRSHARE_API}/post`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch {
+    return { ok: false, externalId: null, errorText: 'network_error' };
+  }
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    const errs = Array.isArray(data.errors) ? data.errors : [];
+    const first = errs[0] && typeof errs[0] === 'object' ? (errs[0] as Record<string, unknown>).message : null;
+    const message = typeof first === 'string' && first ? first : typeof data.message === 'string' && data.message ? data.message : `http_${res.status}`;
+    return { ok: false, externalId: null, errorText: message.slice(0, 300) };
+  }
+  const errors = Array.isArray(data.errors) ? data.errors : [];
+  const postIds = Array.isArray(data.postIds) ? data.postIds : [];
+  if (data.status === 'error' || (errors.length > 0 && postIds.length === 0) || postIds.length === 0) {
+    const first = errors[0] && typeof errors[0] === 'object' ? (errors[0] as Record<string, unknown>).message : null;
+    const message = typeof first === 'string' && first ? first : typeof data.message === 'string' && data.message ? data.message : 'Ayrshare did not publish the post.';
+    return { ok: false, externalId: null, errorText: message.slice(0, 300) };
+  }
+  const firstPost = postIds[0] && typeof postIds[0] === 'object' ? (postIds[0] as Record<string, unknown>) : null;
+  const externalId = data.id ?? firstPost?.id ?? firstPost?.postId ?? firstPost?.postUrl ?? null;
+  return { ok: true, externalId: externalId == null ? null : String(externalId), errorText: '' };
+}
+
 async function finishSocialPublish(client: Db, tenantId: string, id: string, result: SocialPublishResult): Promise<{ post: SocialPost; error: string | null }> {
   if (result.ok) {
     await client.query(
@@ -898,22 +1062,27 @@ async function finishSocialPublish(client: Db, tenantId: string, id: string, res
   return { post: mapSocial(next.rows[0]), error: result.ok ? null : result.errorText };
 }
 
-/** Publish one post. Each database step is short; the webhook call runs outside any transaction. */
+/** Publish one post. Each database step is short; the provider call runs outside any transaction. */
 export async function publishSocialPostFlow(tenantId: string, id: string): Promise<SocialPost> {
   const prepared = await withTenant(tenantId, (c) => prepareSocialPublish(c, tenantId, id));
-  if (!prepared.needsWebhook) return prepared.post;
-  const result = await sendSocialWebhook(prepared.webhook, prepared.token, prepared.post);
+  if (prepared.kind === 'done' || prepared.kind === 'worker') return prepared.post;
+  const result = prepared.kind === 'ayrshare'
+    ? await sendAyrsharePost(prepared.apiKey, prepared.post)
+    : await sendSocialWebhook(prepared.webhook, prepared.token, prepared.post);
   const out = await withTenant(tenantId, (c) => finishSocialPublish(c, tenantId, id, result));
   if (out.error !== null) {
-    throw new DomainError('social_publish_failed', 502, `The social webhook failed (${out.error}). Check your social webhook settings in Growth.`);
+    const message = prepared.kind === 'ayrshare'
+      ? `Ayrshare could not publish this post: ${out.error}. Open Ayrshare to check your linked account and permissions.`
+      : `The social webhook failed (${out.error}). Check your social webhook settings in Connections.`;
+    throw new DomainError('social_publish_failed', 502, message);
   }
   return out.post;
 }
 
-/** Timer hook: publish due posts when a webhook is configured. Worker tokens use the claim routes instead. */
+/** Timer hook: publish due posts when Ayrshare or a webhook is configured. Worker tokens use the claim routes instead. */
 export async function processDueSocialPosts(tenantId: string): Promise<number> {
   const cfg = await providerConfigForTenant(tenantId);
-  if (!cfg.socialUrl) return 0;
+  if (!cfg.socialUrl && !cfg.ayrshareKey) return 0;
   const due = await withTenant(tenantId, (c) =>
     c.query(
       "select id from social_posts where tenant_id = $1 and status = 'scheduled' and scheduled_at is not null and scheduled_at <= $2 order by scheduled_at asc limit 10",
@@ -2624,6 +2793,7 @@ export async function getGrowthOverview(client: Db, tenantId: string) {
     leads: leadsRes.rows as { id: string; first_name: string; last_name: string; email: string | null; status: string }[],
     status: {
       stripe_configured: Boolean(cfg.stripeKey),
+      social_ayrshare_configured: socialStatus(cfg).ayrshare_configured,
       social_webhook_configured: socialStatus(cfg).webhook_configured,
       social_worker_configured: socialStatus(cfg).worker_configured,
       ai_configured: Boolean(cfg.aiKey) || platformAi,

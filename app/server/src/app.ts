@@ -100,7 +100,7 @@ import {
   fetchStripeSessionPaid, getGrowthOverview, getPaymentRequest, getPaymentRequestByToken, getPublicLandingPage,
   getPublicPayment, getPublicReview, growthSettingsSchema, landingPageSchema, landingPageUpdateSchema,
   landingSubmitSchema, listInquiries, markPaymentPaid, missedCallSchema, paymentCreateSchema,
-  getGrowthSettings, processDueReviewRequests, processDueSocialPosts, publishSocialPostFlow, receptionistAnswerFlow, receptionistChatSchema, recordMissedCall,
+  getGrowthSettings, getSocialConnectionFlow, processDueReviewRequests, processDueSocialPosts, publishSocialPostFlow, receptionistAnswerFlow, receptionistChatSchema, recordMissedCall,
   renderLandingHtml, renderPaymentHtml, reportScheduleSchema, reportScheduleUpdateInputSchema, reviewCreateSchema,
   reviewPageHtml, reviewSubmitSchema, reviewUpdateRequestSchema, runDueReportSchedules, runDueWorkflowEnrollments,
   runEnabledWorkflows, runWorkflowNow, saveStripeCheckout, sendReportSchedule, sendReviewRequest, socialDraftSchema,
@@ -3532,6 +3532,16 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
       return await withTenant(tenantIdOf(req), (c) => deleteReviewRequest(c, tenantIdOf(req), id));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.get('/api/growth/social/connection', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    try {
+      return await getSocialConnectionFlow(tenantIdOf(req));
     } catch (e) {
       return growthError(reply, e);
     }

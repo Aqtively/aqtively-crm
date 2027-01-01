@@ -2285,6 +2285,7 @@ export const api = {
   growthUpdateReview: (id: string, payload: { reply?: string | null; status?: string }) =>
     request<{ review: ReviewRequest }>(`/api/growth/reviews/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   growthDeleteReview: (id: string) => request<{ ok: true }>(`/api/growth/reviews/${id}`, { method: 'DELETE' }),
+  growthSocialConnection: () => request<SocialConnectionInfo>('/api/growth/social/connection'),
   growthCreateSocial: (payload: SocialPostPayload) =>
     request<{ post: SocialPost }>('/api/growth/social/posts', { method: 'POST', body: JSON.stringify(payload) }),
   growthSocialAi: (payload: { topic: string; channel: string; count?: number; model?: string | null }) =>
@@ -2372,6 +2373,7 @@ export interface GrowthSettings {
   social_publish_url: string;
   social_token_set: boolean;
   social_worker_token_set: boolean;
+  ayrshare_key_set: boolean;
   ai_api_key_set: boolean;
   ai_model: string;
   ai_base_url: string;
@@ -2382,6 +2384,8 @@ export interface GrowthSettings {
   clear_social_publish_token?: boolean;
   social_worker_token?: string;
   clear_social_worker_token?: boolean;
+  ayrshare_api_key?: string;
+  clear_ayrshare_api_key?: boolean;
   ai_api_key?: string;
   clear_ai_api_key?: boolean;
 }
@@ -2402,6 +2406,18 @@ export interface ReviewRequest {
   created_at: string;
   sent_at: string | null;
   responded_at: string | null;
+}
+
+export interface SocialConnectionInfo {
+  provider: 'ayrshare' | 'webhook' | 'worker' | 'none';
+  connected: boolean;
+  verified: boolean;
+  accounts: string[];
+  email: string | null;
+  title: string | null;
+  post_count: number | null;
+  post_quota: number | null;
+  error: string | null;
 }
 
 export interface SocialPost {
@@ -2635,6 +2651,7 @@ export interface GrowthOverview {
   leads: { id: string; first_name: string; last_name: string; email: string | null; status: string }[];
   status: {
     stripe_configured: boolean;
+    social_ayrshare_configured: boolean;
     social_webhook_configured: boolean;
     social_worker_configured: boolean;
     ai_configured: boolean;

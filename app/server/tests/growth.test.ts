@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app.js';
 import { client, db, closeDb, withTenant } from '../src/db.js';
@@ -579,5 +579,98 @@ describe('Workflow event triggers and real email send', () => {
     const task = await db.query("SELECT title FROM lead_tasks WHERE tenant_id = $1 AND lead_id = $2 AND source = 'workflow'", [TENANT_A, leadId]);
     expect(task.rows).toHaveLength(1);
     expect(String(task.rows[0].title)).toBe('Reply to Maria review');
+  });
+});
+
+describe('Simple social connection with Ayrshare', () => {
+  it('saves the Ayrshare key without exposing it and verifies linked social accounts', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      expect(String(input)).toBe('https://api.ayrshare.com/api/user');
+      const headers = init?.headers as Record<string, string>;
+      expect(headers.Authorization).toBe('Bearer ayr_test_key');
+      return new Response(JSON.stringify({
+        email: 'owner@agency.test', title: 'Agency',
+        activeSocialAccounts: ['facebook', 'instagram', 'gmb', 'twitter'],
+        monthlyPostCount: 4, monthlyPostQuota: 100,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    try {
+      const saved = await app.inject({
+        method: 'PATCH', url: '/api/growth/settings', headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf },
+        payload: { ayrshare_api_key: 'ayr_test_key' },
+      });
+      expect(saved.statusCode, JSON.stringify(saved.json())).toBe(200);
+      expect(saved.body).not.toContain('ayr_test_key');
+      expect(saved.json().settings.ayrshare_key_set).toBe(true);
+
+      const overview = await app.inject({ method: 'GET', url: '/api/growth/overview', headers: { cookie: ownerCookie } });
+      expect(overview.json().status.social_ayrshare_configured).toBe(true);
+
+      const conn = await app.inject({ method: 'GET', url: '/api/growth/social/connection', headers: { cookie: ownerCookie } });
+      expect(conn.statusCode, JSON.stringify(conn.json())).toBe(200);
+      expect(conn.json()).toMatchObject({
+        provider: 'ayrshare', connected: true, verified: true,
+        email: 'owner@agency.test', title: 'Agency', post_count: 4, post_quota: 100, error: null,
+      });
+      expect(conn.json().accounts).toEqual(['facebook', 'instagram', 'google_business', 'x']);
+      expect(conn.body).not.toContain('ayr_test_key');
+    } finally { fetchMock.mockRestore(); }
+  });
+
+  it('publishes a post through Ayrshare and stores the external post id', async () => {
+    await setGrowthSettings({ ayrshare_api_key: 'ayr_publish_key' });
+    const calls: { headers: Record<string, string>; body: Record<string, unknown> }[] = [];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      expect(String(input)).toBe('https://api.ayrshare.com/api/post');
+      calls.push({ headers: init?.headers as Record<string, string>, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return new Response(JSON.stringify({
+        status: 'success',
+        postIds: [{ platform: 'instagram', id: 'ig_123', postUrl: 'https://instagram.com/p/abc' }],
+        id: 'ayr_post_1',
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST', url: '/api/growth/social/posts', headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf },
+        payload: {
+          channel: 'instagram', body: 'Hello from the agency',
+          link_url: 'https://agency.example/quote', media_url: 'https://cdn.example/img.jpg', publish_now: true,
+        },
+      });
+      expect(res.statusCode, JSON.stringify(res.json())).toBe(201);
+      expect(res.json().post.status).toBe('published');
+      expect(res.json().post.external_id).toBe('ayr_post_1');
+      expect(calls).toHaveLength(1);
+      expect(calls[0].headers.Authorization).toBe('Bearer ayr_publish_key');
+      expect(calls[0].body).toMatchObject({
+        post: 'Hello from the agency\n\nhttps://agency.example/quote',
+        platforms: ['instagram'],
+        mediaUrls: ['https://cdn.example/img.jpg'],
+      });
+    } finally { fetchMock.mockRestore(); }
+  });
+
+  it('shows a clear error when Ayrshare rejects the key and lets the owner disconnect', async () => {
+    await setGrowthSettings({ ayrshare_api_key: 'ayr_bad_key' });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ status: 'error', message: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } }),
+    );
+    try {
+      const conn = await app.inject({ method: 'GET', url: '/api/growth/social/connection', headers: { cookie: ownerCookie } });
+      expect(conn.statusCode).toBe(200);
+      expect(conn.json().provider).toBe('ayrshare');
+      expect(conn.json().verified).toBe(false);
+      expect(String(conn.json().error)).toContain('did not accept this API key');
+      expect(conn.body).not.toContain('ayr_bad_key');
+
+      const cleared = await app.inject({
+        method: 'PATCH', url: '/api/growth/settings', headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf },
+        payload: { clear_ayrshare_api_key: true },
+      });
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json().settings.ayrshare_key_set).toBe(false);
+      const overview = await app.inject({ method: 'GET', url: '/api/growth/overview', headers: { cookie: ownerCookie } });
+      expect(overview.json().status.social_ayrshare_configured).toBe(false);
+    } finally { fetchMock.mockRestore(); }
   });
 });
