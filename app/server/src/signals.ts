@@ -23,6 +23,8 @@ const env = (name: string) => (process.env[name] ?? '').trim();
 
 export interface SignalSourceDef {
   key: string;
+  state: string;
+  state_name: string;
   label: string;
   description: string;
   cadence: 'weekly';
@@ -33,6 +35,8 @@ export interface SignalSourceDef {
 export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
   {
     key: 'fl_dbpr_construction',
+    state: 'FL',
+    state_name: 'Florida',
     label: 'Florida DBPR construction licenses',
     description:
       'Weekly public file of Florida construction and trade licensees from the Department of Business and Professional Regulation. Finds new licenses and businesses open 15+ years. The file has no phone or email.',
@@ -40,7 +44,42 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
     interval_days: 7,
     dataset_url: 'https://www2.myfloridalicense.com/sto/file_download/extracts/CONSTRUCTIONLICENSE_1.csv',
   },
+  {
+    key: 'wa_lni_construction',
+    state: 'WA',
+    state_name: 'Washington',
+    label: 'Washington L&I contractor licenses',
+    description:
+      'Weekly public file of Washington contractors from the Department of Labor & Industries. Finds new licenses and businesses licensed 15+ years. License type codes include CC (construction), EC (electrical) and PC (plumbing). The file has no email.',
+    cadence: 'weekly',
+    interval_days: 7,
+    dataset_url: 'https://data.wa.gov/api/v3/views/m8qx-ubtq/export.csv?accessType=DOWNLOAD',
+  },
 ];
+
+export interface SignalSourceCatalogItem {
+  key: string;
+  state: string;
+  state_name: string;
+  label: string;
+  description: string;
+  cadence: string;
+  interval_days: number;
+  dataset_url: string;
+}
+
+function catalogItem(def: SignalSourceDef): SignalSourceCatalogItem {
+  return {
+    key: def.key,
+    state: def.state,
+    state_name: def.state_name,
+    label: def.label,
+    description: def.description,
+    cadence: def.cadence,
+    interval_days: def.interval_days,
+    dataset_url: def.dataset_url,
+  };
+}
 
 export interface SignalSourceConfig {
   cities: string[];
@@ -137,6 +176,8 @@ export function signalWorkerAuthorized(token: unknown): boolean {
 
 export interface SignalSource {
   key: string;
+  state: string;
+  state_name: string;
   label: string;
   description: string;
   cadence: string;
@@ -207,6 +248,8 @@ function publicSource(def: SignalSourceDef, row: Record<string, any>, now = Date
   const due = !nextRun || Date.parse(nextRun) <= now;
   return {
     key: def.key,
+    state: def.state,
+    state_name: def.state_name,
     label: def.label,
     description: def.description,
     cadence: def.cadence,
@@ -273,22 +316,65 @@ function publicEvent(row: Record<string, any>): SignalEvent {
 
 // ---------- Source settings ----------
 
-async function ensureSourceRows(client: Db, tenantId: string): Promise<void> {
-  for (const def of SIGNAL_SOURCE_DEFS) {
-    await client.query(
-      `insert into signal_sources (tenant_id, key, enabled, config) values ($1, $2, 0, $3)
-       on conflict (tenant_id, key) do nothing`,
-      [tenantId, def.key, JSON.stringify(DEFAULT_SIGNAL_CONFIG)],
-    );
-  }
-}
-
+// States are added by the owner from the state picker. Nothing is added on its own.
 export async function listSignalSources(client: Db, tenantId: string): Promise<SignalSource[]> {
-  await ensureSourceRows(client, tenantId);
   const res = await client.query('select * from signal_sources where tenant_id = $1', [tenantId]);
   const byKey = new Map(res.rows.map((r) => [String(r.key), r]));
   const now = Date.now();
-  return SIGNAL_SOURCE_DEFS.map((def) => publicSource(def, byKey.get(def.key) ?? {}, now));
+  return SIGNAL_SOURCE_DEFS.filter((def) => byKey.has(def.key)).map((def) => publicSource(def, byKey.get(def.key)!, now));
+}
+
+export async function addSignalSource(
+  client: Db,
+  tenantId: string,
+  key: string,
+  userId: string | null,
+  ip?: string | null,
+): Promise<SignalSource> {
+  const def = defOf(key);
+  if (!def) throw new DomainError('not_found', 404, 'Signal source not found.');
+  const existing = await client.query('select key from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, key]);
+  if (existing.rows[0]) throw new DomainError('source_exists', 409, 'This state source is already added.');
+  const now = nowIso();
+  await client.query(
+    `insert into signal_sources (tenant_id, key, enabled, config, updated_by, updated_at)
+     values ($1, $2, 0, $3, $4, $5)`,
+    [tenantId, key, JSON.stringify(DEFAULT_SIGNAL_CONFIG), userId, now],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'signal_source.added', 'signal_source', $3, $4, $5)`,
+    [tenantId, userId, key, JSON.stringify({ state: def.state }), ip ?? null],
+  );
+  const row = await client.query('select * from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, key]);
+  return publicSource(def, row.rows[0], Date.parse(now));
+}
+
+export async function removeSignalSource(
+  client: Db,
+  tenantId: string,
+  key: string,
+  userId: string | null,
+  ip?: string | null,
+): Promise<{ key: string; removed: boolean }> {
+  const def = defOf(key);
+  if (!def) throw new DomainError('not_found', 404, 'Signal source not found.');
+  const cur = await client.query('select key from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, key]);
+  if (!cur.rows[0]) throw new DomainError('not_found', 404, 'Signal source not found.');
+  const events = await client.query('delete from signal_events where tenant_id = $1 and source_key = $2', [tenantId, key]);
+  const runs = await client.query('delete from signal_runs where tenant_id = $1 and source_key = $2', [tenantId, key]);
+  const raw = await client.query('delete from signal_raw where tenant_id = $1 and source_key = $2', [tenantId, key]);
+  await client.query('delete from signal_sources where tenant_id = $1 and key = $2', [tenantId, key]);
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'signal_source.removed', 'signal_source', $3, $4, $5)`,
+    [
+      tenantId, userId, key,
+      JSON.stringify({ state: def.state, events: events.rowCount ?? 0, runs: runs.rowCount ?? 0, raw: raw.rowCount ?? 0 }),
+      ip ?? null,
+    ],
+  );
+  return { key, removed: true };
 }
 
 export async function updateSignalSource(
@@ -301,9 +387,9 @@ export async function updateSignalSource(
 ): Promise<SignalSource> {
   const def = defOf(key);
   if (!def) throw new DomainError('not_found', 404, 'Signal source not found.');
-  await ensureSourceRows(client, tenantId);
   const curRes = await client.query('select * from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, key]);
-  const cur = curRes.rows[0] ?? {};
+  const cur = curRes.rows[0];
+  if (!cur) throw new DomainError('not_found', 404, 'Signal source not found.');
   const curConfig = sanitizeSignalConfig(safeParse(cur.config));
   const hasInputConfig = input.config && typeof input.config === 'object';
   const mergedConfig = hasInputConfig ? sanitizeSignalConfig({ ...curConfig, ...input.config }) : curConfig;
@@ -345,7 +431,6 @@ export async function requestSignalRun(
 ): Promise<SignalSource> {
   const def = defOf(key);
   if (!def) throw new DomainError('not_found', 404, 'Signal source not found.');
-  await ensureSourceRows(client, tenantId);
   const curRes = await client.query('select * from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, key]);
   const cur = curRes.rows[0];
   if (!cur || !cur.enabled) throw new DomainError('source_disabled', 422, 'Turn on the source first.');
@@ -374,7 +459,6 @@ export interface SignalJob {
 }
 
 export async function claimSignalRun(client: Db, tenantId: string, workerId: string): Promise<{ job: SignalJob | null }> {
-  await ensureSourceRows(client, tenantId);
   const now = new Date();
   const nowText = now.toISOString();
   const res = await client.query(
@@ -505,19 +589,26 @@ async function findMatchingBusinessId(client: Db, tenantId: string, businessName
   return null;
 }
 
-async function createBusinessFromSignal(client: Db, tenantId: string, payload: SignalPayload): Promise<string> {
+function sourceMeta(sourceKey: string): { short: string; tag: string } {
+  if (sourceKey === 'fl_dbpr_construction') return { short: 'Florida DBPR construction', tag: 'FL DBPR' };
+  if (sourceKey === 'wa_lni_construction') return { short: 'Washington L&I contractor', tag: 'WA L&I' };
+  return { short: 'Public record', tag: 'public record' };
+}
+
+async function createBusinessFromSignal(client: Db, tenantId: string, sourceKey: string, payload: SignalPayload): Promise<string> {
   const businessId = uuid();
   const businessName = payload.business_name;
   const dbaValue = payload.dba && payload.dba !== businessName ? payload.dba : null;
   const licenseLabel = payload.license_number ?? payload.external_id;
-  const notes = `Added from public record: Florida DBPR construction license ${licenseLabel}. Source: ${payload.source_url}`;
+  const meta = sourceMeta(sourceKey);
+  const notes = `Added from public record: ${meta.short} license ${licenseLabel}. Source: ${payload.source_url}`;
   await client.query(
     `insert into businesses (id, tenant_id, name, dba, entity_type, industry, website, phone, email, address_line1, city, state, zip,
        years_open, employees, annual_revenue, net_profit, total_debt, business_value, valuation_source, buy_sell_status, stage, language, lead_id, notes)
      values ($1, $2, $3, $4, null, $5, null, null, null, $6, $7, $8, $9, null, null, null, null, null, null, null, 'none', 'lead', 'en', null, $10)`,
     [
       businessId, tenantId, businessName, dbaValue,
-      payload.occupation_code ? `Construction / trades (FL DBPR ${payload.occupation_code})` : 'Construction / trades',
+      payload.occupation_code ? `Construction / trades (${meta.tag} ${payload.occupation_code})` : `Construction / trades (${meta.tag})`,
       payload.address_line1, payload.city, payload.state ?? 'FL', payload.zip, notes,
     ],
   );
@@ -622,7 +713,7 @@ export async function completeSignalRun(
     // Match an existing Business Protection record by name, then add one if allowed.
     let businessId = await findMatchingBusinessId(client, tenantId, businessName, payload.zip);
     if (!businessId && sourceConfig.auto_create_business && businessesCreated < sourceConfig.max_businesses_per_run) {
-      businessId = await createBusinessFromSignal(client, tenantId, payload);
+      businessId = await createBusinessFromSignal(client, tenantId, sourceKey, payload);
       businessesCreated += 1;
     }
 
@@ -673,12 +764,14 @@ export async function getSignalsOverview(
   tenantId: string,
 ): Promise<{
   sources: SignalSource[];
+  catalog: SignalSourceCatalogItem[];
   events: SignalEvent[];
   runs: SignalRun[];
   counts: { new: number; dismissed: number; total: number };
   worker_configured: boolean;
 }> {
   const sources = await listSignalSources(client, tenantId);
+  const catalog = SIGNAL_SOURCE_DEFS.map(catalogItem);
   const eventsRes = await client.query(
     `select * from signal_events where tenant_id = $1 and status != 'dismissed' order by found_at desc, id desc limit 100`,
     [tenantId],
@@ -700,6 +793,7 @@ export async function getSignalsOverview(
   }
   return {
     sources,
+    catalog,
     events: eventsRes.rows.map(publicEvent),
     runs: runsRes.rows.map(publicRun),
     counts,
@@ -773,7 +867,7 @@ export async function addSignalEventToBusiness(
   let businessId = await findMatchingBusinessId(client, tenantId, payload.business_name, payload.zip);
   let created = false;
   if (!businessId) {
-    businessId = await createBusinessFromSignal(client, tenantId, payload);
+    businessId = await createBusinessFromSignal(client, tenantId, String(cur.source_key), payload);
     created = true;
   }
   const now = nowIso();

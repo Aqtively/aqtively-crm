@@ -1428,6 +1428,8 @@ export interface SignalSourceConfig {
 
 export interface SignalSource {
   key: string;
+  state: string;
+  state_name: string;
   label: string;
   description: string;
   cadence: string;
@@ -1481,8 +1483,20 @@ export interface SignalRun {
   error: string | null;
 }
 
+export interface SignalSourceCatalogItem {
+  key: string;
+  state: string;
+  state_name: string;
+  label: string;
+  description: string;
+  cadence: string;
+  interval_days: number;
+  dataset_url: string;
+}
+
 export interface SignalsOverview {
   sources: SignalSource[];
+  catalog: SignalSourceCatalogItem[];
   events: SignalEvent[];
   runs: SignalRun[];
   counts: { new: number; dismissed: number; total: number };
@@ -2021,6 +2035,15 @@ export const api = {
   businessCoachLatest: (businessId: string) =>
     request<{ brief: BusinessCoachBrief | null }>(`/api/businesses/${businessId}/coach-brief`),
   signalsOverview: () => request<SignalsOverview>('/api/signals/overview'),
+  addSignalSource: (key: string) =>
+    request<{ source: SignalSource }>('/api/signals/sources', {
+      method: 'POST',
+      body: JSON.stringify({ key }),
+    }),
+  removeSignalSource: (key: string) =>
+    request<{ key: string; removed: boolean }>(`/api/signals/sources/${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+    }),
   updateSignalSource: (key: string, payload: { enabled?: boolean; config?: Partial<SignalSourceConfig> }) =>
     request<{ source: SignalSource }>(`/api/signals/sources/${encodeURIComponent(key)}`, {
       method: 'PATCH',

@@ -41,10 +41,12 @@ function errorCode(e: unknown): string {
 function SourceCard({
   source,
   onChanged,
+  onRemoved,
   onError,
 }: {
   source: SignalSource;
   onChanged: (source: SignalSource) => void;
+  onRemoved: (key: string) => void;
   onError: (messageKey: string) => void;
 }) {
   const { t } = useI18n();
@@ -110,6 +112,20 @@ function SourceCard({
     }
   }
 
+  async function removeSource() {
+    if (!window.confirm(t('sig.removeConfirm', { state: source.state_name }))) return;
+    setBusy('remove');
+    onError('');
+    try {
+      await api.removeSignalSource(source.key);
+      onRemoved(source.key);
+    } catch {
+      onError('sig.removeError');
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const statusLabel = source.pending
     ? t('sig.queued')
     : source.last_status
@@ -149,6 +165,9 @@ function SourceCard({
           {busy === 'save' ? t('sig.saving') : t('sig.save')}
         </button>
         <a className="sig-link" href={source.dataset_url} target="_blank" rel="noopener noreferrer">{t('sig.dataset')}</a>
+        <button type="button" className="btn sm" onClick={() => void removeSource()} disabled={busy !== null}>
+          {t('sig.removeState')}
+        </button>
       </div>
 
       <div className="sig-form">
@@ -253,6 +272,8 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
   const [actionError, setActionError] = useState('');
   const [dismissBusy, setDismissBusy] = useState<string | null>(null);
   const [addBusy, setAddBusy] = useState<string | null>(null);
+  const [addStateKey, setAddStateKey] = useState('');
+  const [addingState, setAddingState] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -273,6 +294,28 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
 
   function replaceSource(next: SignalSource) {
     setData((prev) => (prev ? { ...prev, sources: prev.sources.map((s) => (s.key === next.key ? next : s)) } : prev));
+  }
+
+  function removeSource(key: string) {
+    setData((prev) => (prev ? { ...prev, sources: prev.sources.filter((s) => s.key !== key) } : prev));
+  }
+
+  async function addState() {
+    if (!data) return;
+    const available = data.catalog.filter((c) => !data.sources.some((s) => s.key === c.key));
+    const key = addStateKey && available.some((c) => c.key === addStateKey) ? addStateKey : (available[0]?.key ?? '');
+    if (!key) return;
+    setAddingState(true);
+    setActionError('');
+    try {
+      const r = await api.addSignalSource(key);
+      setData((prev) => (prev ? { ...prev, sources: [...prev.sources, r.source] } : prev));
+      setAddStateKey('');
+    } catch {
+      setActionError('sig.addStateError');
+    } finally {
+      setAddingState(false);
+    }
   }
 
   async function addToBusiness(event: SignalEvent) {
@@ -342,12 +385,33 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
       {actionError && <div className="form-error" role="alert">{actionError}</div>}
 
       <h2 className="sig-h2">{t('sig.sources')}</h2>
+      {(() => {
+        const available = data.catalog.filter((c) => !data.sources.some((s) => s.key === c.key));
+        const picked = addStateKey && available.some((c) => c.key === addStateKey) ? addStateKey : (available[0]?.key ?? '');
+        return available.length > 0 ? (
+          <div className="panel panelpad sig-add-state">
+            <label className="sig-field">
+              <span>{t('sig.statePick')}</span>
+              <select value={picked} onChange={(e) => setAddStateKey(e.target.value)}>
+                {available.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    {c.state_name} — {c.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button type="button" className="btn sm primary" onClick={() => void addState()} disabled={addingState || !picked}>
+              {addingState ? t('sig.addingState') : t('sig.addState')}
+            </button>
+          </div>
+        ) : null;
+      })()}
       {data.sources.length === 0 ? (
-        <div className="panel state-box">{t('sig.noSources')}</div>
+        <div className="panel state-box">{data.catalog.length > 0 ? t('sig.noStates') : t('sig.noSources')}</div>
       ) : (
         <div className="sig-sources">
           {data.sources.map((s) => (
-            <SourceCard key={s.key} source={s} onChanged={replaceSource} onError={setActionError} />
+            <SourceCard key={s.key} source={s} onChanged={replaceSource} onRemoved={removeSource} onError={setActionError} />
           ))}
         </div>
       )}

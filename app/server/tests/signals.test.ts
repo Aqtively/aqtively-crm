@@ -43,6 +43,12 @@ async function login(email: string): Promise<string> {
   return (Array.isArray(raw) ? raw[0] : String(raw)).split(';')[0];
 }
 
+async function addSource(key = 'fl_dbpr_construction') {
+  const res = await app.inject({ method: 'POST', url: '/api/signals/sources', headers: { cookie: ownerCookie }, payload: { key } });
+  expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
+  return res.json().source;
+}
+
 function candidate(overrides: Record<string, unknown> = {}) {
   return {
     type: 'license_new',
@@ -102,15 +108,30 @@ beforeEach(async () => {
 });
 
 describe('Signals & Outbound (Phase 0) API', () => {
-  it('lists the Florida DBPR source off by default and blocks signed-out users', async () => {
+  it('lists the state catalog, adds no state on its own, and blocks signed-out users', async () => {
     expect((await app.inject({ method: 'GET', url: '/api/signals/overview' })).statusCode).toBe(401);
 
     const res = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: agentCookie } });
     expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
     const body = res.json();
-    expect(body.sources).toHaveLength(1);
-    expect(body.sources[0]).toMatchObject({
+    expect(body.sources).toEqual([]);
+    expect(body.catalog).toHaveLength(2);
+    expect(body.catalog.map((c: { key: string }) => c.key).sort()).toEqual(['fl_dbpr_construction', 'wa_lni_construction']);
+    expect(body.catalog.find((c: { key: string }) => c.key === 'wa_lni_construction')).toMatchObject({
+      state: 'WA',
+      state_name: 'Washington',
+      dataset_url: 'https://data.wa.gov/api/v3/views/m8qx-ubtq/export.csv?accessType=DOWNLOAD',
+    });
+    expect(body.events).toEqual([]);
+    expect(body.runs).toEqual([]);
+    expect(body.worker_configured).toBe(true);
+
+    // The owner adds Florida from the picker. It starts off with safe defaults.
+    const added = await addSource();
+    expect(added).toMatchObject({
       key: 'fl_dbpr_construction',
+      state: 'FL',
+      state_name: 'Florida',
       enabled: false,
       pending: false,
       dataset_url: DATASET_URL,
@@ -125,13 +146,30 @@ describe('Signals & Outbound (Phase 0) API', () => {
         max_businesses_per_run: 50,
       },
     });
-    expect(body.events).toEqual([]);
-    expect(body.runs).toEqual([]);
-    expect(body.worker_configured).toBe(true);
+    const after = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: agentCookie } });
+    expect(after.json().sources).toHaveLength(1);
+    expect(after.json().sources[0].key).toBe('fl_dbpr_construction');
   });
 
-  it('lets only an owner or admin change a source, and needs a city or ZIP before turning it on', async () => {
+  it('lets only an owner or admin add, change and remove a state source, and needs a city or ZIP before turning it on', async () => {
     const body = { enabled: true, config: { cities: ['TAMPA', 'Lutz'] } };
+    // Add and remove are owner/admin only.
+    expect((await app.inject({ method: 'POST', url: '/api/signals/sources', payload: { key: 'fl_dbpr_construction' } })).statusCode).toBe(401);
+    expect(
+      (await app.inject({ method: 'POST', url: '/api/signals/sources', headers: { cookie: agentCookie }, payload: { key: 'fl_dbpr_construction' } })).statusCode,
+    ).toBe(403);
+    expect(
+      (await app.inject({ method: 'POST', url: '/api/signals/sources', headers: { cookie: ownerCookie }, payload: { key: 'unknown_state' } })).statusCode,
+    ).toBe(404);
+    await addSource();
+    expect(
+      (await app.inject({ method: 'POST', url: '/api/signals/sources', headers: { cookie: ownerCookie }, payload: { key: 'fl_dbpr_construction' } })).statusCode,
+    ).toBe(409);
+    expect((await app.inject({ method: 'DELETE', url: '/api/signals/sources/fl_dbpr_construction' })).statusCode).toBe(401);
+    expect(
+      (await app.inject({ method: 'DELETE', url: '/api/signals/sources/fl_dbpr_construction', headers: { cookie: agentCookie } })).statusCode,
+    ).toBe(403);
+
     expect((await app.inject({ method: 'PATCH', url: '/api/signals/sources/fl_dbpr_construction', payload: body })).statusCode).toBe(401);
     // Agents can read, not change.
     expect(
@@ -188,7 +226,7 @@ describe('Signals & Outbound (Phase 0) API', () => {
       `select action from audit_events where tenant_id = $1 and entity_type = 'signal_source' and entity_id = 'fl_dbpr_construction'`,
       [TENANT_A],
     );
-    expect(audit.rows.map((r) => r.action)).toEqual(['signal_source.updated']);
+    expect(audit.rows.map((r) => r.action).sort()).toEqual(['signal_source.added', 'signal_source.updated']);
 
     // Turning it off clears the schedule and pending state.
     const off = await app.inject({
@@ -199,9 +237,25 @@ describe('Signals & Outbound (Phase 0) API', () => {
     });
     expect(off.statusCode).toBe(200);
     expect(off.json().source).toMatchObject({ enabled: false, pending: false, next_run_at: null });
+
+    // Owner removes the state source; it leaves the picker and the overview.
+    const removed = await app.inject({ method: 'DELETE', url: '/api/signals/sources/fl_dbpr_construction', headers: { cookie: ownerCookie } });
+    expect(removed.statusCode, JSON.stringify(removed.json())).toBe(200);
+    expect(removed.json()).toEqual({ key: 'fl_dbpr_construction', removed: true });
+    const gone = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: agentCookie } });
+    expect(gone.json().sources).toEqual([]);
+    expect(
+      (await app.inject({ method: 'DELETE', url: '/api/signals/sources/fl_dbpr_construction', headers: { cookie: ownerCookie } })).statusCode,
+    ).toBe(404);
+    const audit2 = await db.query(
+      `select action from audit_events where tenant_id = $1 and entity_type = 'signal_source' and entity_id = 'fl_dbpr_construction'`,
+      [TENANT_A],
+    );
+    expect(audit2.rows.map((r) => r.action)).toContain('signal_source.removed');
   });
 
   it('runs the worker flow: claim, create signals and records, remove repeats, dismiss', async () => {
+    await addSource();
     // No job while the source is off.
     const claimOff = await app.inject({
       method: 'POST',
@@ -427,9 +481,21 @@ describe('Signals & Outbound (Phase 0) API', () => {
     expect(after.json().events.some((e: { id: string }) => e.id === newEvent.id)).toBe(false);
     expect(after.json().counts).toMatchObject({ new: 3, dismissed: 1, total: 4 });
     expect((await app.inject({ method: 'PATCH', url: `/api/signals/events/${uuid()}`, headers: { cookie: agentCookie }, payload: { status: 'dismissed' } })).statusCode).toBe(404);
+
+    // Removing a state deletes its source, runs, raw rows and signals. Business records stay.
+    const rm = await app.inject({ method: 'DELETE', url: '/api/signals/sources/fl_dbpr_construction', headers: { cookie: ownerCookie } });
+    expect(rm.statusCode, JSON.stringify(rm.json())).toBe(200);
+    const cleared = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: agentCookie } });
+    expect(cleared.json().sources).toEqual([]);
+    expect(cleared.json().events).toEqual([]);
+    expect(cleared.json().runs).toEqual([]);
+    expect(cleared.json().counts).toMatchObject({ new: 0, dismissed: 0, total: 0 });
+    expect(Number((await db.query('select count(*) as n from signal_raw where tenant_id = $1', [TENANT_A])).rows[0].n)).toBe(0);
+    expect(Number((await db.query('select count(*) as n from businesses where tenant_id = $1', [TENANT_A])).rows[0].n)).toBe(2);
   });
 
   it('creates records automatically only when the owner turns auto-create on, up to the cap', async () => {
+    await addSource();
     const on = await app.inject({
       method: 'PATCH',
       url: '/api/signals/sources/fl_dbpr_construction',
@@ -458,6 +524,7 @@ describe('Signals & Outbound (Phase 0) API', () => {
   });
 
   it('records a failed run and keeps the source error', async () => {
+    await addSource();
     await app.inject({
       method: 'PATCH',
       url: '/api/signals/sources/fl_dbpr_construction',

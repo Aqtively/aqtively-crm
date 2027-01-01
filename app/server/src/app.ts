@@ -39,14 +39,14 @@ import {
   assessmentSchema, businessAssessmentIntakeSchema,
   businessMatchSchema, businessMatchCarrierSchema, businessMatchRequirementUpdateSchema, businessMatchRequirementCreateSchema,
   businessDocumentSchema, businessCoachSchema,
-  signalSourceUpdateSchema, signalEventStatusSchema, signalWorkerClaimSchema, signalWorkerCompleteSchema,
+  signalSourceUpdateSchema, signalSourceAddSchema, signalEventStatusSchema, signalWorkerClaimSchema, signalWorkerCompleteSchema,
 } from './schemas.js';
 import { addBusinessDocument, deleteBusinessDocument, getBusinessDocumentData } from './businessDocuments.js';
 import { getBusinessCaseFile } from './businessCaseFile.js';
 import { saveAssessment } from './businessAssessment.js';
 import {
-  addSignalEventToBusiness, claimSignalRun, completeSignalRun, getSignalsOverview, requestSignalRun, signalWorkerAuthorized,
-  updateSignalEventStatus, updateSignalSource,
+  addSignalEventToBusiness, addSignalSource, claimSignalRun, completeSignalRun, getSignalsOverview, removeSignalSource,
+  requestSignalRun, signalWorkerAuthorized, updateSignalEventStatus, updateSignalSource,
 } from './signals.js';
 import {
   addBusinessMatchRequirement, chooseBusinessMatchCarrier, deleteBusinessMatch, saveBusinessMatch, updateBusinessMatchRequirement,
@@ -1105,6 +1105,33 @@ export async function buildApp(): Promise<FastifyInstance> {
     const user = await requireUser(req, reply);
     if (!user) return;
     return withTenant(tenantIdOf(req), (c) => getSignalsOverview(c, tenantIdOf(req)));
+  });
+
+  app.post('/api/signals/sources', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = signalSourceAddSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(tenantIdOf(req), async (c) => ({
+        source: await addSignalSource(c, tenantIdOf(req), parsed.data.key, user.id, req.ip ?? null),
+      }));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.delete('/api/signals/sources/:key', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { key } = req.params as { key: string };
+    try {
+      return await withTenant(tenantIdOf(req), (c) => removeSignalSource(c, tenantIdOf(req), key, user.id, req.ip ?? null));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
   });
 
   app.patch('/api/signals/sources/:key', async (req, reply) => {

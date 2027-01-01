@@ -4,7 +4,7 @@ interface WorkerModule {
   parseCsv: (text: string) => string[][];
   parseMdyDate: (value: string) => string | null;
   decodeDbprRow: (cols: string[]) => Record<string, any> | null;
-  buildCandidates: (rows: string[][], config: Record<string, unknown>, now?: Date) => { scanned: number; candidates: Record<string, any>[] };
+  buildCandidates: (rows: string[][], config: Record<string, unknown>, now?: Date, sourceKey?: string) => { scanned: number; candidates: Record<string, any>[] };
   runJob: (
     job: { run_id: string; source_key: string; dataset_url: string; config: Record<string, unknown> },
     fetchImpl?: typeof fetch,
@@ -160,6 +160,54 @@ describe('signal worker candidate detection', () => {
     expect(candidates).toHaveLength(200);
     expect(candidates[0].type).toBe('license_new');
     expect(candidates.every((c) => c.source_url === '')).toBe(true);
+  });
+});
+
+describe('Washington L&I candidate detection', () => {
+  const header = ['businessname', 'contractorlicensenumber', 'contractorlicensetypecode', 'contractorlicensetypecodedesc', 'address1', 'address2', 'city', 'state', 'zip', 'phonenumber', 'licenseeffectivedate', 'licenseexpirationdate', 'businesstypecode', 'businesstypecodedesc', 'specialtycode1', 'specialtycode1desc', 'specialtycode2', 'specialtycode2desc', 'ubi', 'primaryprincipalname', 'statuscode', 'contractorlicensestatus', 'contractorlicensesuspenddate'];
+  const waRow = (over: Partial<Record<number, string>> = {}): string[] => {
+    const r = new Array(23).fill('');
+    r[0] = 'ACME BUILDERS LLC'; r[1] = 'ACMEBB123AB'; r[2] = 'CC'; r[3] = 'CONSTRUCTION CONTRACTOR';
+    r[4] = '1 MAIN ST'; r[6] = 'SPOKANE'; r[7] = 'WA'; r[8] = '99202'; r[9] = '5095550100';
+    r[10] = '12/10/2026'; r[11] = '12/10/2028'; r[19] = 'DOE, JANE'; r[20] = 'A'; r[21] = 'ACTIVE';
+    for (const [i, v] of Object.entries(over)) r[Number(i)] = v as string;
+    return r;
+  };
+  const config = { cities: ['SPOKANE'], zips: [], include_new_license: true, new_license_days: 60, include_long_tenure: true, min_years_open: 15, active_only: true };
+
+  it('finds a new active Washington license and skips out-of-area, inactive and non-WA rows', () => {
+    const rows = [
+      header,
+      waRow({ 0: 'NEW SPOKANE BUILDERS LLC', 1: 'NEWWA001' }),
+      waRow({ 0: 'EXPIRED BUILDERS LLC', 1: 'OLDWA001', 21: 'EXPIRED' }),
+      waRow({ 0: 'PORTLAND BUILDERS LLC', 1: 'ORWA001', 6: 'PORTLAND', 7: 'OR', 8: '97201' }),
+      waRow({ 0: 'OLD SPOKANE BUILDERS LLC', 1: 'OLDLONG001', 10: '05/01/1990' }),
+    ];
+    const { scanned, candidates } = worker.buildCandidates(rows, config, NOW, 'wa_lni_construction');
+    expect(scanned).toBe(4);
+    expect(candidates.map((c) => c.external_id).sort()).toEqual(['NEWWA001', 'OLDLONG001']);
+    const fresh = candidates.find((c) => c.external_id === 'NEWWA001')!;
+    expect(fresh).toMatchObject({
+      type: 'license_new',
+      business_name: 'NEW SPOKANE BUILDERS LLC',
+      city: 'SPOKANE',
+      state: 'WA',
+      zip: '99202',
+      occupation_code: 'CC',
+      person_name: 'DOE, JANE',
+      original_date: '2026-12-10',
+    });
+    expect(fresh.evidence_text).toContain('Washington L&I contractor license NEWWA001');
+    const old = candidates.find((c) => c.external_id === 'OLDLONG001')!;
+    expect(old).toMatchObject({ type: 'license_long_tenure', original_date: '1990-05-01' });
+    expect(old.evidence_text).toContain('licensed since 1990-05-01');
+  });
+
+  it('applies the WA license type filter and returns nothing without an area', () => {
+    const rows = [header, waRow({ 1: 'ECWA001', 2: 'EC', 3: 'ELECTRICAL CONTRACTOR' }), waRow({ 1: 'CCWA001' })];
+    const filtered = worker.buildCandidates(rows, { ...config, occupation_codes: ['EC'] }, NOW, 'wa_lni_construction');
+    expect(filtered.candidates.map((c) => c.external_id)).toEqual(['ECWA001']);
+    expect(worker.buildCandidates(rows, { cities: [], zips: [] }, NOW, 'wa_lni_construction').candidates).toEqual([]);
   });
 });
 

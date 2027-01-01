@@ -1159,6 +1159,9 @@ html.dim .sig-note.ok{background:#1c3b32;color:#9fe0c5;border-color:#2c5546}
 .sig-h2{margin:8px 0 0;font-size:14px;display:flex;align-items:center;gap:8px}
 .sig-count{font-size:11.5px;font-weight:650;color:var(--muted);background:var(--soft);border-radius:999px;padding:2px 8px}
 .sig-sources{display:flex;flex-direction:column;gap:10px}
+.sig-add-state{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px}
+.sig-add-state .sig-field{flex:1 1 280px;min-width:0}
+.sig-add-state select{border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);padding:8px 9px;font-size:12.5px;width:100%}
 .sig-card{padding:14px 16px;display:flex;flex-direction:column;gap:10px}
 .sig-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap}
 .sig-head h3{margin:0 0 4px;font-size:14.5px}

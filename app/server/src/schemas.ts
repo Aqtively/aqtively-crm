@@ -1077,6 +1077,10 @@ export const signalSourceUpdateSchema = z.object({
 }).refine((v) => v.enabled !== undefined || v.config !== undefined, { message: 'validation_error' });
 export type SignalSourceUpdateInput = z.infer<typeof signalSourceUpdateSchema>;
 
+export const signalSourceAddSchema = z.object({
+  key: z.string().trim().min(1).max(80),
+}).strict();
+
 export const signalEventStatusSchema = z.object({
   status: z.enum(['new', 'dismissed']),
 });

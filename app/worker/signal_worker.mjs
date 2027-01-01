@@ -173,7 +173,133 @@ function daysBetween(iso, now) {
  * Filter order: state FL -> active status -> city/ZIP area -> occupation code ->
  * new license or long tenure.
  */
-export function buildCandidates(rows, rawConfig, now = new Date()) {
+function parseLooseDate(value) {
+  const s = String(value ?? '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  return parseMdyDate(s);
+}
+
+/** Decode one Washington L&I contractor row using the CSV header map. */
+export function decodeWaRow(headerIndex, cols) {
+  if (!Array.isArray(cols)) return null;
+  const get = (name) => {
+    const i = headerIndex.get(name);
+    return i === undefined ? '' : String(cols[i] ?? '').trim();
+  };
+  const license = get('contractorlicensenumber');
+  const businessName = get('businessname');
+  if (!license || !businessName) return null;
+  return {
+    business_name: businessName,
+    licensee_name: get('primaryprincipalname'),
+    license_number: license,
+    license_type: get('contractorlicensetypecode').toUpperCase(),
+    license_type_desc: get('contractorlicensetypecodedesc'),
+    specialty_desc: get('specialtycode1desc'),
+    address_line1: get('address1') || null,
+    city: get('city'),
+    state: get('state').toUpperCase(),
+    zip: get('zip').slice(0, 10),
+    phone: get('phonenumber') || null,
+    effective_date: parseLooseDate(get('licenseeffectivedate')),
+    expiration_date: parseLooseDate(get('licenseexpirationdate')),
+    status: get('contractorlicensestatus').toUpperCase(),
+  };
+}
+
+/** Washington L&I contractor file: has a header row, active licenses, original effective date. */
+function buildWaCandidates(rows, rawConfig, now) {
+  const config = normalizeConfig(rawConfig);
+  const citySet = new Set(config.cities);
+  const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));
+  const occSet = new Set(config.occupation_codes);
+  const hasArea = citySet.size > 0 || zipPrefixes.length > 0;
+  const list = Array.isArray(rows) ? rows : [];
+  const headerRow = list.find(
+    (r) => Array.isArray(r) && String(r[0] ?? '').trim().toLowerCase() === 'businessname',
+  );
+  if (!headerRow) return { scanned: list.length, candidates: [] };
+  const headerIndex = new Map(headerRow.map((h, i) => [String(h ?? '').trim().toLowerCase(), i]));
+  if (!hasArea) return { scanned: Math.max(0, list.length - 1), candidates: [] };
+
+  const fresh = [];
+  const longTenure = [];
+  let scanned = 0;
+  for (const cols of list) {
+    if (cols === headerRow) continue;
+    scanned += 1;
+    const r = decodeWaRow(headerIndex, cols);
+    if (!r) continue;
+    if (r.state && r.state !== 'WA') continue;
+    if (config.active_only && r.status !== 'ACTIVE') continue;
+    const zip5 = r.zip.slice(0, 5);
+    const areaHit = citySet.has(r.city.toUpperCase()) || zipPrefixes.some((p) => zip5.startsWith(p));
+    if (!areaHit) continue;
+    if (occSet.size > 0 && !occSet.has(r.license_type)) continue;
+    if (!r.effective_date) continue;
+    const ageDays = daysBetween(r.effective_date, now);
+    if (ageDays === null || ageDays < 0) continue;
+    const years = ageDays / 365.25;
+    const typeLabel = r.license_type_desc || r.license_type || 'contractor';
+
+    const base = {
+      external_id: r.license_number,
+      business_name: r.business_name,
+      dba: null,
+      person_name: r.licensee_name || null,
+      occupation_code: r.license_type || null,
+      class_code: null,
+      address_line1: r.address_line1,
+      city: r.city || null,
+      state: 'WA',
+      zip: r.zip || null,
+      county_code: null,
+      license_number: r.license_number,
+      original_date: r.effective_date,
+      effective_date: r.effective_date,
+      expiration_date: r.expiration_date,
+      primary_status: null,
+      secondary_status: null,
+      event_date: r.effective_date,
+      source_url: '',
+      evidence_text: '',
+    };
+
+    if (config.include_new_license && ageDays <= config.new_license_days) {
+      fresh.push({
+        ...base,
+        type: 'license_new',
+        scores: { key_person: 40, buy_sell: 30 },
+        evidence_text:
+          `Washington L&I contractor license ${r.license_number} (${typeLabel}) is new (effective date ${r.effective_date}). ` +
+          `Status ${r.status || 'not listed'}. Business: ${r.business_name}. ` +
+          `Principal: ${r.licensee_name || 'not listed'}.`,
+      });
+    }
+    if (config.include_long_tenure && years >= config.min_years_open) {
+      longTenure.push({
+        ...base,
+        type: 'license_long_tenure',
+        scores: { buy_sell: 55, key_person: 40 },
+        evidence_text:
+          `Washington L&I contractor business ${r.business_name} is licensed since ${r.effective_date} (${Math.floor(years)} years). ` +
+          `Status ${r.status || 'not listed'}. License ${r.license_number}. Type ${typeLabel}. ` +
+          `Principal: ${r.licensee_name || 'not listed'}.`,
+      });
+    }
+  }
+
+  fresh.sort((a, b) => (a.original_date < b.original_date ? 1 : a.original_date > b.original_date ? -1 : 0));
+  longTenure.sort((a, b) => (a.original_date > b.original_date ? 1 : a.original_date < b.original_date ? -1 : 0));
+  return { scanned, candidates: [...fresh, ...longTenure].slice(0, MAX_CANDIDATES) };
+}
+
+/**
+ * Turn public rows into candidate signals for the agency's target area.
+ * FL uses the DBPR construction file; WA uses the L&I contractor file.
+ */
+export function buildCandidates(rows, rawConfig, now = new Date(), sourceKey = 'fl_dbpr_construction') {
+  if (sourceKey === 'wa_lni_construction') return buildWaCandidates(rows, rawConfig, now);
   const config = normalizeConfig(rawConfig);
   const citySet = new Set(config.cities);
   const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));
@@ -266,7 +392,7 @@ export async function runJob(job, fetchImpl = fetch, now = new Date()) {
   if (!res.ok) throw new Error(`Download failed with HTTP ${res.status}`);
   const text = await res.text();
   const rows = parseCsv(text);
-  const { scanned, candidates } = buildCandidates(rows, job.config, now);
+  const { scanned, candidates } = buildCandidates(rows, job.config, now, job.source_key);
   const sourceUrl = job.dataset_url;
   for (const c of candidates) c.source_url = sourceUrl;
   return { status: 'done', rows_scanned: scanned, candidates };
