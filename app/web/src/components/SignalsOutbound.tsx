@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   api,
+  ApiError,
+  type EmailOverview,
   type SignalEvent,
+  type SignalOutreachStepInput,
   type SignalSource,
   type SignalSourceConfig,
   type SignalsOverview,
@@ -10,8 +13,8 @@ import { useI18n } from '../i18nContext';
 import { EmptyState } from './EmptyState';
 
 // Signals & Outbound (Business Protection, phase 0).
-// Every source is off until the owner turns it on. The engine reads public records
-// and never sends a message from this screen.
+// Every source is off until the owner turns it on. Outreach sequences are approved
+// by a user before step 1 is queued for the email worker.
 
 function listText(arr: string[]): string {
   return arr.join(', ');
@@ -212,6 +215,225 @@ function SourceCard({
   );
 }
 
+const OUTREACH_ERRORS: Record<string, string> = {
+  settings_required: 'sig.outreach.err.settings_required',
+  mailbox_not_found: 'sig.outreach.err.mailbox_not_found',
+  mailbox_paused: 'sig.outreach.err.mailbox_paused',
+  invalid_email: 'sig.outreach.err.invalid_email',
+  suppressed: 'sig.outreach.err.suppressed',
+  already_queued: 'sig.outreach.err.already_queued',
+  outreach_exists: 'sig.outreach.err.outreach_exists',
+  signal_dismissed: 'sig.outreach.err.signal_dismissed',
+  not_found: 'sig.outreach.err.not_found',
+  validation_error: 'sig.outreach.err.generic',
+};
+
+function defaultOutreachSteps(
+  event: SignalEvent,
+  t: (key: string, vars?: Record<string, string | number>) => string,
+): SignalOutreachStepInput[] {
+  const reason = t(`sig.outreach.reason.${event.type}`);
+  const raw = (key: string) => t(key).replace(/\{signal_reason\}/g, reason);
+  return [1, 2, 3].map((n) => ({
+    delay_days: n === 1 ? 0 : n === 2 ? 3 : 7,
+    subject: raw(`sig.outreach.tpl.${n}.subject`),
+    body: raw(`sig.outreach.tpl.${n}.body`),
+  }));
+}
+
+function OutreachModal({
+  event,
+  onClose,
+  onApproved,
+}: {
+  event: SignalEvent;
+  onClose: () => void;
+  onApproved: () => void;
+}) {
+  const { t } = useI18n();
+  const [overview, setOverview] = useState<EmailOverview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [email, setEmail] = useState(event.email ?? '');
+  const [name, setName] = useState(event.person_name ?? event.business_name ?? '');
+  const [mailbox, setMailbox] = useState('');
+  const [steps, setSteps] = useState<SignalOutreachStepInput[]>(() => defaultOutreachSteps(event, t));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let cancel = false;
+    api
+      .emailOverview()
+      .then((res) => {
+        if (cancel) return;
+        setOverview(res);
+        const list = res.mailboxes.filter((m) => m.role === 'sender');
+        const first = list.find((m) => !m.paused) ?? list[0];
+        setMailbox(first?.id ?? '');
+      })
+      .catch(() => {
+        if (!cancel) setLoadError(t('sig.outreach.loadError'));
+      })
+      .finally(() => {
+        if (!cancel) setLoading(false);
+      });
+    return () => {
+      cancel = true;
+    };
+  }, [t]);
+
+  const senders = overview?.mailboxes.filter((m) => m.role === 'sender') ?? [];
+  const hasAddress = Boolean(overview?.settings.physical_address);
+  const stepsValid = steps.length > 0 && steps.every((s) => s.subject.trim().length > 0 && s.body.trim().length >= 10 && s.delay_days >= 0);
+  const canApprove = Boolean(overview && mailbox && hasAddress && senders.length > 0 && email.trim() && stepsValid);
+
+  function updateStep(index: number, patch: Partial<SignalOutreachStepInput>) {
+    setSteps((prev) => prev.map((s, i) => (i === index ? { ...s, ...patch } : s)));
+  }
+
+  function addStep() {
+    if (steps.length >= 5) return;
+    setSteps((prev) => [...prev, {
+      delay_days: 3,
+      subject: t('sig.outreach.tpl.2.subject'),
+      body: t('sig.outreach.tpl.2.body'),
+    }]);
+  }
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (!canApprove || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api.approveSignalOutreach(event.id, {
+        mailbox_id: mailbox,
+        recipient_email: email.trim(),
+        recipient_name: name.trim() || undefined,
+        steps: steps.map((s, i) => ({
+          delay_days: i === 0 ? 0 : Math.max(0, Math.min(60, Math.round(Number(s.delay_days) || 0))),
+          subject: s.subject.trim(),
+          body: s.body.trim(),
+        })),
+      });
+      onApproved();
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : '';
+      setError(t(OUTREACH_ERRORS[code] ?? 'sig.outreach.err.generic'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-back" role="dialog" aria-modal="true" aria-label={t('sig.outreach.title', { name: event.business_name })} onClick={onClose}>
+      <div className="modal" style={{ maxWidth: 720 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h2>{t('sig.outreach.title', { name: event.business_name })}</h2>
+          <button type="button" className="modal-close" onClick={onClose} aria-label={t('sig.outreach.close')}>×</button>
+        </div>
+        {loading ? (
+          <div className="modal-body">{t('sig.outreach.loading')}</div>
+        ) : (
+          <form className="outreach-form" onSubmit={submit}>
+            <div className="modal-body">
+              {loadError && <div className="form-error" role="alert">{loadError}</div>}
+              {error && <div className="form-error" role="alert">{error}</div>}
+              {overview && !hasAddress && <div className="form-error">{t('sig.outreach.needAddress')}</div>}
+              {overview && senders.length === 0 && <div className="form-error">{t('sig.outreach.needSender')}</div>}
+              <p className="helper" style={{ marginBottom: 12 }}>{t('sig.outreach.intro')}</p>
+              <div className="outreach-grid">
+                <label className="field">
+                  <span>{t('sig.outreach.to')}</span>
+                  <input type="email" required maxLength={320} value={email} onChange={(e) => setEmail(e.target.value)} />
+                </label>
+                <label className="field">
+                  <span>{t('sig.outreach.name')}</span>
+                  <input maxLength={160} value={name} onChange={(e) => setName(e.target.value)} />
+                </label>
+                <label className="field">
+                  <span>{t('sig.outreach.from')}</span>
+                  <select value={mailbox} onChange={(e) => setMailbox(e.target.value)}>
+                    <option value="">—</option>
+                    {senders.map((m) => (
+                      <option key={m.id} value={m.id} disabled={m.paused}>
+                        {m.email_address}{m.paused ? ` (${t('email.paused')})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {steps.map((step, i) => (
+                <div className="outreach-step" key={i}>
+                  <div className="outreach-step-head">
+                    <h3>{t('sig.outreach.step', { n: i + 1 })}</h3>
+                    {steps.length > 1 && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => setSteps((prev) => prev.filter((_, idx) => idx !== i))}
+                      >
+                        {t('sig.outreach.removeStep')}
+                      </button>
+                    )}
+                  </div>
+                  {i === 0 ? (
+                    <p className="helper" style={{ marginBottom: 10 }}>{t('sig.outreach.delayFirst')}</p>
+                  ) : (
+                    <label className="field">
+                      <span>{t('sig.outreach.delay')}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={60}
+                        value={step.delay_days}
+                        onChange={(e) => updateStep(i, { delay_days: Number(e.target.value) })}
+                      />
+                    </label>
+                  )}
+                  <label className="field">
+                    <span>{t('sig.outreach.subject')}</span>
+                    <input
+                      required
+                      maxLength={200}
+                      value={step.subject}
+                      onChange={(e) => updateStep(i, { subject: e.target.value })}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>{t('sig.outreach.body')}</span>
+                    <textarea
+                      rows={7}
+                      required
+                      minLength={10}
+                      maxLength={5000}
+                      value={step.body}
+                      onChange={(e) => updateStep(i, { body: e.target.value })}
+                    />
+                  </label>
+                </div>
+              ))}
+              {steps.length < 5 && (
+                <button type="button" className="btn sm" style={{ marginTop: 10 }} onClick={addStep}>
+                  {t('sig.outreach.addStep')}
+                </button>
+              )}
+              <p className="helper" style={{ marginTop: 12 }}>{t('sig.outreach.vars')}</p>
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn sm" onClick={onClose} disabled={busy}>{t('sig.outreach.close')}</button>
+              <button type="submit" className="btn sm primary" disabled={busy || !canApprove}>
+                {busy ? t('sig.outreach.approving') : t('sig.outreach.approve')}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function EventRow({
   event,
   selected,
@@ -219,6 +441,9 @@ function EventRow({
   onOpenBusiness,
   onAddBusiness,
   onDismiss,
+  onStartOutreach,
+  onCancelOutreach,
+  outreachBusy,
   busy,
 }: {
   event: SignalEvent;
@@ -227,6 +452,9 @@ function EventRow({
   onOpenBusiness?: (id: string) => void;
   onAddBusiness: (event: SignalEvent) => void;
   onDismiss: (event: SignalEvent, status: 'new' | 'dismissed') => void;
+  onStartOutreach: (event: SignalEvent) => void;
+  onCancelOutreach: (event: SignalEvent) => void;
+  outreachBusy: boolean;
   busy: boolean;
 }) {
   const { t } = useI18n();
@@ -264,6 +492,17 @@ function EventRow({
         )}
         <span>{t('sig.found', { when: fmtWhen(event.found_at) })}</span>
       </div>
+      {event.outreach && (
+        <div className={`sig-outreach st-${event.outreach.status}`}>
+          <span>{t(`sig.outreach.status.${event.outreach.status}`)}</span>
+          {event.outreach.total_steps > 0 && (
+            <span>{t('sig.outreach.progress', { step: event.outreach.current_step, total: event.outreach.total_steps })}</span>
+          )}
+          {event.outreach.status === 'active' && event.outreach.next_run_at && (
+            <span className="sig-outreach-next">{t('sig.outreach.next', { when: fmtWhen(event.outreach.next_run_at) })}</span>
+          )}
+        </div>
+      )}
       <div className="sig-event-actions">
         <a className="btn sm" href={event.source_url} target="_blank" rel="noopener noreferrer">{t('sig.proof')}</a>
         {event.business_id && onOpenBusiness && (
@@ -274,6 +513,15 @@ function EventRow({
         {!event.business_id && (
           <button type="button" className="btn sm primary" onClick={() => onAddBusiness(event)} disabled={busy}>
             {t('sig.addBusiness')}
+          </button>
+        )}
+        {event.outreach?.status === 'active' ? (
+          <button type="button" className="btn sm" onClick={() => onCancelOutreach(event)} disabled={busy || outreachBusy}>
+            {outreachBusy ? t('sig.outreach.canceling') : t('sig.outreach.cancel')}
+          </button>
+        ) : (
+          <button type="button" className="btn sm" onClick={() => onStartOutreach(event)} disabled={busy || outreachBusy}>
+            {t('sig.outreach.start')}
           </button>
         )}
         <button type="button" className="btn sm" onClick={() => onDismiss(event, 'dismissed')} disabled={busy}>
@@ -297,6 +545,9 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkMsg, setBulkMsg] = useState('');
+  const [outreachEvent, setOutreachEvent] = useState<SignalEvent | null>(null);
+  const [outreachBusy, setOutreachBusy] = useState<string | null>(null);
+  const [outreachMsg, setOutreachMsg] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -383,6 +634,30 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
     }
   }
 
+  async function cancelOutreach(event: SignalEvent) {
+    if (!event.outreach || outreachBusy) return;
+    if (!window.confirm(t('sig.outreach.cancelConfirm'))) return;
+    setOutreachBusy(event.id);
+    setActionError('');
+    setOutreachMsg('');
+    try {
+      await api.cancelSignalOutreach(event.outreach.id);
+      await load();
+      setOutreachMsg(t('sig.outreach.status.canceled'));
+    } catch {
+      setActionError(t('sig.outreach.cancelError'));
+    } finally {
+      setOutreachBusy(null);
+    }
+  }
+
+  function outreachApproved() {
+    setOutreachEvent(null);
+    setActionError('');
+    setOutreachMsg(t('sig.outreach.approved'));
+    void load();
+  }
+
   function toggleSelect(id: string) {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -455,6 +730,7 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
       </div>
 
       {actionError && <div className="form-error" role="alert">{actionError}</div>}
+      {outreachMsg && <div className="dialnotice" role="status">{outreachMsg}</div>}
 
       <h2 className="sig-h2">{t('sig.sources')}</h2>
       {(() => {
@@ -532,10 +808,24 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
               onOpenBusiness={onOpenBusiness}
               onAddBusiness={(ev) => void addToBusiness(ev)}
               onDismiss={(ev) => void dismiss(ev)}
-              busy={dismissBusy === e.id || addBusy === e.id || bulkBusy}
+              onStartOutreach={(ev) => {
+                setOutreachMsg('');
+                setOutreachEvent(ev);
+              }}
+              onCancelOutreach={(ev) => void cancelOutreach(ev)}
+              outreachBusy={outreachBusy === e.id}
+              busy={dismissBusy === e.id || addBusy === e.id || bulkBusy || outreachBusy === e.id}
             />
           ))}
         </div>
+      )}
+
+      {outreachEvent && (
+        <OutreachModal
+          event={outreachEvent}
+          onClose={() => setOutreachEvent(null)}
+          onApproved={outreachApproved}
+        />
       )}
 
       {data.runs.length > 0 && (

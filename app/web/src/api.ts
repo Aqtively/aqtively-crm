@@ -1468,7 +1468,39 @@ export interface SignalEvent {
   scores: Record<string, number>;
   score: number;
   status: string;
+  outreach: SignalOutreachSummary | null;
   created_at: string;
+}
+
+export interface SignalOutreachSummary {
+  id: string;
+  status: 'active' | 'done' | 'canceled' | 'failed';
+  current_step: number;
+  total_steps: number;
+  recipient_email: string;
+  next_run_at: string | null;
+}
+
+export interface SignalOutreachStepInput {
+  delay_days: number;
+  subject: string;
+  body: string;
+}
+
+export interface SignalOutreachDetail extends SignalOutreachSummary {
+  signal_event_id: string | null;
+  business_name: string;
+  recipient_name: string | null;
+  mailbox_id: string;
+  approved_at: string;
+  steps: (SignalOutreachStepInput & {
+    id: string;
+    step_no: number;
+    status: string;
+    scheduled_for: string | null;
+    sent_at: string | null;
+    error: string | null;
+  })[];
 }
 
 export interface SignalRun {
@@ -2075,6 +2107,21 @@ export const api = {
     }),
   addSignalEventToBusiness: (id: string) =>
     request<{ event: SignalEvent; business_id: string; created: boolean }>(`/api/signals/events/${id}/add-business`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  approveSignalOutreach: (eventId: string, payload: {
+    mailbox_id: string;
+    recipient_email: string;
+    recipient_name?: string;
+    steps: SignalOutreachStepInput[];
+  }) =>
+    request<{ outreach: SignalOutreachDetail }>(`/api/signals/events/${eventId}/outreach`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelSignalOutreach: (id: string) =>
+    request<{ outreach: SignalOutreachDetail }>(`/api/signals/outreach/${id}/cancel`, {
       method: 'POST',
       body: JSON.stringify({}),
     }),

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Db } from './db.js';
 import { DomainError } from './errors.js';
 import { normalizeEmail, isEmail } from './normalize.js';
+import { cancelSignalOutreachForEmail, onSignalOutreachJobDone, processDueSignalOutreach } from './signalOutreach.js';
 import type {
   EmailCampaignInput,
   EmailEventInput,
@@ -340,6 +341,7 @@ export async function claimEmailJob(client: Db, tenantId: string, workerId: stri
   const now = new Date();
   const nowIso = now.toISOString();
   await ensureWarmupJobs(client, tenantId, now);
+  await processDueSignalOutreach(client, tenantId, now);
   const settings = await getSettingsRow(client, tenantId);
 
   for (let i = 0; i < 10; i += 1) {
@@ -361,6 +363,7 @@ export async function claimEmailJob(client: Db, tenantId: string, workerId: stri
           [job.id, nowIso],
         );
         await refreshCampaign(client, tenantId, job.campaign_id);
+        await onSignalOutreachJobDone(client, tenantId, String(job.id), 'canceled');
         continue;
       }
     }
@@ -369,6 +372,7 @@ export async function claimEmailJob(client: Db, tenantId: string, workerId: stri
     const mailbox = mailboxRes.rows[0];
     if (!mailbox) {
       await client.query("update email_jobs set status = 'canceled', error = 'Sender mailbox is missing', updated_at = $2 where id = $1", [job.id, nowIso]);
+      if (job.kind === 'blast') await onSignalOutreachJobDone(client, tenantId, String(job.id), 'failed');
       continue;
     }
 
@@ -451,7 +455,10 @@ export async function completeEmailJob(client: Db, tenantId: string, jobId: stri
       where id = $1 and tenant_id = $5`,
     [jobId, status, now, input.ok ? null : input.error?.trim() || 'Send failed', tenantId],
   );
-  if (job.kind === 'blast') await refreshCampaign(client, tenantId, job.campaign_id);
+  if (job.kind === 'blast') {
+    await refreshCampaign(client, tenantId, job.campaign_id);
+    await onSignalOutreachJobDone(client, tenantId, jobId, status === 'sent' ? 'sent' : 'failed');
+  }
   return { job_id: jobId, status, duplicate: false };
 }
 
@@ -742,6 +749,7 @@ export async function unsubscribeByToken(client: Db, tenantId: string, token: st
     "update email_jobs set status = 'canceled', error = 'Recipient unsubscribed', updated_at = $2 where tenant_id = $1 and kind = 'blast' and recipient_email = $3 and status = 'queued'",
     [tenantId, now, emailNorm],
   );
+  await cancelSignalOutreachForEmail(client, tenantId, emailNorm, 'Recipient unsubscribed', now);
   await client.query(
     `insert into audit_events (tenant_id, actor_type, action, entity_type, entity_id, after, ip)
      values ($1, 'system', 'email.unsubscribed', 'email', $2, $3, null)`,
@@ -766,6 +774,7 @@ export async function recordEmailEvent(client: Db, tenantId: string, input: Emai
     "update email_jobs set status = 'canceled', error = $3, updated_at = $4 where tenant_id = $1 and kind = 'blast' and recipient_email = $2 and status = 'queued'",
     [tenantId, emailNorm, `Suppressed: ${reason}`, now],
   );
+  await cancelSignalOutreachForEmail(client, tenantId, emailNorm, `Suppressed: ${reason}`, now);
   await client.query(
     `insert into audit_events (tenant_id, actor_type, action, entity_type, entity_id, after, ip)
      values ($1, 'system', $2, 'email', $3, $4, null)`,

@@ -292,7 +292,17 @@ export interface SignalEvent {
   scores: Record<string, number>;
   score: number;
   status: string;
+  outreach: SignalOutreachSummary | null;
   created_at: string;
+}
+
+export interface SignalOutreachSummary {
+  id: string;
+  status: string;
+  current_step: number;
+  total_steps: number;
+  recipient_email: string;
+  next_run_at: string | null;
 }
 
 export interface SignalRun {
@@ -361,7 +371,19 @@ function publicRun(row: Record<string, any>): SignalRun {
   };
 }
 
-function publicEvent(row: Record<string, any>): SignalEvent {
+function publicOutreach(row: Record<string, any> | undefined): SignalOutreachSummary | null {
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    status: String(row.status),
+    current_step: Number(row.current_step ?? 0),
+    total_steps: Number(row.total_steps ?? 0),
+    recipient_email: String(row.recipient_email),
+    next_run_at: row.next_run_at ? String(row.next_run_at) : null,
+  };
+}
+
+function publicEvent(row: Record<string, any>, outreach?: Record<string, any>): SignalEvent {
   const scoresRaw = safeParse(row.scores);
   const details = safeParse(row.details);
   const scores: Record<string, number> = {};
@@ -391,6 +413,7 @@ function publicEvent(row: Record<string, any>): SignalEvent {
     scores,
     score: Number(row.score ?? 0),
     status: String(row.status),
+    outreach: publicOutreach(outreach),
     created_at: String(row.created_at ?? row.found_at),
   };
 }
@@ -1044,6 +1067,19 @@ export async function getSignalsOverview(
     `select * from signal_events where tenant_id = $1 and status != 'dismissed' order by found_at desc, id desc limit 100`,
     [tenantId],
   );
+  const outreachRes = await client.query(
+    `select o.id, o.signal_event_id, o.status, o.current_step, o.recipient_email, o.next_run_at,
+            (select count(*) from signal_outreach_steps s where s.outreach_id = o.id and s.tenant_id = o.tenant_id) as total_steps
+       from signal_outreach o
+      where o.tenant_id = $1 and o.signal_event_id is not null
+      order by o.created_at desc`,
+    [tenantId],
+  );
+  const outreachByEvent = new Map<string, Record<string, any>>();
+  for (const row of outreachRes.rows) {
+    const id = String(row.signal_event_id);
+    if (!outreachByEvent.has(id)) outreachByEvent.set(id, row);
+  }
   const runsRes = await client.query(
     'select * from signal_runs where tenant_id = $1 order by started_at desc limit 20',
     [tenantId],
@@ -1062,7 +1098,7 @@ export async function getSignalsOverview(
   return {
     sources,
     catalog,
-    events: eventsRes.rows.map(publicEvent),
+    events: eventsRes.rows.map((row) => publicEvent(row, outreachByEvent.get(String(row.id)))),
     runs: runsRes.rows.map(publicRun),
     counts,
     worker_configured: Boolean(env('SIGNAL_WORKER_TOKEN')),
@@ -1091,7 +1127,13 @@ export async function updateSignalEventStatus(
     [tenantId, userId, eventId, JSON.stringify({ status }), ip ?? null],
   );
   const out = await client.query('select * from signal_events where id = $1 and tenant_id = $2 limit 1', [eventId, tenantId]);
-  return publicEvent(out.rows[0]);
+  const outreachRes = await client.query(
+    `select o.id, o.status, o.current_step, o.recipient_email, o.next_run_at,
+            (select count(*) from signal_outreach_steps s where s.outreach_id = o.id and s.tenant_id = o.tenant_id) as total_steps
+       from signal_outreach o where o.tenant_id = $1 and o.signal_event_id = $2 order by o.created_at desc limit 1`,
+    [tenantId, eventId],
+  );
+  return publicEvent(out.rows[0], outreachRes.rows[0]);
 }
 
 export async function addSignalEventToBusiness(
@@ -1117,7 +1159,7 @@ export async function addSignalEventToBusiness(
     const biz = await client.query('select id from businesses where id = $1 and tenant_id = $2 limit 1', [existingBizId, tenantId]);
     if (biz.rows[0]) {
       await enrichBusinessContact(client, tenantId, existingBizId, curContact);
-      return { event: publicEvent(cur), business_id: existingBizId, created: false };
+      return { event: publicEvent(cur, await getEventOutreachRow(client, tenantId, eventId)), business_id: existingBizId, created: false };
     }
   }
   const payload: SignalPayload = {
@@ -1161,7 +1203,17 @@ export async function addSignalEventToBusiness(
     [tenantId, userId, eventId, JSON.stringify({ business_id: businessId, created }), ip ?? null],
   );
   const out = await client.query('select * from signal_events where id = $1 and tenant_id = $2 limit 1', [eventId, tenantId]);
-  return { event: publicEvent(out.rows[0]), business_id: businessId, created };
+  return { event: publicEvent(out.rows[0], await getEventOutreachRow(client, tenantId, eventId)), business_id: businessId, created };
+}
+
+async function getEventOutreachRow(client: Db, tenantId: string, eventId: string): Promise<Record<string, any> | undefined> {
+  const res = await client.query(
+    `select o.id, o.status, o.current_step, o.recipient_email, o.next_run_at,
+            (select count(*) from signal_outreach_steps s where s.outreach_id = o.id and s.tenant_id = o.tenant_id) as total_steps
+       from signal_outreach o where o.tenant_id = $1 and o.signal_event_id = $2 order by o.created_at desc limit 1`,
+    [tenantId, eventId],
+  );
+  return res.rows[0];
 }
 
 export interface BulkSignalDismissResult {

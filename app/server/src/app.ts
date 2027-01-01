@@ -39,8 +39,9 @@ import {
   assessmentSchema, businessAssessmentIntakeSchema,
   businessMatchSchema, businessMatchCarrierSchema, businessMatchRequirementUpdateSchema, businessMatchRequirementCreateSchema,
   businessDocumentSchema, businessCoachSchema,
-  signalSourceUpdateSchema, signalSourceAddSchema, signalEventStatusSchema, signalEventBulkDismissSchema, signalWorkerClaimSchema, signalWorkerCompleteSchema,
+  signalSourceUpdateSchema, signalSourceAddSchema, signalEventStatusSchema, signalEventBulkDismissSchema, signalOutreachSchema, signalWorkerClaimSchema, signalWorkerCompleteSchema,
 } from './schemas.js';
+import { approveSignalOutreach, cancelSignalOutreach } from './signalOutreach.js';
 import { addBusinessDocument, deleteBusinessDocument, getBusinessDocumentData } from './businessDocuments.js';
 import { getBusinessCaseFile } from './businessCaseFile.js';
 import { saveAssessment } from './businessAssessment.js';
@@ -1185,6 +1186,40 @@ export async function buildApp(): Promise<FastifyInstance> {
       return await withTenant(tenantIdOf(req), async (c) => ({
         event: await updateSignalEventStatus(c, tenantIdOf(req), id, parsed.data.status, user.id, req.ip ?? null),
       }));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/signals/events/:id/outreach', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = signalOutreachSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const outreach = await withTenant(tenantIdOf(req), (c) =>
+        approveSignalOutreach(c, tenantIdOf(req), id, parsed.data, user.id, req.ip ?? null),
+      );
+      return reply.code(201).send({ outreach });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/signals/outreach/:id/cancel', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      const outreach = await withTenant(tenantIdOf(req), (c) =>
+        cancelSignalOutreach(c, tenantIdOf(req), id, user.id, req.ip ?? null),
+      );
+      return { outreach };
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;

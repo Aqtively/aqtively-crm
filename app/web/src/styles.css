@@ -1198,4 +1198,18 @@ html.dim .sig-state.on{background:#22402e;color:#a8e2bd}
 .sig-runs{padding:8px 14px;display:flex;flex-direction:column;gap:6px;font-size:12px}
 .sig-run{display:flex;gap:6px 14px;flex-wrap:wrap;color:var(--text2)}
 .sig-run-error{color:#b42318}
+.sig-outreach{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;font-size:11.5px;font-weight:650;border:1px solid var(--line);border-radius:9px;padding:6px 9px;background:var(--bg);color:var(--text2)}
+.sig-outreach.st-active{border-color:var(--blue);color:var(--blue)}
+.sig-outreach.st-failed{border-color:#e5a3a3;color:#b42318}
+.sig-outreach .btn{margin-left:auto}
+.sig-outreach-next{font-weight:500;color:var(--muted)}
+.outreach-step{border-top:1px solid var(--line);padding-top:12px;margin-top:12px}
+.outreach-step-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.outreach-step-head h3{margin:0;font-size:13px}
+.outreach-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+.outreach-form .field input,.outreach-form .field select,.outreach-form .field textarea{width:100%;border:1px solid var(--line);border-radius:9px;padding:9px 11px;background:var(--panel);color:var(--ink);font:inherit;outline:0}
+.outreach-form .field textarea{resize:vertical}
+.outreach-form .field{margin-bottom:10px}
+.outreach-step .field:last-child{margin-bottom:0}
 @media(max-width:700px){.sig-events{grid-template-columns:1fr}.sig-link{margin-left:0}}
+@media(max-width:640px){.outreach-grid{grid-template-columns:1fr}}

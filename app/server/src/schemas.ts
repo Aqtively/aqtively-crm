@@ -1089,6 +1089,18 @@ export const signalEventBulkDismissSchema = z.object({
   event_ids: z.array(z.string().trim().min(1).max(64)).min(1).max(500),
 });
 
+export const signalOutreachSchema = z.object({
+  mailbox_id: z.string().trim().min(1).max(64),
+  recipient_email: z.string().trim().min(3).max(320),
+  recipient_name: optionalText(160),
+  steps: z.array(z.object({
+    delay_days: z.number().int().min(0).max(60),
+    subject: z.string().trim().min(1).max(200),
+    body: z.string().trim().min(10).max(5000),
+  })).min(1).max(5),
+});
+export type SignalOutreachInput = z.infer<typeof signalOutreachSchema>;
+
 export const signalWorkerClaimSchema = z.object({
   worker_id: z.string().trim().min(1).max(120).optional(),
   tenant_id: z.string().trim().regex(/^[0-9a-fA-F-]{36}$/).optional(),
