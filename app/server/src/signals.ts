@@ -1,0 +1,702 @@
+import crypto from 'node:crypto';
+import type { Db } from './db.js';
+import { DomainError } from './errors.js';
+
+/**
+ * Signals & Outbound (Business Protection, phase 0).
+ *
+ * Free public-record sources feed signals into Business Protection. Every source is off
+ * until the owner turns it on. A small worker (app/worker/signal_worker.mjs) claims a run,
+ * reads the public file, and posts back candidate signals. The CRM removes repeats,
+ * matches or creates a Business Protection record, and stores the proof link.
+ *
+ * Env:
+ *   SIGNAL_WORKER_TOKEN   shared secret for /api/signals/worker/*
+ */
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const uuid = () => crypto.randomUUID();
+const nowIso = () => new Date().toISOString();
+const env = (name: string) => (process.env[name] ?? '').trim();
+
+// ---------- Source registry ----------
+
+export interface SignalSourceDef {
+  key: string;
+  label: string;
+  description: string;
+  cadence: 'weekly';
+  interval_days: number;
+  dataset_url: string;
+}
+
+export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
+  {
+    key: 'fl_dbpr_construction',
+    label: 'Florida DBPR construction licenses',
+    description:
+      'Weekly public file of Florida construction and trade licensees from the Department of Business and Professional Regulation. Finds new licenses and businesses open 15+ years. The file has no phone or email.',
+    cadence: 'weekly',
+    interval_days: 7,
+    dataset_url: 'https://www2.myfloridalicense.com/sto/file_download/extracts/CONSTRUCTIONLICENSE_1.csv',
+  },
+];
+
+export interface SignalSourceConfig {
+  cities: string[];
+  zips: string[];
+  occupation_codes: string[];
+  include_new_license: boolean;
+  new_license_days: number;
+  include_long_tenure: boolean;
+  min_years_open: number;
+  active_only: boolean;
+  auto_create_business: boolean;
+  max_businesses_per_run: number;
+}
+
+export const DEFAULT_SIGNAL_CONFIG: SignalSourceConfig = {
+  cities: [],
+  zips: [],
+  occupation_codes: [],
+  include_new_license: true,
+  new_license_days: 60,
+  include_long_tenure: true,
+  min_years_open: 15,
+  active_only: true,
+  auto_create_business: true,
+  max_businesses_per_run: 50,
+};
+
+function stringList(value: unknown, max: number, upper: boolean): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const s = (upper ? item.toUpperCase() : item.trim()).trim();
+    if (!s) continue;
+    seen.add(s.slice(0, max));
+    if (seen.size >= 200) break;
+  }
+  return Array.from(seen);
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+/** Clean and limit a source config. Missing fields use defaults. */
+export function sanitizeSignalConfig(raw: unknown): SignalSourceConfig {
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const zipsRaw = input.zips === undefined ? DEFAULT_SIGNAL_CONFIG.zips : stringList(input.zips, 10, false);
+  for (const z of zipsRaw) {
+    if (!/^\d{5}$/.test(z)) throw new DomainError('validation_error', 422, 'Zip codes must be 5 digits.');
+  }
+  const bool = (key: keyof SignalSourceConfig) =>
+    input[key] === undefined ? Boolean(DEFAULT_SIGNAL_CONFIG[key]) : Boolean(input[key]);
+  return {
+    cities: input.cities === undefined ? [...DEFAULT_SIGNAL_CONFIG.cities] : stringList(input.cities, 80, true),
+    zips: zipsRaw,
+    occupation_codes:
+      input.occupation_codes === undefined
+        ? [...DEFAULT_SIGNAL_CONFIG.occupation_codes]
+        : stringList(input.occupation_codes, 12, true),
+    include_new_license: bool('include_new_license'),
+    new_license_days: clampInt(input.new_license_days, DEFAULT_SIGNAL_CONFIG.new_license_days, 1, 365),
+    include_long_tenure: bool('include_long_tenure'),
+    min_years_open: clampInt(input.min_years_open, DEFAULT_SIGNAL_CONFIG.min_years_open, 1, 80),
+    active_only: bool('active_only'),
+    auto_create_business: bool('auto_create_business'),
+    max_businesses_per_run: clampInt(input.max_businesses_per_run, DEFAULT_SIGNAL_CONFIG.max_businesses_per_run, 1, 200),
+  };
+}
+
+function safeParse(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+// ---------- Worker auth ----------
+
+export function signalWorkerAuthorized(token: unknown): boolean {
+  const expected = env('SIGNAL_WORKER_TOKEN');
+  if (!expected || typeof token !== 'string' || token.length === 0) return false;
+  const a = Buffer.from(token);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// ---------- Public shapes ----------
+
+export interface SignalSource {
+  key: string;
+  label: string;
+  description: string;
+  cadence: string;
+  interval_days: number;
+  dataset_url: string;
+  enabled: boolean;
+  config: SignalSourceConfig;
+  last_run_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+  run_requested_at: string | null;
+  next_run_at: string | null;
+  pending: boolean;
+  updated_at: string;
+}
+
+export interface SignalEvent {
+  id: string;
+  source_key: string;
+  type: string;
+  business_id: string | null;
+  business_name: string;
+  dba: string | null;
+  person_name: string | null;
+  address_line1: string | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+  event_date: string | null;
+  found_at: string;
+  source_url: string;
+  evidence_text: string;
+  details: Record<string, unknown>;
+  scores: Record<string, number>;
+  score: number;
+  status: string;
+  created_at: string;
+}
+
+export interface SignalRun {
+  id: string;
+  source_key: string;
+  status: string;
+  worker_id: string | null;
+  started_at: string;
+  finished_at: string | null;
+  rows_scanned: number;
+  rows_matched: number;
+  signals_new: number;
+  businesses_created: number;
+  error: string | null;
+}
+
+function defOf(key: string): SignalSourceDef | null {
+  return SIGNAL_SOURCE_DEFS.find((d) => d.key === key) ?? null;
+}
+
+function publicSource(def: SignalSourceDef, row: Record<string, any>, now = Date.now()): SignalSource {
+  const enabled = Boolean(row.enabled);
+  let config: SignalSourceConfig;
+  try {
+    config = sanitizeSignalConfig(safeParse(row.config));
+  } catch {
+    config = { ...DEFAULT_SIGNAL_CONFIG };
+  }
+  const requested = row.run_requested_at ? String(row.run_requested_at) : null;
+  const nextRun = row.next_run_at ? String(row.next_run_at) : null;
+  const due = !nextRun || Date.parse(nextRun) <= now;
+  return {
+    key: def.key,
+    label: def.label,
+    description: def.description,
+    cadence: def.cadence,
+    interval_days: def.interval_days,
+    dataset_url: def.dataset_url,
+    enabled,
+    config,
+    last_run_at: row.last_run_at ? String(row.last_run_at) : null,
+    last_status: row.last_status ? String(row.last_status) : null,
+    last_error: row.last_error ? String(row.last_error) : null,
+    run_requested_at: requested,
+    next_run_at: nextRun,
+    pending: enabled && Boolean(requested || due),
+    updated_at: String(row.updated_at ?? ''),
+  };
+}
+
+function publicRun(row: Record<string, any>): SignalRun {
+  return {
+    id: String(row.id),
+    source_key: String(row.source_key),
+    status: String(row.status),
+    worker_id: row.worker_id ? String(row.worker_id) : null,
+    started_at: String(row.started_at),
+    finished_at: row.finished_at ? String(row.finished_at) : null,
+    rows_scanned: Number(row.rows_scanned ?? 0),
+    rows_matched: Number(row.rows_matched ?? 0),
+    signals_new: Number(row.signals_new ?? 0),
+    businesses_created: Number(row.businesses_created ?? 0),
+    error: row.error ? String(row.error) : null,
+  };
+}
+
+function publicEvent(row: Record<string, any>): SignalEvent {
+  const scoresRaw = safeParse(row.scores);
+  const scores: Record<string, number> = {};
+  for (const [k, v] of Object.entries(scoresRaw)) {
+    const n = Number(v);
+    if (Number.isFinite(n)) scores[k] = Math.round(n);
+  }
+  return {
+    id: String(row.id),
+    source_key: String(row.source_key),
+    type: String(row.type),
+    business_id: row.business_id ? String(row.business_id) : null,
+    business_name: String(row.business_name),
+    dba: row.dba ? String(row.dba) : null,
+    person_name: row.person_name ? String(row.person_name) : null,
+    address_line1: row.address_line1 ? String(row.address_line1) : null,
+    city: row.city ? String(row.city) : null,
+    state: row.state ? String(row.state) : null,
+    zip: row.zip ? String(row.zip) : null,
+    event_date: row.event_date ? String(row.event_date) : null,
+    found_at: String(row.found_at),
+    source_url: String(row.source_url),
+    evidence_text: String(row.evidence_text ?? ''),
+    details: safeParse(row.details),
+    scores,
+    score: Number(row.score ?? 0),
+    status: String(row.status),
+    created_at: String(row.created_at ?? row.found_at),
+  };
+}
+
+// ---------- Source settings ----------
+
+async function ensureSourceRows(client: Db, tenantId: string): Promise<void> {
+  for (const def of SIGNAL_SOURCE_DEFS) {
+    await client.query(
+      `insert into signal_sources (tenant_id, key, enabled, config) values ($1, $2, 0, $3)
+       on conflict (tenant_id, key) do nothing`,
+      [tenantId, def.key, JSON.stringify(DEFAULT_SIGNAL_CONFIG)],
+    );
+  }
+}
+
+export async function listSignalSources(client: Db, tenantId: string): Promise<SignalSource[]> {
+  await ensureSourceRows(client, tenantId);
+  const res = await client.query('select * from signal_sources where tenant_id = $1', [tenantId]);
+  const byKey = new Map(res.rows.map((r) => [String(r.key), r]));
+  const now = Date.now();
+  return SIGNAL_SOURCE_DEFS.map((def) => publicSource(def, byKey.get(def.key) ?? {}, now));
+}
+
+export async function updateSignalSource(
+  client: Db,
+  tenantId: string,
+  key: string,
+  input: { enabled?: boolean; config?: Record<string, unknown> },
+  userId: string | null,
+  ip?: string | null,
+): Promise<SignalSource> {
+  const def = defOf(key);
+  if (!def) throw new DomainError('not_found', 404, 'Signal source not found.');
+  await ensureSourceRows(client, tenantId);
+  const curRes = await client.query('select * from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, key]);
+  const cur = curRes.rows[0] ?? {};
+  const curConfig = sanitizeSignalConfig(safeParse(cur.config));
+  const hasInputConfig = input.config && typeof input.config === 'object';
+  const mergedConfig = hasInputConfig ? sanitizeSignalConfig({ ...curConfig, ...input.config }) : curConfig;
+  const curEnabled = Boolean(cur.enabled);
+  const enabled = input.enabled === undefined ? curEnabled : Boolean(input.enabled);
+  if (enabled && mergedConfig.cities.length === 0 && mergedConfig.zips.length === 0) {
+    throw new DomainError('signal_filter_required', 422, 'Add at least one city or ZIP code first.');
+  }
+  const now = nowIso();
+  let nextRunAt = cur.next_run_at ? String(cur.next_run_at) : null;
+  let runRequestedAt = cur.run_requested_at ? String(cur.run_requested_at) : null;
+  if (enabled && !curEnabled && !runRequestedAt) nextRunAt = now;
+  if (!enabled) {
+    nextRunAt = null;
+    runRequestedAt = null;
+  }
+  await client.query(
+    `update signal_sources
+        set enabled = $3, config = $4, next_run_at = $5, run_requested_at = $6,
+            updated_by = $7, updated_at = $8
+      where tenant_id = $1 and key = $2`,
+    [tenantId, key, enabled ? 1 : 0, JSON.stringify(mergedConfig), nextRunAt, runRequestedAt, userId, now],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'signal_source.updated', 'signal_source', $3, $4, $5)`,
+    [tenantId, userId, key, JSON.stringify({ enabled, config: mergedConfig }), ip ?? null],
+  );
+  const row = await client.query('select * from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, key]);
+  return publicSource(def, row.rows[0] ?? {}, Date.parse(now));
+}
+
+export async function requestSignalRun(
+  client: Db,
+  tenantId: string,
+  key: string,
+  userId: string | null,
+  ip?: string | null,
+): Promise<SignalSource> {
+  const def = defOf(key);
+  if (!def) throw new DomainError('not_found', 404, 'Signal source not found.');
+  await ensureSourceRows(client, tenantId);
+  const curRes = await client.query('select * from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, key]);
+  const cur = curRes.rows[0];
+  if (!cur || !cur.enabled) throw new DomainError('source_disabled', 422, 'Turn on the source first.');
+  const now = nowIso();
+  await client.query(
+    `update signal_sources set run_requested_at = $3, updated_at = $4 where tenant_id = $1 and key = $2`,
+    [tenantId, key, now, now],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'signal_source.run_requested', 'signal_source', $3, $4, $5)`,
+    [tenantId, userId, key, now, ip ?? null],
+  );
+  const row = await client.query('select * from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, key]);
+  return publicSource(def, row.rows[0], Date.parse(now));
+}
+
+// ---------- Worker: claim and complete ----------
+
+export interface SignalJob {
+  run_id: string;
+  source_key: string;
+  source_label: string;
+  dataset_url: string;
+  config: SignalSourceConfig;
+}
+
+export async function claimSignalRun(client: Db, tenantId: string, workerId: string): Promise<{ job: SignalJob | null }> {
+  await ensureSourceRows(client, tenantId);
+  const now = new Date();
+  const nowText = now.toISOString();
+  const res = await client.query(
+    `select * from signal_sources
+      where tenant_id = $1 and enabled = 1
+        and (run_requested_at is not null or next_run_at is null or next_run_at <= $2)
+      order by coalesce(run_requested_at, next_run_at, '') asc
+      limit 5`,
+    [tenantId, nowText],
+  );
+  for (const row of res.rows) {
+    const def = defOf(String(row.key));
+    if (!def) continue;
+    let config: SignalSourceConfig;
+    try {
+      config = sanitizeSignalConfig(safeParse(row.config));
+    } catch {
+      continue;
+    }
+    if (config.cities.length === 0 && config.zips.length === 0) continue;
+    const nextRunAt = new Date(now.getTime() + def.interval_days * 86_400_000).toISOString();
+    const upd = await client.query(
+      `update signal_sources
+          set run_requested_at = null, next_run_at = $3, last_status = 'running', updated_at = $4
+        where tenant_id = $1 and key = $2 and enabled = 1
+          and (run_requested_at is not null or next_run_at is null or next_run_at <= $5)`,
+      [tenantId, def.key, nextRunAt, nowText, nowText],
+    );
+    if (upd.rowCount < 1) continue;
+    const runId = uuid();
+    await client.query(
+      `insert into signal_runs (id, tenant_id, source_key, status, worker_id, started_at)
+       values ($1, $2, $3, 'running', $4, $5)`,
+      [runId, tenantId, def.key, workerId, nowText],
+    );
+    return {
+      job: { run_id: runId, source_key: def.key, source_label: def.label, dataset_url: def.dataset_url, config },
+    };
+  }
+  return { job: null };
+}
+
+export interface SignalCandidateInput {
+  type: 'license_new' | 'license_long_tenure';
+  external_id: string;
+  business_name: string;
+  dba?: string | null;
+  person_name?: string | null;
+  occupation_code?: string | null;
+  class_code?: string | null;
+  address_line1?: string | null;
+  city?: string | null;
+  state?: string | null;
+  zip?: string | null;
+  county_code?: string | null;
+  license_number?: string | null;
+  original_date?: string | null;
+  effective_date?: string | null;
+  expiration_date?: string | null;
+  primary_status?: string | null;
+  secondary_status?: string | null;
+  source_url: string;
+  evidence_text: string;
+  event_date?: string | null;
+  scores?: Record<string, number>;
+}
+
+export interface SignalRunCompleteInput {
+  status: 'done' | 'failed';
+  error?: string | null;
+  rows_scanned?: number;
+  candidates?: SignalCandidateInput[];
+  worker_id?: string | null;
+}
+
+function normName(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function cleanText(v: unknown, max: number): string | null {
+  if (v === null || v === undefined) return null;
+  const s = String(v).trim();
+  return s ? s.slice(0, max) : null;
+}
+
+function maxScore(scores: Record<string, number>): number {
+  let best = 0;
+  for (const v of Object.values(scores)) if (Number.isFinite(v) && v > best) best = Math.round(v);
+  return best;
+}
+
+export async function completeSignalRun(
+  client: Db,
+  tenantId: string,
+  runId: string,
+  input: SignalRunCompleteInput,
+): Promise<{ run: SignalRun; signals_new: number; businesses_created: number }> {
+  if (!UUID_RE.test(runId)) throw new DomainError('not_found', 404, 'Run not found.');
+  const runRes = await client.query('select * from signal_runs where id = $1 and tenant_id = $2 limit 1', [runId, tenantId]);
+  const run = runRes.rows[0];
+  if (!run) throw new DomainError('not_found', 404, 'Run not found.');
+  if (run.status !== 'running') throw new DomainError('run_already_done', 422, 'This run is already finished.');
+  const now = nowIso();
+  const sourceKey = String(run.source_key);
+  const sourceRowRes = await client.query('select * from signal_sources where tenant_id = $1 and key = $2 limit 1', [tenantId, sourceKey]);
+  const sourceConfig = sanitizeSignalConfig(safeParse(sourceRowRes.rows[0]?.config));
+
+  if (input.status === 'failed') {
+    const err = cleanText(input.error, 500) ?? 'Signal worker failed.';
+    await client.query(
+      `update signal_runs set status = 'failed', finished_at = $3, error = $4 where id = $1 and tenant_id = $2`,
+      [runId, tenantId, now, err],
+    );
+    await client.query(
+      `update signal_sources set last_run_at = $3, last_status = 'failed', last_error = $4, updated_at = $3
+        where tenant_id = $1 and key = $2`,
+      [tenantId, sourceKey, now, err],
+    );
+    const out = await client.query('select * from signal_runs where id = $1 and tenant_id = $2 limit 1', [runId, tenantId]);
+    return { run: publicRun(out.rows[0]), signals_new: 0, businesses_created: 0 };
+  }
+
+  const rowsScanned = clampInt(input.rows_scanned ?? 0, 0, 0, 10_000_000);
+  const candidates = Array.isArray(input.candidates) ? input.candidates : [];
+  let signalsNew = 0;
+  let businessesCreated = 0;
+  let matched = 0;
+
+  for (const c of candidates) {
+    if (!c || typeof c !== 'object') continue;
+    const externalId = cleanText(c.external_id, 64);
+    const businessName = cleanText(c.business_name, 200);
+    const sourceUrl = cleanText(c.source_url, 500);
+    if (!externalId || !businessName || !sourceUrl) continue;
+    const type = c.type === 'license_long_tenure' ? 'license_long_tenure' : 'license_new';
+    const dedupeKey = `${sourceKey}:${type}:${externalId}`;
+
+    const payload = {
+      external_id: externalId,
+      type,
+      business_name: businessName,
+      dba: cleanText(c.dba, 200),
+      person_name: cleanText(c.person_name, 200),
+      occupation_code: cleanText(c.occupation_code, 12),
+      class_code: cleanText(c.class_code, 12),
+      address_line1: cleanText(c.address_line1, 160),
+      city: cleanText(c.city, 80),
+      state: cleanText(c.state, 2),
+      zip: cleanText(c.zip, 20),
+      county_code: cleanText(c.county_code, 10),
+      license_number: cleanText(c.license_number, 64),
+      original_date: cleanText(c.original_date, 20),
+      effective_date: cleanText(c.effective_date, 20),
+      expiration_date: cleanText(c.expiration_date, 20),
+      primary_status: cleanText(c.primary_status, 4),
+      secondary_status: cleanText(c.secondary_status, 4),
+      source_url: sourceUrl,
+    };
+    const payloadJson = JSON.stringify(payload);
+    const hash = crypto.createHash('sha256').update(payloadJson).digest('hex');
+    await client.query(
+      `insert into signal_raw (id, tenant_id, source_key, external_id, payload_json, payload_hash, first_seen_at, last_seen_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $7)
+       on conflict (tenant_id, source_key, external_id) do update set
+         payload_json = excluded.payload_json, payload_hash = excluded.payload_hash, last_seen_at = excluded.last_seen_at`,
+      [uuid(), tenantId, sourceKey, externalId, payloadJson, hash, now],
+    );
+
+    const existing = await client.query(
+      'select id from signal_events where tenant_id = $1 and dedupe_key = $2 limit 1',
+      [tenantId, dedupeKey],
+    );
+    if (existing.rows[0]) continue;
+    matched += 1;
+
+    // Match an existing Business Protection record by name, then add one if allowed.
+    const nameRes = await client.query(
+      `select id, name, zip from businesses where tenant_id = $1 and lower(trim(name)) = lower($2) order by created_at asc limit 20`,
+      [tenantId, businessName],
+    );
+    const wantZip = payload.zip ? payload.zip.slice(0, 5) : null;
+    let businessId: string | null = null;
+    let found = nameRes.rows.find((r) => {
+      const rName = String(r.name);
+      if (normName(rName) !== normName(businessName)) return false;
+      if (!wantZip || !r.zip) return true;
+      return String(r.zip).slice(0, 5) === wantZip;
+    });
+    if (!found && nameRes.rows.length > 0 && !wantZip) found = nameRes.rows[0];
+    if (found) businessId = String(found.id);
+
+    if (!businessId && sourceConfig.auto_create_business && businessesCreated < sourceConfig.max_businesses_per_run) {
+      businessId = uuid();
+      const dbaValue = payload.dba && payload.dba !== businessName ? payload.dba : null;
+      const licenseLabel = payload.license_number ?? externalId;
+      const notes = `Added from public record: Florida DBPR construction license ${licenseLabel}. Source: ${sourceUrl}`;
+      await client.query(
+        `insert into businesses (id, tenant_id, name, dba, entity_type, industry, website, phone, email, address_line1, city, state, zip,
+           years_open, employees, annual_revenue, net_profit, total_debt, business_value, valuation_source, buy_sell_status, stage, language, lead_id, notes)
+         values ($1, $2, $3, $4, null, $5, null, null, null, $6, $7, $8, $9, null, null, null, null, null, null, null, 'none', 'lead', 'en', null, $10)`,
+        [
+          businessId, tenantId, businessName, dbaValue,
+          payload.occupation_code ? `Construction / trades (FL DBPR ${payload.occupation_code})` : 'Construction / trades',
+          payload.address_line1, payload.city, payload.state ?? 'FL', payload.zip, notes,
+        ],
+      );
+      if (payload.person_name) {
+        await client.query(
+          `insert into business_people (id, tenant_id, business_id, person_id, name, role, ownership_pct, is_key_person, phone, email, notes)
+           values ($1, $2, $3, null, $4, $5, null, 1, null, null, $6)`,
+          [
+            uuid(), tenantId, businessId, payload.person_name,
+            payload.dba ? 'Qualifying agent (licensee)' : 'Licensee',
+            `From DBPR license record ${licenseLabel}.`,
+          ],
+        );
+      }
+      businessesCreated += 1;
+    }
+
+    const scores: Record<string, number> = {};
+    if (c.scores && typeof c.scores === 'object') {
+      for (const [k, v] of Object.entries(c.scores)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 0 && n <= 100) scores[k.slice(0, 40)] = Math.round(n);
+      }
+    }
+    const eventId = uuid();
+    const evidence = cleanText(c.evidence_text, 1000) ?? `Public record ${externalId}.`;
+    const details: Record<string, unknown> = { ...payload };
+    if (payload.dba) details.dba = payload.dba;
+    await client.query(
+      `insert into signal_events (id, tenant_id, source_key, type, business_id, business_name, dba, person_name, address_line1, city, state, zip,
+         event_date, found_at, source_url, evidence_text, details, scores, score, status, dedupe_key, created_at, updated_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'new', $20, $14, $14)`,
+      [
+        eventId, tenantId, sourceKey, type, businessId, businessName, payload.dba, payload.person_name,
+        payload.address_line1, payload.city, payload.state ?? 'FL', payload.zip, cleanText(c.event_date, 20), now,
+        sourceUrl, evidence, JSON.stringify(details), JSON.stringify(scores), maxScore(scores), dedupeKey,
+      ],
+    );
+    signalsNew += 1;
+  }
+
+  await client.query(
+    `update signal_runs
+        set status = 'done', finished_at = $3, rows_scanned = $4, rows_matched = $5,
+            signals_new = $6, businesses_created = $7, error = null
+      where id = $1 and tenant_id = $2`,
+    [runId, tenantId, now, rowsScanned, matched, signalsNew, businessesCreated],
+  );
+  await client.query(
+    `update signal_sources set last_run_at = $3, last_status = 'done', last_error = null, updated_at = $3
+      where tenant_id = $1 and key = $2`,
+    [tenantId, sourceKey, now],
+  );
+  const out = await client.query('select * from signal_runs where id = $1 and tenant_id = $2 limit 1', [runId, tenantId]);
+  return { run: publicRun(out.rows[0]), signals_new: signalsNew, businesses_created: businessesCreated };
+}
+
+// ---------- Portal data ----------
+
+export async function getSignalsOverview(
+  client: Db,
+  tenantId: string,
+): Promise<{
+  sources: SignalSource[];
+  events: SignalEvent[];
+  runs: SignalRun[];
+  counts: { new: number; dismissed: number; total: number };
+  worker_configured: boolean;
+}> {
+  const sources = await listSignalSources(client, tenantId);
+  const eventsRes = await client.query(
+    `select * from signal_events where tenant_id = $1 and status != 'dismissed' order by found_at desc, id desc limit 100`,
+    [tenantId],
+  );
+  const runsRes = await client.query(
+    'select * from signal_runs where tenant_id = $1 order by started_at desc limit 20',
+    [tenantId],
+  );
+  const countRes = await client.query(
+    'select status, count(*) as n from signal_events where tenant_id = $1 group by status',
+    [tenantId],
+  );
+  const counts = { new: 0, dismissed: 0, total: 0 };
+  for (const row of countRes.rows) {
+    const n = Number(row.n ?? 0);
+    counts.total += n;
+    if (row.status === 'new') counts.new = n;
+    if (row.status === 'dismissed') counts.dismissed = n;
+  }
+  return {
+    sources,
+    events: eventsRes.rows.map(publicEvent),
+    runs: runsRes.rows.map(publicRun),
+    counts,
+    worker_configured: Boolean(env('SIGNAL_WORKER_TOKEN')),
+  };
+}
+
+export async function updateSignalEventStatus(
+  client: Db,
+  tenantId: string,
+  eventId: string,
+  status: 'new' | 'dismissed',
+  userId: string | null,
+  ip?: string | null,
+): Promise<SignalEvent> {
+  if (!UUID_RE.test(eventId)) throw new DomainError('not_found', 404, 'Signal not found.');
+  const cur = await client.query('select id, status from signal_events where id = $1 and tenant_id = $2 limit 1', [eventId, tenantId]);
+  if (!cur.rows[0]) throw new DomainError('not_found', 404, 'Signal not found.');
+  const now = nowIso();
+  await client.query(
+    `update signal_events set status = $3, dismissed_at = $4, updated_at = $5 where id = $1 and tenant_id = $2`,
+    [eventId, tenantId, status, status === 'dismissed' ? now : null, now],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'signal_event.status', 'signal_event', $3, $4, $5)`,
+    [tenantId, userId, eventId, JSON.stringify({ status }), ip ?? null],
+  );
+  const out = await client.query('select * from signal_events where id = $1 and tenant_id = $2 limit 1', [eventId, tenantId]);
+  return publicEvent(out.rows[0]);
+}

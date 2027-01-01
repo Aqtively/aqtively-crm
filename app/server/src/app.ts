@@ -39,10 +39,15 @@ import {
   assessmentSchema, businessAssessmentIntakeSchema,
   businessMatchSchema, businessMatchCarrierSchema, businessMatchRequirementUpdateSchema, businessMatchRequirementCreateSchema,
   businessDocumentSchema, businessCoachSchema,
+  signalSourceUpdateSchema, signalEventStatusSchema, signalWorkerClaimSchema, signalWorkerCompleteSchema,
 } from './schemas.js';
 import { addBusinessDocument, deleteBusinessDocument, getBusinessDocumentData } from './businessDocuments.js';
 import { getBusinessCaseFile } from './businessCaseFile.js';
 import { saveAssessment } from './businessAssessment.js';
+import {
+  claimSignalRun, completeSignalRun, getSignalsOverview, requestSignalRun, signalWorkerAuthorized, updateSignalEventStatus,
+  updateSignalSource,
+} from './signals.js';
 import {
   addBusinessMatchRequirement, chooseBusinessMatchCarrier, deleteBusinessMatch, saveBusinessMatch, updateBusinessMatchRequirement,
 } from './businessMatch.js';
@@ -1088,6 +1093,111 @@ export async function buildApp(): Promise<FastifyInstance> {
     try {
       const result = await withTenant(tenantIdOf(req), (c) => sendLeadEmail(c, tenantIdOf(req), id, parsed.data, user.id, req.ip));
       return reply.code(201).send(result);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // ---------- Signals & Outbound (Business Protection, phase 0) ----------
+  // Sources are off until the owner turns them on. Public records only.
+  app.get('/api/signals/overview', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return withTenant(tenantIdOf(req), (c) => getSignalsOverview(c, tenantIdOf(req)));
+  });
+
+  app.patch('/api/signals/sources/:key', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { key } = req.params as { key: string };
+    const parsed = signalSourceUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(tenantIdOf(req), async (c) => ({
+        source: await updateSignalSource(c, tenantIdOf(req), key, parsed.data, user.id, req.ip ?? null),
+      }));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/signals/sources/:key/run', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { key } = req.params as { key: string };
+    try {
+      return await withTenant(tenantIdOf(req), async (c) => ({
+        source: await requestSignalRun(c, tenantIdOf(req), key, user.id, req.ip ?? null),
+      }));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.patch('/api/signals/events/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = signalEventStatusSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(tenantIdOf(req), async (c) => ({
+        event: await updateSignalEventStatus(c, tenantIdOf(req), id, parsed.data.status, user.id, req.ip ?? null),
+      }));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  // Signal worker routes (x-signal-token), no user login.
+  const signalGate = (req: FastifyRequest, reply: FastifyReply): boolean => {
+    const header = req.headers['x-signal-token'];
+    const token = typeof header === 'string' && header.trim() ? header.trim() : null;
+    if (!process.env.SIGNAL_WORKER_TOKEN?.trim()) {
+      reply.code(503).send({ error: 'signals_not_configured' });
+      return false;
+    }
+    if (!signalWorkerAuthorized(token)) {
+      reply.code(401).send({ error: 'signal_worker_unauthorized' });
+      return false;
+    }
+    return true;
+  };
+
+  const signalTenantOf = async (tenantId?: string): Promise<string> => {
+    const id = tenantId && UUID_RE.test(tenantId) ? tenantId : config.tenantId;
+    const row = await pool.query('select id from tenants where id = $1 limit 1', [id]);
+    if (!row.rows[0]) throw new DomainError('tenant_not_found', 422, 'Tenant not found.');
+    return id;
+  };
+
+  app.post('/api/signals/worker/claim', async (req, reply) => {
+    if (!signalGate(req, reply)) return;
+    const parsed = signalWorkerClaimSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      const tenant = await signalTenantOf(parsed.data.tenant_id);
+      return await withTenant(tenant, (c) => claimSignalRun(c, tenant, parsed.data.worker_id || 'signal-worker'));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
+
+  app.post('/api/signals/worker/runs/:id/complete', async (req, reply) => {
+    if (!signalGate(req, reply)) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = signalWorkerCompleteSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      const tenant = await signalTenantOf(parsed.data.tenant_id);
+      return await withTenant(tenant, (c) => completeSignalRun(c, tenant, id, parsed.data));
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
       throw e;

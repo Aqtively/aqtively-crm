@@ -1,0 +1,410 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import { buildApp } from '../src/app.js';
+import { client, db, closeDb } from '../src/db.js';
+import { dropAll, runMigrations } from '../src/migrate.js';
+import { hashPassword } from '../src/auth.js';
+
+const TENANT_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const OWNER_EMAIL = 'owner@test.local';
+const AGENT_EMAIL = 'agent@test.local';
+const PASSWORD = 'TestPass!123';
+const SIGNAL_TOKEN = 'test_signal_worker_token';
+const DATASET_URL = 'https://www2.myfloridalicense.com/sto/file_download/extracts/CONSTRUCTIONLICENSE_1.csv';
+
+let app: FastifyInstance;
+let ownerCookie = '';
+let agentCookie = '';
+let savedSignalToken: string | undefined;
+const uuid = () => crypto.randomUUID();
+
+async function resetDb() {
+  await dropAll(client);
+  await runMigrations(client);
+  await db.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Test Agency A')`, [TENANT_A]);
+  const hash = await hashPassword(PASSWORD);
+  for (const [email, name, role] of [
+    [OWNER_EMAIL, 'Test Owner', 'owner'],
+    [AGENT_EMAIL, 'Test Agent', 'agent'],
+  ] as const) {
+    await db.query(
+      `INSERT INTO users (id, tenant_id, email, email_normalized, password_hash, full_name, role)
+       VALUES ($1, $2, $3, $3, $4, $5, $6)`,
+      [uuid(), TENANT_A, email, hash, name, role],
+    );
+  }
+}
+
+async function login(email: string): Promise<string> {
+  const res = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email, password: PASSWORD } });
+  expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
+  const raw = res.headers['set-cookie'];
+  return (Array.isArray(raw) ? raw[0] : String(raw)).split(';')[0];
+}
+
+function candidate(overrides: Record<string, unknown> = {}) {
+  return {
+    type: 'license_new',
+    external_id: 'CBC099001',
+    business_name: 'TAMPA BAY TEST BUILDERS LLC',
+    dba: 'TAMPA BAY TEST BUILDERS LLC',
+    person_name: 'DOE, JANE',
+    occupation_code: 'CBC',
+    address_line1: '1 TEST ST',
+    city: 'TAMPA',
+    state: 'FL',
+    zip: '33601',
+    license_number: 'CBC099001',
+    original_date: '2026-12-01',
+    primary_status: 'C',
+    secondary_status: 'A',
+    source_url: DATASET_URL,
+    evidence_text: 'Florida DBPR construction license CBC099001 is new (original license date 2026-12-01).',
+    event_date: '2026-12-01',
+    scores: { key_person: 40, buy_sell: 30 },
+    ...overrides,
+  };
+}
+
+const longTenure = candidate({
+  type: 'license_long_tenure',
+  external_id: 'CBC006231',
+  business_name: 'BUILDING CONCEPTS OF TAMPA BAY, LLC',
+  dba: 'BUILDING CONCEPTS OF TAMPA BAY, LLC',
+  person_name: 'WALTERS, DENNIS D',
+  address_line1: '100 OLD MAIN RD',
+  zip: '33617',
+  license_number: 'CBC006231',
+  original_date: '1980-01-04',
+  evidence_text: 'Florida DBPR construction business BUILDING CONCEPTS OF TAMPA BAY, LLC is in business since 1980-01-04.',
+  event_date: '1980-01-04',
+  scores: { buy_sell: 55, key_person: 40 },
+});
+
+beforeAll(async () => {
+  savedSignalToken = process.env.SIGNAL_WORKER_TOKEN;
+  process.env.SIGNAL_WORKER_TOKEN = SIGNAL_TOKEN;
+  app = await buildApp();
+});
+
+afterAll(async () => {
+  if (savedSignalToken === undefined) delete process.env.SIGNAL_WORKER_TOKEN;
+  else process.env.SIGNAL_WORKER_TOKEN = savedSignalToken;
+  await closeDb();
+});
+
+beforeEach(async () => {
+  await resetDb();
+  ownerCookie = await login(OWNER_EMAIL);
+  agentCookie = await login(AGENT_EMAIL);
+  process.env.SIGNAL_WORKER_TOKEN = SIGNAL_TOKEN;
+});
+
+describe('Signals & Outbound (Phase 0) API', () => {
+  it('lists the Florida DBPR source off by default and blocks signed-out users', async () => {
+    expect((await app.inject({ method: 'GET', url: '/api/signals/overview' })).statusCode).toBe(401);
+
+    const res = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: agentCookie } });
+    expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
+    const body = res.json();
+    expect(body.sources).toHaveLength(1);
+    expect(body.sources[0]).toMatchObject({
+      key: 'fl_dbpr_construction',
+      enabled: false,
+      pending: false,
+      dataset_url: DATASET_URL,
+      config: {
+        cities: [],
+        zips: [],
+        include_new_license: true,
+        new_license_days: 60,
+        include_long_tenure: true,
+        min_years_open: 15,
+        auto_create_business: true,
+        max_businesses_per_run: 50,
+      },
+    });
+    expect(body.events).toEqual([]);
+    expect(body.runs).toEqual([]);
+    expect(body.worker_configured).toBe(true);
+  });
+
+  it('lets only an owner or admin change a source, and needs a city or ZIP before turning it on', async () => {
+    const body = { enabled: true, config: { cities: ['TAMPA', 'Lutz'] } };
+    expect((await app.inject({ method: 'PATCH', url: '/api/signals/sources/fl_dbpr_construction', payload: body })).statusCode).toBe(401);
+    // Agents can read, not change.
+    expect(
+      (await app.inject({ method: 'PATCH', url: '/api/signals/sources/fl_dbpr_construction', headers: { cookie: agentCookie }, payload: body })).statusCode,
+    ).toBe(403);
+
+    // No city or ZIP -> rejected.
+    const noArea = await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/fl_dbpr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: true },
+    });
+    expect(noArea.statusCode).toBe(422);
+    expect(noArea.json().error).toBe('signal_filter_required');
+
+    // Bad ZIP -> rejected.
+    const badZip = await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/fl_dbpr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { config: { zips: ['3360'] } },
+    });
+    expect(badZip.statusCode).toBe(422);
+
+    // Unknown key and unknown field -> rejected.
+    expect(
+      (await app.inject({ method: 'PATCH', url: '/api/signals/sources/unknown', headers: { cookie: ownerCookie }, payload: body })).statusCode,
+    ).toBe(404);
+    expect(
+      (await app.inject({
+        method: 'PATCH',
+        url: '/api/signals/sources/fl_dbpr_construction',
+        headers: { cookie: ownerCookie },
+        payload: { config: { sneaky: 1 } },
+      })).statusCode,
+    ).toBe(422);
+
+    // Owner turns it on with cities. Cities are stored uppercase and first run is pending.
+    const on = await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/fl_dbpr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { cities: ['TAMPA', 'Lutz'], zips: ['33601'], new_license_days: 30, max_businesses_per_run: 10 } },
+    });
+    expect(on.statusCode, JSON.stringify(on.json())).toBe(200);
+    expect(on.json().source).toMatchObject({
+      enabled: true,
+      pending: true,
+      config: { cities: ['TAMPA', 'LUTZ'], zips: ['33601'], new_license_days: 30, max_businesses_per_run: 10 },
+    });
+
+    const audit = await db.query(
+      `select action from audit_events where tenant_id = $1 and entity_type = 'signal_source' and entity_id = 'fl_dbpr_construction'`,
+      [TENANT_A],
+    );
+    expect(audit.rows.map((r) => r.action)).toEqual(['signal_source.updated']);
+
+    // Turning it off clears the schedule and pending state.
+    const off = await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/fl_dbpr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: false },
+    });
+    expect(off.statusCode).toBe(200);
+    expect(off.json().source).toMatchObject({ enabled: false, pending: false, next_run_at: null });
+  });
+
+  it('runs the worker flow: claim, create signals and records, remove repeats, dismiss', async () => {
+    // No job while the source is off.
+    const claimOff = await app.inject({
+      method: 'POST',
+      url: '/api/signals/worker/claim',
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { worker_id: 'test-worker', tenant_id: TENANT_A },
+    });
+    expect(claimOff.statusCode).toBe(200);
+    expect(claimOff.json().job).toBeNull();
+
+    // Worker routes need the token.
+    expect(
+      (await app.inject({ method: 'POST', url: '/api/signals/worker/claim', payload: { tenant_id: TENANT_A } })).statusCode,
+    ).toBe(401);
+    expect(
+      (await app.inject({
+        method: 'POST',
+        url: '/api/signals/worker/claim',
+        headers: { 'x-signal-token': 'wrong' },
+        payload: { tenant_id: TENANT_A },
+      })).statusCode,
+    ).toBe(401);
+
+    // Turn on the source for Tampa ZIP codes.
+    const on = await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/fl_dbpr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { zips: ['33601', '33617'] } },
+    });
+    expect(on.statusCode, JSON.stringify(on.json())).toBe(200);
+
+    // Claim one job.
+    const claim = await app.inject({
+      method: 'POST',
+      url: '/api/signals/worker/claim',
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { worker_id: 'test-worker', tenant_id: TENANT_A },
+    });
+    expect(claim.statusCode, JSON.stringify(claim.json())).toBe(200);
+    const job = claim.json().job;
+    expect(job).toMatchObject({ source_key: 'fl_dbpr_construction', dataset_url: DATASET_URL, config: { zips: ['33601', '33617'] } });
+    expect(job.run_id).toMatch(/^[0-9a-f-]{36}$/);
+
+    // No second job until the run is complete or a new run is requested.
+    const claim2 = await app.inject({
+      method: 'POST',
+      url: '/api/signals/worker/claim',
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { worker_id: 'test-worker', tenant_id: TENANT_A },
+    });
+    expect(claim2.json().job).toBeNull();
+
+    // Complete the run with two candidates.
+    const done = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { status: 'done', rows_scanned: 500, candidates: [candidate(), longTenure], tenant_id: TENANT_A },
+    });
+    expect(done.statusCode, JSON.stringify(done.json())).toBe(200);
+    expect(done.json()).toMatchObject({ signals_new: 2, businesses_created: 2 });
+    expect(done.json().run).toMatchObject({ status: 'done', rows_scanned: 500, rows_matched: 2, signals_new: 2, businesses_created: 2 });
+
+    // Completing the same run again is rejected.
+    expect(
+      (await app.inject({
+        method: 'POST',
+        url: `/api/signals/worker/runs/${job.run_id}/complete`,
+        headers: { 'x-signal-token': SIGNAL_TOKEN },
+        payload: { status: 'done', candidates: [], tenant_id: TENANT_A },
+      })).statusCode,
+    ).toBe(422);
+
+    // Overview shows both signals and the new Business Protection records.
+    const overview = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: agentCookie } });
+    expect(overview.statusCode).toBe(200);
+    const view = overview.json();
+    expect(view.counts).toMatchObject({ new: 2, dismissed: 0, total: 2 });
+    expect(view.events).toHaveLength(2);
+    const newEvent = view.events.find((e: { type: string }) => e.type === 'license_new');
+    expect(newEvent).toMatchObject({
+      source_key: 'fl_dbpr_construction',
+      business_name: 'TAMPA BAY TEST BUILDERS LLC',
+      city: 'TAMPA',
+      zip: '33601',
+      score: 40,
+      status: 'new',
+      source_url: DATASET_URL,
+    });
+    expect(newEvent.business_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(newEvent.evidence_text).toContain('CBC099001');
+
+    const business = await db.query('select name, stage, city, zip, industry, buy_sell_status, notes from businesses where id = $1', [newEvent.business_id]);
+    expect(business.rows[0]).toMatchObject({ name: 'TAMPA BAY TEST BUILDERS LLC', stage: 'lead', city: 'TAMPA', zip: '33601', buy_sell_status: 'none' });
+    expect(business.rows[0].notes).toContain('DBPR construction license CBC099001');
+    const people = await db.query('select name, role, is_key_person from business_people where business_id = $1', [newEvent.business_id]);
+    expect(people.rows).toHaveLength(1);
+    expect(people.rows[0]).toMatchObject({ name: 'DOE, JANE', is_key_person: 1 });
+
+    // Owner queues another run; the same candidates do not create repeats.
+    const runRes = await app.inject({
+      method: 'POST',
+      url: '/api/signals/sources/fl_dbpr_construction/run',
+      headers: { cookie: ownerCookie },
+    });
+    expect(runRes.statusCode).toBe(200);
+    expect(runRes.json().source.pending).toBe(true);
+
+    const claim3 = await app.inject({
+      method: 'POST',
+      url: '/api/signals/worker/claim',
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { worker_id: 'test-worker', tenant_id: TENANT_A },
+    });
+    const job3 = claim3.json().job;
+    expect(job3).not.toBeNull();
+    const extra = candidate({ external_id: 'CBC099002', business_name: 'BAY AREA ROOFING LLC', zip: '33617', license_number: 'CBC099002' });
+    const done3 = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${job3.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { status: 'done', rows_scanned: 500, candidates: [candidate(), longTenure, extra], tenant_id: TENANT_A },
+    });
+    expect(done3.statusCode, JSON.stringify(done3.json())).toBe(200);
+    expect(done3.json()).toMatchObject({ signals_new: 1, businesses_created: 1 });
+
+    const bizCount = await db.query('select count(*) as n from businesses where tenant_id = $1', [TENANT_A]);
+    expect(Number(bizCount.rows[0].n)).toBe(3);
+    const signalCount = await db.query('select count(*) as n from signal_events where tenant_id = $1', [TENANT_A]);
+    expect(Number(signalCount.rows[0].n)).toBe(3);
+
+    // Matching reuses an existing business with the same name and ZIP.
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/businesses/' + newEvent.business_id,
+      headers: { cookie: ownerCookie },
+      payload: {
+        name: 'TAMPA BAY TEST BUILDERS LLC', dba: null, entity_type: 'llc', industry: 'Construction', website: null, phone: null, email: null,
+        address_line1: '1 TEST ST', city: 'TAMPA', state: 'FL', zip: '33601', years_open: 1, employees: null, annual_revenue: null,
+        net_profit: null, total_debt: null, business_value: null, valuation_source: null, buy_sell_status: 'none', stage: 'assessment',
+        language: 'en', lead_id: null, notes: null,
+      },
+    });
+    await app.inject({ method: 'POST', url: '/api/signals/sources/fl_dbpr_construction/run', headers: { cookie: ownerCookie } });
+    const claim4 = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const done4 = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${claim4.json().job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done',
+        candidates: [candidate({ external_id: 'CBC099003', business_name: 'TAMPA BAY TEST BUILDERS LLC', license_number: 'CBC099003' })],
+        tenant_id: TENANT_A,
+      },
+    });
+    expect(done4.statusCode, JSON.stringify(done4.json())).toBe(200);
+    expect(done4.json().businesses_created).toBe(0);
+    const matched = await db.query(
+      "select business_id from signal_events where tenant_id = $1 and dedupe_key = 'fl_dbpr_construction:license_new:CBC099003'",
+      [TENANT_A],
+    );
+    expect(matched.rows[0].business_id).toBe(newEvent.business_id);
+
+    // Dismiss one signal: it leaves the open feed and the count drops.
+    const dismiss = await app.inject({
+      method: 'PATCH',
+      url: `/api/signals/events/${newEvent.id}`,
+      headers: { cookie: agentCookie },
+      payload: { status: 'dismissed' },
+    });
+    expect(dismiss.statusCode, JSON.stringify(dismiss.json())).toBe(200);
+    expect(dismiss.json().event.status).toBe('dismissed');
+    const after = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: agentCookie } });
+    expect(after.json().events.some((e: { id: string }) => e.id === newEvent.id)).toBe(false);
+    expect(after.json().counts).toMatchObject({ new: 3, dismissed: 1, total: 4 });
+    expect((await app.inject({ method: 'PATCH', url: `/api/signals/events/${uuid()}`, headers: { cookie: agentCookie }, payload: { status: 'dismissed' } })).statusCode).toBe(404);
+  });
+
+  it('records a failed run and keeps the source error', async () => {
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/fl_dbpr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { cities: ['TAMPA'] } },
+    });
+    const claim = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { tenant_id: TENANT_A },
+    });
+    const job = claim.json().job;
+    const fail = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { status: 'failed', error: 'Download failed with HTTP 503', tenant_id: TENANT_A },
+    });
+    expect(fail.statusCode, JSON.stringify(fail.json())).toBe(200);
+    expect(fail.json().run).toMatchObject({ status: 'failed', error: 'Download failed with HTTP 503' });
+    const overview = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: ownerCookie } });
+    const src = overview.json().sources[0];
+    expect(src.last_status).toBe('failed');
+    expect(src.last_error).toBe('Download failed with HTTP 503');
+  });
+});

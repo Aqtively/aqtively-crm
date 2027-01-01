@@ -53,6 +53,29 @@ node worker/email_worker.mjs
 - Warm-up is off in the CRM until you turn it on. Warm-up only sends from a sender mailbox to your seed mailboxes. Reply by hand from the seed inboxes.
 - Use an app password, not your normal login password, where your provider offers one.
 
+## Signal worker (Business Protection: Signals & Outbound, phase 0)
+
+`signal_worker.mjs` reads public records for the Signals & Outbound screen in Business Protection.
+Phase 0 covers the Florida DBPR construction license file. Every source is off until the owner turns
+it on in the CRM. The worker sends no messages and uses only Node 20 `fetch` (no extra packages).
+
+```bash
+cd app
+export CRM_URL="https://crm.aqtively.com"
+export CRM_SIGNAL_WORKER_TOKEN="same value as SIGNAL_WORKER_TOKEN on the CRM"
+# Optional: pick the agency when one worker serves several agencies.
+# export SIGNAL_TENANT_ID="tenant uuid"
+node worker/signal_worker.mjs
+```
+
+- The worker polls `POST /api/signals/worker/claim` every `SIGNAL_POLL_MS` (default 60000). A job
+  appears only when a source is on and due (weekly) or the owner pressed **Run now**.
+- It downloads the public CSV, keeps rows for the agency's cities or 5-digit ZIP codes, and posts
+  up to 200 candidates to `POST /api/signals/worker/runs/:id/complete`.
+- The CRM removes repeats, matches or creates Business Protection records, and stores the proof
+  link. Source settings (cities, ZIP codes, days, years, record cap) live in the CRM.
+- The source does not turn on without at least one city or ZIP code. Nothing is sent to leads.
+
 # Aqtively Media Studio voice worker
 
 This small program runs on the machine with the voice model. It takes voice clone

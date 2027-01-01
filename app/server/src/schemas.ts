@@ -1056,3 +1056,66 @@ export const businessCoachSchema = z.object({
   model: aiModelChoiceSchema,
 });
 export type BusinessCoachInput = z.infer<typeof businessCoachSchema>;
+
+// ---------- Signals & Outbound (Business Protection, phase 0) ----------
+export const signalSourceConfigSchema = z.object({
+  cities: z.array(z.string().trim().max(80)).max(200).optional(),
+  zips: z.array(z.string().trim().max(10)).max(200).optional(),
+  occupation_codes: z.array(z.string().trim().max(12)).max(200).optional(),
+  include_new_license: z.boolean().optional(),
+  new_license_days: z.number().int().min(1).max(365).optional(),
+  include_long_tenure: z.boolean().optional(),
+  min_years_open: z.number().int().min(1).max(80).optional(),
+  active_only: z.boolean().optional(),
+  auto_create_business: z.boolean().optional(),
+  max_businesses_per_run: z.number().int().min(1).max(200).optional(),
+}).strict();
+
+export const signalSourceUpdateSchema = z.object({
+  enabled: z.boolean().optional(),
+  config: signalSourceConfigSchema.optional(),
+}).refine((v) => v.enabled !== undefined || v.config !== undefined, { message: 'validation_error' });
+export type SignalSourceUpdateInput = z.infer<typeof signalSourceUpdateSchema>;
+
+export const signalEventStatusSchema = z.object({
+  status: z.enum(['new', 'dismissed']),
+});
+
+export const signalWorkerClaimSchema = z.object({
+  worker_id: z.string().trim().min(1).max(120).optional(),
+  tenant_id: z.string().trim().regex(/^[0-9a-fA-F-]{36}$/).optional(),
+});
+
+const signalCandidateSchema = z.object({
+  type: z.enum(['license_new', 'license_long_tenure']),
+  external_id: z.string().trim().min(1).max(64),
+  business_name: z.string().trim().min(1).max(200),
+  dba: optionalText(200),
+  person_name: optionalText(200),
+  occupation_code: optionalText(12),
+  class_code: optionalText(12),
+  address_line1: optionalText(160),
+  city: optionalText(80),
+  state: optionalText(2),
+  zip: optionalText(20),
+  county_code: optionalText(10),
+  license_number: optionalText(64),
+  original_date: optionalText(20),
+  effective_date: optionalText(20),
+  expiration_date: optionalText(20),
+  primary_status: optionalText(4),
+  secondary_status: optionalText(4),
+  source_url: z.string().trim().min(1).max(500),
+  evidence_text: z.string().trim().max(1000),
+  event_date: optionalText(20),
+  scores: z.record(z.string(), z.number()).optional(),
+});
+
+export const signalWorkerCompleteSchema = z.object({
+  status: z.enum(['done', 'failed']),
+  error: optionalText(500),
+  rows_scanned: z.number().int().min(0).max(10_000_000).optional(),
+  candidates: z.array(signalCandidateSchema).max(500).optional(),
+  worker_id: optionalText(120),
+  tenant_id: z.string().trim().regex(/^[0-9a-fA-F-]{36}$/).optional(),
+});

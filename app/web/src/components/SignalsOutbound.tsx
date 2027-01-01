@@ -1,0 +1,370 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  api,
+  type SignalEvent,
+  type SignalSource,
+  type SignalSourceConfig,
+  type SignalsOverview,
+} from '../api';
+import { useI18n } from '../i18nContext';
+import { EmptyState } from './EmptyState';
+
+// Signals & Outbound (Business Protection, phase 0).
+// Every source is off until the owner turns it on. The engine reads public records
+// and never sends a message from this screen.
+
+function listText(arr: string[]): string {
+  return arr.join(', ');
+}
+
+function parseList(value: string, upper: boolean): string[] {
+  const seen = new Set<string>();
+  for (const part of value.split(/[,;\n]+/)) {
+    const s = part.trim();
+    if (!s) continue;
+    seen.add(upper ? s.toUpperCase() : s);
+  }
+  return Array.from(seen);
+}
+
+function fmtWhen(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString();
+}
+
+function errorCode(e: unknown): string {
+  return (e as { code?: string } | null)?.code ?? '';
+}
+
+function SourceCard({
+  source,
+  onChanged,
+  onError,
+}: {
+  source: SignalSource;
+  onChanged: (source: SignalSource) => void;
+  onError: (messageKey: string) => void;
+}) {
+  const { t } = useI18n();
+  const [cities, setCities] = useState(listText(source.config.cities));
+  const [zips, setZips] = useState(listText(source.config.zips));
+  const [occupations, setOccupations] = useState(listText(source.config.occupation_codes));
+  const [includeNew, setIncludeNew] = useState(source.config.include_new_license);
+  const [newDays, setNewDays] = useState(String(source.config.new_license_days));
+  const [includeLong, setIncludeLong] = useState(source.config.include_long_tenure);
+  const [minYears, setMinYears] = useState(String(source.config.min_years_open));
+  const [autoCreate, setAutoCreate] = useState(source.config.auto_create_business);
+  const [maxRecords, setMaxRecords] = useState(String(source.config.max_businesses_per_run));
+  const [busy, setBusy] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCities(listText(source.config.cities));
+    setZips(listText(source.config.zips));
+    setOccupations(listText(source.config.occupation_codes));
+    setIncludeNew(source.config.include_new_license);
+    setNewDays(String(source.config.new_license_days));
+    setIncludeLong(source.config.include_long_tenure);
+    setMinYears(String(source.config.min_years_open));
+    setAutoCreate(source.config.auto_create_business);
+    setMaxRecords(String(source.config.max_businesses_per_run));
+  }, [source.updated_at]);
+
+  async function save(nextEnabled?: boolean) {
+    setBusy(nextEnabled === undefined ? 'save' : 'toggle');
+    onError('');
+    try {
+      const config: Partial<SignalSourceConfig> = {
+        cities: parseList(cities, true),
+        zips: parseList(zips, false),
+        occupation_codes: parseList(occupations, true),
+        include_new_license: includeNew,
+        new_license_days: Number(newDays),
+        include_long_tenure: includeLong,
+        min_years_open: Number(minYears),
+        auto_create_business: autoCreate,
+        max_businesses_per_run: Number(maxRecords),
+      };
+      const payload: { enabled?: boolean; config: Partial<SignalSourceConfig> } = { config };
+      if (nextEnabled !== undefined) payload.enabled = nextEnabled;
+      const r = await api.updateSignalSource(source.key, payload);
+      onChanged(r.source);
+    } catch (e) {
+      onError(errorCode(e) === 'signal_filter_required' ? 'sig.filterRequired' : 'sig.saveError');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function runNow() {
+    setBusy('run');
+    onError('');
+    try {
+      const r = await api.runSignalSource(source.key);
+      onChanged(r.source);
+    } catch (e) {
+      onError(errorCode(e) === 'source_disabled' ? 'sig.filterRequired' : 'sig.runError');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const statusLabel = source.pending
+    ? t('sig.queued')
+    : source.last_status
+      ? t(`sig.status.${source.last_status}`)
+      : t('sig.never');
+
+  return (
+    <div className="panel sig-card">
+      <div className="sig-head">
+        <div>
+          <h3>{source.label}</h3>
+          <p className="muted">{source.description}</p>
+        </div>
+        <span className={`sig-state${source.enabled ? ' on' : ''}`}>{source.enabled ? t('sig.on') : t('sig.off')}</span>
+      </div>
+
+      <div className="sig-meta">
+        <span>{t('sig.cadenceWeekly')}</span>
+        <span>{t('sig.lastRun', { when: source.last_run_at ? fmtWhen(source.last_run_at) : t('sig.never') })}</span>
+        <span>{t('sig.statusLine', { status: statusLabel })}</span>
+      </div>
+      {source.last_error && <div className="form-error" role="alert">{t('sig.lastError', { error: source.last_error })}</div>}
+
+      <div className="sig-actions">
+        <button
+          type="button"
+          className={`btn sm${source.enabled ? '' : ' primary'}`}
+          onClick={() => void save(!source.enabled)}
+          disabled={busy !== null}
+        >
+          {source.enabled ? t('sig.disable') : t('sig.enable')}
+        </button>
+        <button type="button" className="btn sm" onClick={() => void runNow()} disabled={busy !== null || !source.enabled}>
+          {t('sig.runNow')}
+        </button>
+        <button type="button" className="btn sm" onClick={() => void save()} disabled={busy !== null}>
+          {busy === 'save' ? t('sig.saving') : t('sig.save')}
+        </button>
+        <a className="sig-link" href={source.dataset_url} target="_blank" rel="noopener noreferrer">{t('sig.dataset')}</a>
+      </div>
+
+      <div className="sig-form">
+        <label className="sig-field">
+          <span>{t('sig.cities')}</span>
+          <input value={cities} onChange={(e) => setCities(e.target.value)} placeholder={t('sig.citiesPh')} />
+        </label>
+        <label className="sig-field">
+          <span>{t('sig.zips')}</span>
+          <input value={zips} onChange={(e) => setZips(e.target.value)} placeholder={t('sig.zipsPh')} />
+        </label>
+        <label className="sig-field">
+          <span>{t('sig.occupations')}</span>
+          <input value={occupations} onChange={(e) => setOccupations(e.target.value)} placeholder={t('sig.occupationsPh')} />
+        </label>
+        <label className="sig-field">
+          <span>{t('sig.newLicenseDays')}</span>
+          <input type="number" min={1} max={365} value={newDays} onChange={(e) => setNewDays(e.target.value)} />
+        </label>
+        <label className="sig-field">
+          <span>{t('sig.minYears')}</span>
+          <input type="number" min={1} max={80} value={minYears} onChange={(e) => setMinYears(e.target.value)} />
+        </label>
+        <label className="sig-field">
+          <span>{t('sig.maxBusinesses')}</span>
+          <input type="number" min={1} max={200} value={maxRecords} onChange={(e) => setMaxRecords(e.target.value)} />
+        </label>
+        <label className="sig-check">
+          <input type="checkbox" checked={includeNew} onChange={(e) => setIncludeNew(e.target.checked)} />
+          <span>{t('sig.newLicense')}</span>
+        </label>
+        <label className="sig-check">
+          <input type="checkbox" checked={includeLong} onChange={(e) => setIncludeLong(e.target.checked)} />
+          <span>{t('sig.longTenure')}</span>
+        </label>
+        <label className="sig-check">
+          <input type="checkbox" checked={autoCreate} onChange={(e) => setAutoCreate(e.target.checked)} />
+          <span>{t('sig.autoCreate')}</span>
+        </label>
+      </div>
+    </div>
+  );
+}
+
+function EventRow({
+  event,
+  onOpenBusiness,
+  onDismiss,
+  busy,
+}: {
+  event: SignalEvent;
+  onOpenBusiness?: (id: string) => void;
+  onDismiss: (event: SignalEvent, status: 'new' | 'dismissed') => void;
+  busy: boolean;
+}) {
+  const { t } = useI18n();
+  const loc = [event.address_line1, event.city, event.state, event.zip].filter(Boolean).join(', ');
+  const license = (event.details.license_number as string | undefined) ?? null;
+  return (
+    <div className="panel sig-event">
+      <div className="sig-event-top">
+        <div>
+          <span className="sig-type">{t(`sig.event.${event.type}`)}</span>
+          <h3>{event.business_name}</h3>
+          <p className="muted">{loc || t('sig.noAddress')}</p>
+        </div>
+        <span className="sig-score" title={t('sig.scoreLabel')}>{event.score}</span>
+      </div>
+      <p className="sig-evidence">{event.evidence_text}</p>
+      <div className="sig-event-meta">
+        {license && <span>{t('sig.license', { n: license })}</span>}
+        {event.person_name && <span>{t('sig.person', { name: event.person_name })}</span>}
+        <span>{t('sig.found', { when: fmtWhen(event.found_at) })}</span>
+      </div>
+      <div className="sig-event-actions">
+        <a className="btn sm" href={event.source_url} target="_blank" rel="noopener noreferrer">{t('sig.proof')}</a>
+        {event.business_id && onOpenBusiness && (
+          <button type="button" className="btn sm primary" onClick={() => onOpenBusiness(event.business_id!)}>
+            {t('sig.openBusiness')}
+          </button>
+        )}
+        <button type="button" className="btn sm" onClick={() => onDismiss(event, 'dismissed')} disabled={busy}>
+          {t('sig.dismiss')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: string) => void }) {
+  const { t } = useI18n();
+  const [data, setData] = useState<SignalsOverview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const [dismissBusy, setDismissBusy] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const r = await api.signalsOverview();
+      setData(r);
+      setError(false);
+    } catch {
+      setError(true);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  function replaceSource(next: SignalSource) {
+    setData((prev) => (prev ? { ...prev, sources: prev.sources.map((s) => (s.key === next.key ? next : s)) } : prev));
+  }
+
+  async function dismiss(event: SignalEvent) {
+    setDismissBusy(event.id);
+    setActionError('');
+    try {
+      await api.setSignalEventStatus(event.id, 'dismissed');
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              events: prev.events.filter((e) => e.id !== event.id),
+              counts: { ...prev.counts, new: Math.max(0, prev.counts.new - (event.status === 'new' ? 1 : 0)), dismissed: prev.counts.dismissed + 1 },
+            }
+          : prev,
+      );
+    } catch {
+      setActionError(t('sig.dismissError'));
+    } finally {
+      setDismissBusy(null);
+    }
+  }
+
+  if (loading && !data) {
+    return <div className="panel state-box">{t('sig.loading')}</div>;
+  }
+  if (error || !data) {
+    return (
+      <div className="panel panelpad">
+        <div className="form-error" role="alert">{t('sig.loadError')}</div>
+        <button type="button" className="btn sm" onClick={() => void load()}>{t('sig.refresh')}</button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="sig-wrap">
+      <div className="panel panelpad sig-intro">
+        <div>
+          <h3>{t('sig.title')}</h3>
+          <p className="sub">{t('sig.subtitle')}</p>
+        </div>
+        <button type="button" className="btn sm" onClick={() => void load()} disabled={loading}>
+          {t('sig.refresh')}
+        </button>
+      </div>
+
+      <div className={`panel panelpad sig-note${data.worker_configured ? ' ok' : ''}`}>
+        {data.worker_configured ? t('sig.workerReady') : t('sig.workerMissing')}
+      </div>
+
+      {actionError && <div className="form-error" role="alert">{actionError}</div>}
+
+      <h2 className="sig-h2">{t('sig.sources')}</h2>
+      {data.sources.length === 0 ? (
+        <div className="panel state-box">{t('sig.noSources')}</div>
+      ) : (
+        <div className="sig-sources">
+          {data.sources.map((s) => (
+            <SourceCard key={s.key} source={s} onChanged={replaceSource} onError={setActionError} />
+          ))}
+        </div>
+      )}
+
+      <h2 className="sig-h2">
+        {t('sig.feed')} <span className="sig-count">{t('sig.feedCount', { n: data.counts.new })}</span>
+      </h2>
+      {data.events.length === 0 ? (
+        <div className="panel panelpad">
+          <EmptyState icon="building" title={t('sig.noSignalsTitle')} body={t('sig.noSignals')} />
+        </div>
+      ) : (
+        <div className="sig-events">
+          {data.events.map((e) => (
+            <EventRow
+              key={e.id}
+              event={e}
+              onOpenBusiness={onOpenBusiness}
+              onDismiss={(ev) => void dismiss(ev)}
+              busy={dismissBusy === e.id}
+            />
+          ))}
+        </div>
+      )}
+
+      {data.runs.length > 0 && (
+        <>
+          <h2 className="sig-h2">{t('sig.runs')}</h2>
+          <div className="panel sig-runs">
+            {data.runs.map((r) => (
+              <div key={r.id} className="sig-run">
+                <span>{fmtWhen(r.started_at)}</span>
+                <span>{t(`sig.status.${r.status}`)}</span>
+                <span>{t('sig.runStats', { scanned: r.rows_scanned, signals: r.signals_new, records: r.businesses_created })}</span>
+                {r.error && <span className="sig-run-error">{r.error}</span>}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

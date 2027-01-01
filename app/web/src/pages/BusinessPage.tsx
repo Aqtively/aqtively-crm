@@ -23,6 +23,7 @@ import { Icon } from '../components/Icon';
 import { EmptyState } from '../components/EmptyState';
 import { CarrierMatchTab, MatchFormModal } from '../components/BusinessMatch';
 import { AdvisorPackTab, CaseFileTab, DocumentsTab } from '../components/BusinessCaseFile';
+import { SignalsOutbound } from '../components/SignalsOutbound';
 
 // Business Protection workspace (Steps 2–5).
 // Left: business records with a pipeline filter. Right: one record with overview,
@@ -114,6 +115,7 @@ export function BusinessPage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState(false);
   const [tab, setTab] = useState<Tab>('overview');
+  const [view, setView] = useState<'records' | 'signals'>('records');
   const [modal, setModal] = useState<ModalState | null>(null);
   const [leads, setLeads] = useState<LeadListItem[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -295,24 +297,57 @@ export function BusinessPage() {
           <h1>{t('biz.title')}</h1>
           <p>{t('biz.subtitle')}</p>
         </div>
-        <div className="head-actions">
-          <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
-            {t('biz.refresh')}
-          </button>
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => {
-              setActionError(null);
-              setModal({ kind: 'business', editing: null });
-            }}
-          >
-            <Icon name="plus" size={15} />
-            {t('biz.new')}
-          </button>
-        </div>
+        {view === 'records' && (
+          <div className="head-actions">
+            <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
+              {t('biz.refresh')}
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => {
+                setActionError(null);
+                setModal({ kind: 'business', editing: null });
+              }}
+            >
+              <Icon name="plus" size={15} />
+              {t('biz.new')}
+            </button>
+          </div>
+        )}
       </div>
 
+      <div className="tabs biz-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'records'}
+          className={`tab${view === 'records' ? ' on' : ''}`}
+          onClick={() => setView('records')}
+        >
+          {t('biz.view.records')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'signals'}
+          className={`tab${view === 'signals' ? ' on' : ''}`}
+          onClick={() => setView('signals')}
+        >
+          {t('biz.view.signals')}
+        </button>
+      </div>
+
+      {view === 'signals' ? (
+        <SignalsOutbound
+          onOpenBusiness={(id) => {
+            setView('records');
+            setSelectedId(id);
+            setTab('overview');
+          }}
+        />
+      ) : (
+      <>
       {error && (
         <div className="panel panelpad">
           <div className="form-error" role="alert">{t('biz.loadError')}</div>
@@ -579,6 +614,8 @@ export function BusinessPage() {
             applyDetail(b);
           }}
         />
+      )}
+      </>
       )}
     </>
   );

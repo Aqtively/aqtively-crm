@@ -1412,6 +1412,83 @@ export type BusinessPersonPayload = Omit<BusinessPerson, 'id' | 'person_name' | 
 export type BusinessAdvisorPayload = Omit<BusinessAdvisor, 'id' | 'created_at' | 'updated_at'>;
 export type BusinessCoveragePayload = Omit<BusinessCoverage, 'id' | 'subject_name' | 'created_at' | 'updated_at'>;
 
+// Signals & Outbound (Business Protection, phase 0).
+export interface SignalSourceConfig {
+  cities: string[];
+  zips: string[];
+  occupation_codes: string[];
+  include_new_license: boolean;
+  new_license_days: number;
+  include_long_tenure: boolean;
+  min_years_open: number;
+  active_only: boolean;
+  auto_create_business: boolean;
+  max_businesses_per_run: number;
+}
+
+export interface SignalSource {
+  key: string;
+  label: string;
+  description: string;
+  cadence: string;
+  interval_days: number;
+  dataset_url: string;
+  enabled: boolean;
+  config: SignalSourceConfig;
+  last_run_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+  run_requested_at: string | null;
+  next_run_at: string | null;
+  pending: boolean;
+  updated_at: string;
+}
+
+export interface SignalEvent {
+  id: string;
+  source_key: string;
+  type: string;
+  business_id: string | null;
+  business_name: string;
+  dba: string | null;
+  person_name: string | null;
+  address_line1: string | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+  event_date: string | null;
+  found_at: string;
+  source_url: string;
+  evidence_text: string;
+  details: Record<string, unknown>;
+  scores: Record<string, number>;
+  score: number;
+  status: string;
+  created_at: string;
+}
+
+export interface SignalRun {
+  id: string;
+  source_key: string;
+  status: string;
+  worker_id: string | null;
+  started_at: string;
+  finished_at: string | null;
+  rows_scanned: number;
+  rows_matched: number;
+  signals_new: number;
+  businesses_created: number;
+  error: string | null;
+}
+
+export interface SignalsOverview {
+  sources: SignalSource[];
+  events: SignalEvent[];
+  runs: SignalRun[];
+  counts: { new: number; dismissed: number; total: number };
+  worker_configured: boolean;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const method = (options.method ?? 'GET').toUpperCase();
   const needsCsrf = method !== 'GET' && method !== 'HEAD' && csrfToken;
@@ -1943,6 +2020,22 @@ export const api = {
     request<{ case_file: BusinessCaseFile }>(`/api/businesses/${businessId}/case-file`),
   businessCoachLatest: (businessId: string) =>
     request<{ brief: BusinessCoachBrief | null }>(`/api/businesses/${businessId}/coach-brief`),
+  signalsOverview: () => request<SignalsOverview>('/api/signals/overview'),
+  updateSignalSource: (key: string, payload: { enabled?: boolean; config?: Partial<SignalSourceConfig> }) =>
+    request<{ source: SignalSource }>(`/api/signals/sources/${encodeURIComponent(key)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  runSignalSource: (key: string) =>
+    request<{ source: SignalSource }>(`/api/signals/sources/${encodeURIComponent(key)}/run`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  setSignalEventStatus: (id: string, status: 'new' | 'dismissed') =>
+    request<{ event: SignalEvent }>(`/api/signals/events/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
   coachBusiness: (payload: { business_id: string; focus?: string | null; language?: 'en' | 'es'; model?: string | null }) =>
     request<{ brief: BusinessCoachBrief }>('/api/coach/business', {
       method: 'POST',
