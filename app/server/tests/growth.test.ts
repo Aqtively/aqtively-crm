@@ -1,0 +1,353 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import { buildApp } from '../src/app.js';
+import { client, db, closeDb, withTenant } from '../src/db.js';
+import { dropAll, runMigrations } from '../src/migrate.js';
+import { hashPassword } from '../src/auth.js';
+import { processDueReviewRequests, runDueWorkflowEnrollments } from '../src/growth.js';
+
+const TENANT_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const OWNER_EMAIL = 'owner@test.local';
+const AGENT_EMAIL = 'agent@test.local';
+const PASSWORD = 'TestPass!123';
+const BASE_URL = 'https://crm.example.test';
+
+let app: FastifyInstance;
+let ownerCookie = '';
+let agentCookie = '';
+let phoneCounter = 0;
+const uuid = () => crypto.randomUUID();
+
+async function resetDb() {
+  await dropAll(client);
+  await runMigrations(client);
+  await db.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Test Agency A')`, [TENANT_A]);
+  const hash = await hashPassword(PASSWORD);
+  for (const [email, name, role] of [[OWNER_EMAIL, 'Test Owner', 'owner'], [AGENT_EMAIL, 'Test Agent', 'agent']] as const) {
+    await db.query(
+      `INSERT INTO users (id, tenant_id, email, email_normalized, password_hash, full_name, role)
+       VALUES ($1, $2, $3, $3, $4, $5, $6)`,
+      [uuid(), TENANT_A, email, hash, name, role],
+    );
+  }
+  await db.query(
+    `INSERT INTO lead_sources (id, tenant_id, source_key, label, channel) VALUES ($1, $2, 'manual', 'Manual', 'manual')`,
+    [uuid(), TENANT_A],
+  );
+  phoneCounter = 0;
+}
+
+async function login(email: string): Promise<string> {
+  const res = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email, password: PASSWORD } });
+  expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
+  const raw = res.headers['set-cookie'];
+  return (Array.isArray(raw) ? raw[0] : String(raw)).split(';')[0];
+}
+
+async function createLead(payload: { email?: string | null; status?: string } = {}): Promise<string> {
+  phoneCounter += 1;
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/leads',
+    headers: { cookie: ownerCookie },
+    payload: {
+      first_name: 'Maria', last_name: 'Lopez',
+      phone: `+1813555${String(phoneCounter).padStart(4, '0')}`,
+      email: payload.email === undefined ? `growth${phoneCounter}@example.com` : payload.email,
+      state: 'FL', product_interest: 'term_life',
+    },
+  });
+  expect(res.statusCode, JSON.stringify(res.json())).toBe(201);
+  const leadId = res.json().lead_id as string;
+  if (payload.status) await db.query('UPDATE leads SET status = $1 WHERE id = $2', [payload.status, leadId]);
+  return leadId;
+}
+
+async function createWorkflow(steps: Record<string, unknown>[], trigger = 'policy_issued'): Promise<string> {
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/growth/workflows',
+    headers: { cookie: ownerCookie },
+    payload: { name: 'Test workflow', trigger_type: trigger, steps, enabled: false },
+  });
+  expect(res.statusCode, JSON.stringify(res.json())).toBe(201);
+  return res.json().workflow.id as string;
+}
+
+async function setGrowthSettings(payload: Record<string, unknown>) {
+  const res = await app.inject({ method: 'PATCH', url: '/api/growth/settings', headers: { cookie: ownerCookie }, payload });
+  expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
+}
+
+async function addMailbox() {
+  const res = await app.inject({
+    method: 'POST', url: '/api/email/mailboxes', headers: { cookie: ownerCookie },
+    payload: { label: 'Reviews', email_address: 'reviews@agency.test', role: 'sender' },
+  });
+  expect(res.statusCode, JSON.stringify(res.json())).toBe(201);
+}
+
+beforeAll(async () => {
+  app = await buildApp();
+});
+
+afterAll(async () => {
+  await closeDb();
+});
+
+beforeEach(async () => {
+  await resetDb();
+  ownerCookie = await login(OWNER_EMAIL);
+  agentCookie = await login(AGENT_EMAIL);
+});
+
+describe('Growth workflows: waits and every step', () => {
+  it('waits for a wait step, then runs every task, email and review step in order', async () => {
+    const leadId = await createLead({ email: 'policy@example.com', status: 'issued' });
+    const workflowId = await createWorkflow([
+      { type: 'wait', delay_days: 30 },
+      { type: 'task', title: 'Call {{first_name}}' },
+      { type: 'task', title: 'Send policy folder' },
+      { type: 'email', subject: 'Checking in', body: 'Hi {{first_name}}, how is your family?' },
+      { type: 'review_request' },
+    ]);
+    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie } });
+    expect(run.statusCode, JSON.stringify(run.json())).toBe(200);
+    expect(run.json().enrolled).toBe(1);
+    expect(run.json().waiting).toBe(1);
+    expect(run.json().tasks).toBe(0);
+    expect(run.json().reviews).toBe(0);
+
+    // Nothing runs early during the 30 day wait.
+    expect((await db.query('SELECT id FROM lead_tasks WHERE lead_id = $1', [leadId])).rows).toHaveLength(0);
+    expect((await db.query('SELECT id FROM review_requests WHERE lead_id = $1', [leadId])).rows).toHaveLength(0);
+    const enrollment = (await db.query('SELECT * FROM workflow_enrollments WHERE workflow_id = $1 AND lead_id = $2', [workflowId, leadId])).rows[0];
+    expect(enrollment.status).toBe('active');
+    expect(Number(enrollment.next_step_index)).toBe(1);
+    const waitMs = new Date(String(enrollment.next_run_at)).getTime() - Date.now();
+    expect(waitMs).toBeGreaterThan(29 * 86_400_000);
+    expect(waitMs).toBeLessThanOrEqual(31 * 86_400_000);
+
+    // Move the due time to the past and run the timer hook.
+    await db.query('UPDATE workflow_enrollments SET next_run_at = $1 WHERE id = $2', [new Date(Date.now() - 1000).toISOString(), enrollment.id]);
+    const advanced = await withTenant(TENANT_A, (c) => runDueWorkflowEnrollments(c, TENANT_A));
+    expect(advanced).toBe(1);
+
+    const tasks = (await db.query("SELECT title, notes, automation_key FROM lead_tasks WHERE lead_id = $1 AND source = 'workflow' ORDER BY created_at, title", [leadId])).rows;
+    expect(tasks).toHaveLength(3);
+    const titles = tasks.map((t) => String(t.title));
+    expect(titles).toContain('Call Maria');
+    expect(titles).toContain('Send policy folder');
+    expect(titles).toContain('Send email: Checking in');
+    const emailTask = tasks.find((t) => String(t.title).startsWith('Send email:'));
+    expect(String(emailTask?.notes)).toBe('Hi Maria, how is your family?');
+    expect(new Set(tasks.map((t) => String(t.automation_key))).size).toBe(3);
+
+    const reviews = (await db.query('SELECT * FROM review_requests WHERE lead_id = $1', [leadId])).rows;
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0].status).toBe('pending');
+    const reviewWait = new Date(String(reviews[0].scheduled_for)).getTime() - Date.now();
+    expect(reviewWait).toBeGreaterThan(2.9 * 86_400_000);
+
+    const done = (await db.query('SELECT * FROM workflow_enrollments WHERE id = $1', [enrollment.id])).rows[0];
+    expect(done.status).toBe('done');
+
+    // A second run does not duplicate tasks or reviews.
+    const again = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie } });
+    expect(again.statusCode).toBe(200);
+    expect(again.json().enrolled).toBe(0);
+    expect((await db.query('SELECT id FROM lead_tasks WHERE lead_id = $1', [leadId])).rows).toHaveLength(3);
+    expect((await db.query('SELECT id FROM review_requests WHERE lead_id = $1', [leadId])).rows).toHaveLength(1);
+  });
+
+  it('does not create review requests for triggers other than policy_issued', async () => {
+    await createLead({ email: 'newlead@example.com' });
+    const workflowId = await createWorkflow([{ type: 'task', title: 'Call new lead' }, { type: 'review_request' }], 'new_lead');
+    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie } });
+    expect(run.statusCode).toBe(200);
+    expect(run.json().tasks).toBe(1);
+    expect(run.json().reviews).toBe(0);
+    expect((await db.query('SELECT id FROM review_requests WHERE tenant_id = $1', [TENANT_A])).rows).toHaveLength(0);
+  });
+});
+
+describe('Growth review delay', () => {
+  it('holds auto email until review_delay_days has passed, then queues it through the CRM mailbox', async () => {
+    await setGrowthSettings({ reviews_enabled: true, review_delay_days: 3 });
+    await addMailbox();
+    const leadId = await createLead({ email: 'review@example.com', status: 'issued' });
+    const workflowId = await createWorkflow([{ type: 'review_request' }]);
+    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie } });
+    expect(run.statusCode, JSON.stringify(run.json())).toBe(200);
+    expect(run.json().reviews).toBe(1);
+
+    const review = (await db.query('SELECT * FROM review_requests WHERE lead_id = $1', [leadId])).rows[0];
+    expect(review.status).toBe('pending');
+    expect(new Date(String(review.scheduled_for)).getTime()).toBeGreaterThan(Date.now() + 2.9 * 86_400_000);
+
+    // Before the due date nothing sends.
+    const early = await withTenant(TENANT_A, (c) => processDueReviewRequests(c, TENANT_A, BASE_URL));
+    expect(early).toBe(0);
+    expect((await db.query('SELECT id FROM email_jobs WHERE tenant_id = $1', [TENANT_A])).rows).toHaveLength(0);
+    expect((await db.query('SELECT status FROM review_requests WHERE id = $1', [review.id])).rows[0].status).toBe('pending');
+
+    // Move the due date to the past: the email is queued and the request is marked sent.
+    await db.query('UPDATE review_requests SET scheduled_for = $1 WHERE id = $2', [new Date(Date.now() - 1000).toISOString(), review.id]);
+    const sent = await withTenant(TENANT_A, (c) => processDueReviewRequests(c, TENANT_A, BASE_URL));
+    expect(sent).toBe(1);
+    expect((await db.query('SELECT status FROM review_requests WHERE id = $1', [review.id])).rows[0].status).toBe('sent');
+    const jobs = (await db.query('SELECT recipient_email, body FROM email_jobs WHERE tenant_id = $1', [TENANT_A])).rows;
+    expect(jobs).toHaveLength(1);
+    expect(String(jobs[0].recipient_email)).toBe('review@example.com');
+    expect(String(jobs[0].body)).toContain(`${BASE_URL}/r/${review.token}`);
+  });
+
+  it('does not auto send while review requests are off', async () => {
+    const leadId = await createLead({ email: 'off@example.com', status: 'issued' });
+    const workflowId = await createWorkflow([{ type: 'review_request' }]);
+    const run = await app.inject({ method: 'POST', url: `/api/growth/workflows/${workflowId}/run`, headers: { cookie: ownerCookie } });
+    expect(run.statusCode).toBe(200);
+    const review = (await db.query('SELECT * FROM review_requests WHERE lead_id = $1', [leadId])).rows[0];
+    await db.query('UPDATE review_requests SET scheduled_for = $1 WHERE id = $2', [new Date(Date.now() - 1000).toISOString(), review.id]);
+    const sent = await withTenant(TENANT_A, (c) => processDueReviewRequests(c, TENANT_A, BASE_URL));
+    expect(sent).toBe(0);
+    expect((await db.query('SELECT status FROM review_requests WHERE id = $1', [review.id])).rows[0].status).toBe('pending');
+  });
+});
+
+describe('Receptionist cross-site access', () => {
+  it('only answers CORS for website addresses on the agency allowlist', async () => {
+    const blocked = await app.inject({ method: 'OPTIONS', url: '/api/v1/receptionist/chat', headers: { origin: 'https://agency.example' } });
+    expect(blocked.statusCode).toBe(204);
+    expect(blocked.headers['access-control-allow-origin']).toBeUndefined();
+
+    await setGrowthSettings({ receptionist_allowed_origins: 'https://agency.example, https://www.agency.example/' });
+    for (const url of ['/api/v1/receptionist/chat', '/api/v1/receptionist/missed-call']) {
+      const res = await app.inject({ method: 'OPTIONS', url, headers: { origin: 'https://agency.example' } });
+      expect(res.statusCode).toBe(204);
+      expect(res.headers['access-control-allow-origin']).toBe('https://agency.example');
+      expect(String(res.headers['access-control-allow-methods'])).toContain('POST');
+      expect(String(res.headers['access-control-allow-headers'])).toContain('content-type');
+      const other = await app.inject({ method: 'OPTIONS', url, headers: { origin: 'https://not-allowed.example' } });
+      expect(other.statusCode).toBe(204);
+      expect(other.headers['access-control-allow-origin']).toBeUndefined();
+    }
+  });
+
+  it('allows a browser on an allowed domain to call chat and missed-call only when the receptionist is on', async () => {
+    await setGrowthSettings({ receptionist_allowed_origins: 'https://agency.example' });
+    const before = await app.inject({
+      method: 'POST', url: '/api/v1/receptionist/missed-call',
+      headers: { origin: 'https://agency.example' }, payload: { phone: '+13055550123' },
+    });
+    expect(before.statusCode).toBe(409);
+    expect(before.json().error).toBe('receptionist_disabled');
+    expect(before.headers['access-control-allow-origin']).toBe('https://agency.example');
+    expect((await db.query('SELECT id FROM receptionist_inquiries WHERE tenant_id = $1', [TENANT_A])).rows).toHaveLength(0);
+
+    await setGrowthSettings({ receptionist_enabled: true, receptionist_ai_enabled: false });
+    const chat = await app.inject({
+      method: 'POST', url: '/api/v1/receptionist/chat',
+      headers: { origin: 'https://agency.example' }, payload: { question: 'What are your hours?' },
+    });
+    expect(chat.statusCode, JSON.stringify(chat.json())).toBe(200);
+    expect(chat.headers['access-control-allow-origin']).toBe('https://agency.example');
+    expect(typeof chat.json().answer).toBe('string');
+
+    const missed = await app.inject({
+      method: 'POST', url: '/api/v1/receptionist/missed-call',
+      headers: { origin: 'https://agency.example' }, payload: { phone: '+13055550123', name: 'Sam' },
+    });
+    expect(missed.statusCode).toBe(200);
+    expect(missed.headers['access-control-allow-origin']).toBe('https://agency.example');
+    expect(typeof missed.json().reply).toBe('string');
+
+    const blockedOrigin = await app.inject({
+      method: 'POST', url: '/api/v1/receptionist/chat',
+      headers: { origin: 'https://not-allowed.example' }, payload: { question: 'Hello?' },
+    });
+    expect(blockedOrigin.headers['access-control-allow-origin']).toBeUndefined();
+  });
+});
+
+describe('Admin-only Growth actions', () => {
+  it('blocks agents on admin-only routes and lets agents use review tools', async () => {
+    const workflowId = await createWorkflow([{ type: 'task', title: 'Call lead' }]);
+    const denied: [string, string, Record<string, unknown>][] = [
+      ['PATCH', '/api/growth/settings', { reviews_enabled: true }],
+      ['POST', '/api/growth/sites', { slug: 'agent-site', title: 'Agent site' }],
+      ['POST', '/api/growth/payments', { customer_name: 'Pat', description: 'Fee', amount_cents: 5000 }],
+      ['POST', '/api/growth/reports/schedules', { name: 'Weekly', frequency: 'weekly', recipients: 'owner@agency.test' }],
+      ['POST', '/api/growth/workflows', { name: 'Agent flow', trigger_type: 'new_lead', steps: [{ type: 'task', title: 'Call' }] }],
+      ['PATCH', `/api/growth/workflows/${workflowId}`, { enabled: true }],
+      ['DELETE', `/api/growth/workflows/${workflowId}`, {}],
+      ['POST', `/api/growth/workflows/${workflowId}/run`, {}],
+    ];
+    for (const [method, url, payload] of denied) {
+      const res = await app.inject({ method: method as 'POST', url, headers: { cookie: agentCookie }, payload });
+      expect(res.statusCode, `${method} ${url}`).toBe(403);
+    }
+    const review = await app.inject({
+      method: 'POST', url: '/api/growth/reviews', headers: { cookie: agentCookie },
+      payload: { customer_name: 'Pat Customer', customer_email: 'pat@example.com' },
+    });
+    expect(review.statusCode, JSON.stringify(review.json())).toBe(201);
+    const overview = await app.inject({ method: 'GET', url: '/api/growth/overview', headers: { cookie: agentCookie } });
+    expect(overview.statusCode).toBe(200);
+  });
+});
+
+describe('Landing page consent and spam trap', () => {
+  async function createSite(): Promise<string> {
+    const res = await app.inject({
+      method: 'POST', url: '/api/growth/sites', headers: { cookie: ownerCookie },
+      payload: { slug: 'free-quote-test', title: 'Free quote', published: true },
+    });
+    expect(res.statusCode, JSON.stringify(res.json())).toBe(201);
+    return res.json().page.id as string;
+  }
+
+  it('renders a required consent box and a hidden spam trap', async () => {
+    await createSite();
+    const page = await app.inject({ method: 'GET', url: '/s/free-quote-test' });
+    expect(page.statusCode).toBe(200);
+    expect(page.body).toContain('name="consent" required');
+    expect(page.body).toContain('name="website"');
+    expect(page.body).toContain('tabindex="-1"');
+  });
+
+  it('rejects submits without consent and accepts a real consented lead', async () => {
+    await createSite();
+    const base = { first_name: 'Ana', last_name: 'Diaz', email: 'ana@example.com', phone: '+13055550199' };
+
+    const missing = await app.inject({ method: 'POST', url: '/api/v1/sites/free-quote-test/submit', payload: base });
+    expect(missing.statusCode).toBe(422);
+    expect(missing.json().error).toBe('consent_required');
+
+    const refused = await app.inject({ method: 'POST', url: '/api/v1/sites/free-quote-test/submit', payload: { ...base, consent: false } });
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json().error).toBe('consent_required');
+    expect((await db.query('SELECT id FROM leads WHERE tenant_id = $1', [TENANT_A])).rows).toHaveLength(0);
+
+    const bot = await app.inject({
+      method: 'POST', url: '/api/v1/sites/free-quote-test/submit',
+      payload: { ...base, consent: true, website: 'https://spam.example' },
+    });
+    expect(bot.statusCode).toBe(201);
+    expect(bot.json().lead_id).toBe('');
+    expect((await db.query('SELECT id FROM leads WHERE tenant_id = $1', [TENANT_A])).rows).toHaveLength(0);
+
+    const ok = await app.inject({ method: 'POST', url: '/api/v1/sites/free-quote-test/submit', payload: { ...base, consent: true } });
+    expect(ok.statusCode, JSON.stringify(ok.json())).toBe(201);
+    expect(typeof ok.json().lead_id).toBe('string');
+    const lead = (await db.query('SELECT p.email FROM leads l JOIN persons p ON p.id = l.person_id WHERE l.id = $1', [ok.json().lead_id])).rows[0];
+    expect(String(lead.email)).toBe('ana@example.com');
+
+    // Double submit within 2 minutes returns the same lead instead of a second one.
+    const again = await app.inject({ method: 'POST', url: '/api/v1/sites/free-quote-test/submit', payload: { ...base, consent: true } });
+    expect(again.statusCode).toBe(201);
+    expect(again.json().lead_id).toBe(ok.json().lead_id);
+    expect((await db.query('SELECT id FROM leads WHERE tenant_id = $1', [TENANT_A])).rows).toHaveLength(1);
+  });
+});

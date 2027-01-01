@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import type { Db } from './db.js';
+import { withTenant, type Db } from './db.js';
 import { DomainError } from './errors.js';
 import { PRODUCTS } from './constants.js';
-import { isEmail, normalizeEmail } from './normalize.js';
+import { isEmail, normalizeEmail, normalizePhone } from './normalize.js';
 import { createLead } from './leads.js';
 import { getBranding } from './branding.js';
 import { buildDigestData, digestText } from './automations.js';
@@ -18,6 +18,8 @@ import { searchKnowledge } from './knowledge.js';
 
 const uuid = () => crypto.randomUUID();
 const nowIso = () => new Date().toISOString();
+const DAY_MS = 86_400_000;
+const addDaysIso = (days: number, fromMs = Date.now()) => new Date(fromMs + Math.max(0, days) * DAY_MS).toISOString();
 
 export const SOCIAL_CHANNELS = ['facebook', 'instagram', 'linkedin', 'google_business', 'x', 'tiktok', 'youtube'] as const;
 export type SocialChannel = (typeof SOCIAL_CHANNELS)[number];
@@ -42,6 +44,7 @@ export interface GrowthSettings {
   receptionist_after_hours: string;
   receptionist_forward_phone: string | null;
   receptionist_sms_reply: string;
+  receptionist_allowed_origins: string;
   payments_enabled: boolean;
   payment_instructions: string;
   social_auto_publish: boolean;
@@ -71,6 +74,7 @@ export async function getGrowthSettings(client: Db, tenantId: string): Promise<G
     receptionist_after_hours: String(r.receptionist_after_hours ?? ''),
     receptionist_forward_phone: (r.receptionist_forward_phone as string | null) ?? null,
     receptionist_sms_reply: String(r.receptionist_sms_reply ?? ''),
+    receptionist_allowed_origins: String(r.receptionist_allowed_origins ?? ''),
     payments_enabled: Boolean(r.payments_enabled),
     payment_instructions: String(r.payment_instructions ?? ''),
     social_auto_publish: Boolean(r.social_auto_publish),
@@ -93,6 +97,7 @@ export const growthSettingsSchema = z.object({
   receptionist_after_hours: z.string().trim().max(1000).optional(),
   receptionist_forward_phone: z.string().trim().max(40).optional().nullable(),
   receptionist_sms_reply: z.string().trim().max(1000).optional(),
+  receptionist_allowed_origins: z.string().trim().max(2000).optional(),
   payments_enabled: z.boolean().optional(),
   payment_instructions: z.string().trim().max(2000).optional(),
   social_auto_publish: z.boolean().optional(),
@@ -128,6 +133,7 @@ export async function updateGrowthSettings(
       ? cur.receptionist_forward_phone
       : (input.receptionist_forward_phone?.trim() || null),
     receptionist_sms_reply: input.receptionist_sms_reply ?? cur.receptionist_sms_reply,
+    receptionist_allowed_origins: input.receptionist_allowed_origins ?? cur.receptionist_allowed_origins,
     payments_enabled: input.payments_enabled ?? cur.payments_enabled,
     payment_instructions: input.payment_instructions ?? cur.payment_instructions,
     social_auto_publish: input.social_auto_publish ?? cur.social_auto_publish,
@@ -137,14 +143,15 @@ export async function updateGrowthSettings(
        review_subject_es = $6, review_body_es = $7, google_review_url = $8, facebook_review_url = $9,
        receptionist_enabled = $10, receptionist_ai_enabled = $11, receptionist_greeting = $12, receptionist_after_hours = $13,
        receptionist_forward_phone = $14, receptionist_sms_reply = $15, payments_enabled = $16, payment_instructions = $17,
-       social_auto_publish = $18, updated_at = $19
+       social_auto_publish = $18, receptionist_allowed_origins = $19, updated_at = $20
      where tenant_id = $1`,
     [
       tenantId, next.reviews_enabled ? 1 : 0, next.review_delay_days, next.review_subject_en, next.review_body_en,
       next.review_subject_es, next.review_body_es, next.google_review_url, next.facebook_review_url,
       next.receptionist_enabled ? 1 : 0, next.receptionist_ai_enabled ? 1 : 0, next.receptionist_greeting,
       next.receptionist_after_hours, next.receptionist_forward_phone, next.receptionist_sms_reply,
-      next.payments_enabled ? 1 : 0, next.payment_instructions, next.social_auto_publish ? 1 : 0, nowIso(),
+      next.payments_enabled ? 1 : 0, next.payment_instructions, next.social_auto_publish ? 1 : 0,
+      next.receptionist_allowed_origins, nowIso(),
     ],
   );
   await client.query(
@@ -205,6 +212,8 @@ export interface ReviewRequest {
   feedback: string | null;
   reply: string | null;
   ai_reply: string | null;
+  scheduled_for: string | null;
+  send_error: string | null;
   created_at: string;
   sent_at: string | null;
   responded_at: string | null;
@@ -222,6 +231,8 @@ function mapReview(r: Record<string, any>): ReviewRequest {
     feedback: (r.feedback as string | null) ?? null,
     reply: (r.reply as string | null) ?? null,
     ai_reply: (r.ai_reply as string | null) ?? null,
+    scheduled_for: (r.scheduled_for as string | null) ?? null,
+    send_error: (r.send_error as string | null) ?? null,
     created_at: String(r.created_at),
     sent_at: (r.sent_at as string | null) ?? null,
     responded_at: (r.responded_at as string | null) ?? null,
@@ -266,12 +277,15 @@ export async function createReviewRequest(
   if (!email || !isEmail(email)) throw new DomainError('invalid_email', 422, 'Add a valid customer email.');
   const emailNorm = normalizeEmail(email);
   if (!emailNorm) throw new DomainError('invalid_email', 422, 'Add a valid customer email.');
+  const settings = await getGrowthSettings(client, tenantId);
   const id = uuid();
   const token = crypto.randomBytes(18).toString('hex');
+  const now = nowIso();
+  const scheduledFor = addDaysIso(settings.review_delay_days);
   await client.query(
-    `insert into review_requests (id, tenant_id, lead_id, customer_name, customer_email, token, created_by, created_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8)`,
-    [id, tenantId, leadId, name, emailNorm, token, userId, nowIso()],
+    `insert into review_requests (id, tenant_id, lead_id, customer_name, customer_email, token, created_by, created_at, scheduled_for)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [id, tenantId, leadId, name, emailNorm, token, userId, now, scheduledFor],
   );
   await client.query(
     `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
@@ -312,20 +326,14 @@ export async function deleteReviewRequest(client: Db, tenantId: string, id: stri
   return { ok: true };
 }
 
-export async function sendReviewRequest(
+async function queueReviewEmail(
   client: Db,
   tenantId: string,
-  id: string,
+  row: Record<string, any>,
+  settings: GrowthSettings,
   baseUrl: string,
-  userId: string | null,
-  ip?: string | null,
-): Promise<{ review: ReviewRequest; sent: boolean }> {
-  const cur = await client.query('select * from review_requests where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
-  const row = cur.rows[0];
-  if (!row) throw new DomainError('not_found', 404, 'Review request not found.');
+): Promise<void> {
   if (!row.customer_email) throw new DomainError('no_email', 422, 'This review request has no email.');
-  const settings = await getGrowthSettings(client, tenantId);
-  if (!settings.reviews_enabled) throw new DomainError('reviews_disabled', 409, 'Turn on review requests first.');
   const emailNorm = normalizeEmail(String(row.customer_email));
   if (emailNorm) {
     const sup = await client.query(
@@ -354,8 +362,24 @@ export async function sendReviewRequest(
     fill(locale === 'es' ? settings.review_body_es : settings.review_body_en),
   );
   if (!queued) throw new DomainError('no_sender_mailbox', 422, 'Add an active sender mailbox in Email settings first.');
+}
+
+export async function sendReviewRequest(
+  client: Db,
+  tenantId: string,
+  id: string,
+  baseUrl: string,
+  userId: string | null,
+  ip?: string | null,
+): Promise<{ review: ReviewRequest; sent: boolean }> {
+  const cur = await client.query('select * from review_requests where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
+  const row = cur.rows[0];
+  if (!row) throw new DomainError('not_found', 404, 'Review request not found.');
+  const settings = await getGrowthSettings(client, tenantId);
+  if (!settings.reviews_enabled) throw new DomainError('reviews_disabled', 409, 'Turn on review requests first.');
+  await queueReviewEmail(client, tenantId, row, settings, baseUrl);
   await client.query(
-    "update review_requests set status = case when status = 'pending' then 'sent' else status end, sent_at = $1 where id = $2 and tenant_id = $3",
+    "update review_requests set status = case when status = 'pending' then 'sent' else status end, sent_at = $1, send_error = null where id = $2 and tenant_id = $3",
     [nowIso(), id, tenantId],
   );
   await client.query(
@@ -365,6 +389,46 @@ export async function sendReviewRequest(
   );
   const next = await client.query('select * from review_requests where id = $1 and tenant_id = $2', [id, tenantId]);
   return { review: mapReview(next.rows[0]), sent: true };
+}
+
+/**
+ * Timer hook: send review requests when their due time has passed. The wait comes from
+ * review_delay_days plus any wait steps in the workflow that created the request.
+ * Nothing sends while review requests are turned off.
+ */
+export async function processDueReviewRequests(client: Db, tenantId: string, baseUrl: string): Promise<number> {
+  const settings = await getGrowthSettings(client, tenantId);
+  if (!settings.reviews_enabled) return 0;
+  const due = await client.query(
+    "select * from review_requests where tenant_id = $1 and status = 'pending' and scheduled_for is not null and scheduled_for <= $2 order by scheduled_for asc limit 20",
+    [tenantId, nowIso()],
+  );
+  let sent = 0;
+  for (const row of due.rows) {
+    try {
+      await queueReviewEmail(client, tenantId, row, settings, baseUrl);
+      const now = nowIso();
+      await client.query(
+        "update review_requests set status = 'sent', sent_at = $1, send_error = null, scheduled_for = null where id = $2 and tenant_id = $3",
+        [now, row.id, tenantId],
+      );
+      await client.query(
+        `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+         values ($1, 'system', null, 'growth.review_sent', 'review_request', $2, $3, null)`,
+        [tenantId, row.id, JSON.stringify({ to: row.customer_email, auto: true })],
+      );
+      sent += 1;
+    } catch (e) {
+      const msg = e instanceof DomainError ? e.message : 'send_failed';
+      const terminal = e instanceof DomainError && (e.code === 'suppressed' || e.code === 'no_email');
+      // Suppressed or missing emails stop. A missing mailbox retries tomorrow so it does not block others.
+      await client.query(
+        'update review_requests set send_error = $1, scheduled_for = $2 where id = $3 and tenant_id = $4',
+        [msg.slice(0, 300), terminal ? null : addDaysIso(1), row.id, tenantId],
+      );
+    }
+  }
+  return sent;
 }
 
 export const reviewSubmitSchema = z.object({
@@ -401,25 +465,27 @@ export async function submitReview(
   return { ok: true, links: { google: settings.google_review_url, facebook: settings.facebook_review_url } };
 }
 
-export async function suggestReviewReply(
-  client: Db,
+/** Draft a review reply. The AI call runs outside any database transaction. */
+export async function suggestReviewReplyFlow(
   tenantId: string,
   id: string,
   modelId?: string | null,
 ): Promise<{ draft: string; model: string }> {
-  const res = await client.query('select * from review_requests where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
-  const row = res.rows[0];
-  if (!row) throw new DomainError('not_found', 404, 'Review request not found.');
-  if (!row.feedback) throw new DomainError('no_feedback', 422, 'This customer has not left written feedback yet.');
-  const agency = await tenantName(client, tenantId);
+  const info = await withTenant(tenantId, async (c) => {
+    const res = await c.query('select * from review_requests where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
+    const row = res.rows[0];
+    if (!row) throw new DomainError('not_found', 404, 'Review request not found.');
+    if (!row.feedback) throw new DomainError('no_feedback', 422, 'This customer has not left written feedback yet.');
+    return { rating: row.rating ?? 'unknown', feedback: String(row.feedback), agency: await tenantName(c, tenantId) };
+  });
   const result = await aiDraft(
     'Write a short, warm public reply from the insurance agency to a customer review. 2 to 4 sentences. Thank the customer, ' +
       'never confirm policy details or promises, never give medical or legal advice, and never ask for private information in the reply. ' +
       'If the review is negative, invite the customer to call the office. Reply in the language of the review. Return only the reply text.',
-    `Agency: ${agency}\nRating: ${row.rating ?? 'unknown'} out of 5\nReview: ${row.feedback}`,
+    `Agency: ${info.agency}\nRating: ${info.rating} out of 5\nReview: ${info.feedback}`,
     modelId,
   );
-  await client.query('update review_requests set ai_reply = $1 where id = $2 and tenant_id = $3', [result.text, id, tenantId]);
+  await withTenant(tenantId, (c) => c.query('update review_requests set ai_reply = $1 where id = $2 and tenant_id = $3', [result.text, id, tenantId]));
   return { draft: result.text, model: result.model };
 }
 
@@ -486,7 +552,7 @@ export async function createSocialPost(
   input: z.infer<typeof socialPostSchema>,
   userId: string | null,
   ip?: string | null,
-  baseUrl = '',
+  _baseUrl = '',
 ): Promise<SocialPost> {
   const scheduled = parseScheduled(input.scheduled_at);
   let status = 'draft';
@@ -503,7 +569,6 @@ export async function createSocialPost(
      values ($1, 'user', $2, 'growth.social_post_created', 'social_post', $3, $4, $5)`,
     [tenantId, userId, id, JSON.stringify({ channel: input.channel, status }), ip ?? null],
   );
-  if (input.publish_now) return publishSocialPost(client, tenantId, id, baseUrl);
   const row = await client.query('select * from social_posts where id = $1 and tenant_id = $2', [id, tenantId]);
   return mapSocial(row.rows[0]);
 }
@@ -521,7 +586,7 @@ export async function updateSocialPost(
   tenantId: string,
   id: string,
   input: z.infer<typeof socialUpdateSchema>,
-  baseUrl = '',
+  _baseUrl = '',
 ): Promise<SocialPost> {
   const cur = await client.query('select * from social_posts where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
   const row = cur.rows[0];
@@ -541,7 +606,6 @@ export async function updateSocialPost(
       where id = $1 and tenant_id = $9`,
     [id, channel, body, link, media, scheduled, status, nowIso(), tenantId],
   );
-  if (status === 'queued' && baseUrl) return publishSocialPost(client, tenantId, id, baseUrl);
   const next = await client.query('select * from social_posts where id = $1 and tenant_id = $2', [id, tenantId]);
   return mapSocial(next.rows[0]);
 }
@@ -567,16 +631,13 @@ export function socialStatus() {
   };
 }
 
-export async function publishSocialPost(
-  client: Db,
-  tenantId: string,
-  id: string,
-  _baseUrl = '',
-): Promise<SocialPost> {
+type SocialPublishResult = { ok: boolean; externalId: string | null; errorText: string };
+
+async function prepareSocialPublish(client: Db, tenantId: string, id: string): Promise<{ post: SocialPost; needsWebhook: boolean }> {
   const cur = await client.query('select * from social_posts where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
   const row = cur.rows[0];
   if (!row) throw new DomainError('not_found', 404, 'Post not found.');
-  if (row.status === 'published') return mapSocial(row);
+  if (row.status === 'published') return { post: mapSocial(row), needsWebhook: false };
   const webhook = process.env.SOCIAL_PUBLISH_URL?.trim();
   if (!webhook) {
     const worker = process.env.SOCIAL_WORKER_TOKEN?.trim();
@@ -585,8 +646,13 @@ export async function publishSocialPost(
     }
     await client.query("update social_posts set status = 'queued', error = null, updated_at = $1 where id = $2 and tenant_id = $3", [nowIso(), id, tenantId]);
     const next = await client.query('select * from social_posts where id = $1 and tenant_id = $2', [id, tenantId]);
-    return mapSocial(next.rows[0]);
+    return { post: mapSocial(next.rows[0]), needsWebhook: false };
   }
+  return { post: mapSocial(row), needsWebhook: row.status === 'published' ? false : true };
+}
+
+/** Network call only. Run this outside a database transaction. */
+async function sendSocialWebhook(webhook: string, post: SocialPost): Promise<SocialPublishResult> {
   let ok = false;
   let errorText = '';
   let externalId: string | null = null;
@@ -598,12 +664,12 @@ export async function publishSocialPost(
       method: 'POST',
       headers,
       body: JSON.stringify({
-        post_id: row.id,
-        channel: row.channel,
-        body: row.body,
-        link_url: row.link_url,
-        media_url: row.media_url,
-        scheduled_at: row.scheduled_at,
+        post_id: post.id,
+        channel: post.channel,
+        body: post.body,
+        link_url: post.link_url,
+        media_url: post.media_url,
+        scheduled_at: post.scheduled_at,
       }),
       signal: AbortSignal.timeout(15_000),
     });
@@ -622,33 +688,51 @@ export async function publishSocialPost(
   } catch {
     errorText = 'network_error';
   }
-  if (ok) {
+  return { ok, externalId, errorText };
+}
+
+async function finishSocialPublish(client: Db, tenantId: string, id: string, result: SocialPublishResult): Promise<{ post: SocialPost; error: string | null }> {
+  if (result.ok) {
     await client.query(
       "update social_posts set status = 'published', published_at = $1, external_id = $2, error = null, updated_at = $1 where id = $3 and tenant_id = $4",
-      [nowIso(), externalId, id, tenantId],
+      [nowIso(), result.externalId, id, tenantId],
     );
   } else {
     await client.query(
       "update social_posts set status = 'failed', error = $1, updated_at = $2 where id = $3 and tenant_id = $4",
-      [errorText, nowIso(), id, tenantId],
+      [result.errorText, nowIso(), id, tenantId],
     );
   }
   const next = await client.query('select * from social_posts where id = $1 and tenant_id = $2', [id, tenantId]);
-  if (!ok) throw new DomainError('social_publish_failed', 502, `The social webhook failed (${errorText}). Check SOCIAL_PUBLISH_URL and SOCIAL_PUBLISH_TOKEN.`);
-  return mapSocial(next.rows[0]);
+  return { post: mapSocial(next.rows[0]), error: result.ok ? null : result.errorText };
+}
+
+/** Publish one post. Each database step is short; the webhook call runs outside any transaction. */
+export async function publishSocialPostFlow(tenantId: string, id: string): Promise<SocialPost> {
+  const prepared = await withTenant(tenantId, (c) => prepareSocialPublish(c, tenantId, id));
+  if (!prepared.needsWebhook) return prepared.post;
+  const webhook = process.env.SOCIAL_PUBLISH_URL?.trim() ?? '';
+  const result = await sendSocialWebhook(webhook, prepared.post);
+  const out = await withTenant(tenantId, (c) => finishSocialPublish(c, tenantId, id, result));
+  if (out.error !== null) {
+    throw new DomainError('social_publish_failed', 502, `The social webhook failed (${out.error}). Check SOCIAL_PUBLISH_URL and SOCIAL_PUBLISH_TOKEN.`);
+  }
+  return out.post;
 }
 
 /** Timer hook: publish due posts when a webhook is configured. Worker tokens use the claim routes instead. */
-export async function processDueSocialPosts(client: Db, tenantId: string): Promise<number> {
+export async function processDueSocialPosts(tenantId: string): Promise<number> {
   if (!process.env.SOCIAL_PUBLISH_URL?.trim()) return 0;
-  const res = await client.query(
-    "select id from social_posts where tenant_id = $1 and status = 'scheduled' and scheduled_at is not null and scheduled_at <= $2 order by scheduled_at asc limit 10",
-    [tenantId, nowIso()],
+  const due = await withTenant(tenantId, (c) =>
+    c.query(
+      "select id from social_posts where tenant_id = $1 and status = 'scheduled' and scheduled_at is not null and scheduled_at <= $2 order by scheduled_at asc limit 10",
+      [tenantId, nowIso()],
+    ),
   );
   let done = 0;
-  for (const row of res.rows) {
+  for (const row of due.rows) {
     try {
-      await publishSocialPost(client, tenantId, String(row.id));
+      await publishSocialPostFlow(tenantId, String(row.id));
       done += 1;
     } catch {
       // The post is marked failed with its error; keep going.
@@ -892,6 +976,8 @@ export const landingSubmitSchema = z.object({
   product_interest: z.enum(PRODUCTS).optional().nullable(),
   language: z.enum(['en', 'es']).optional(),
   consent: z.boolean().optional(),
+  // Spam trap: real visitors never see or fill this field.
+  website: z.string().max(200).optional().nullable(),
 });
 
 export async function submitLandingPage(
@@ -905,6 +991,27 @@ export async function submitLandingPage(
   const page = res.rows[0];
   if (!page) throw new DomainError('not_found', 404, 'Landing page not found.');
   if (!input.email && !input.phone) throw new DomainError('contact_required', 422, 'Enter an email or a phone number.');
+  if (input.consent !== true) {
+    throw new DomainError('consent_required', 422, 'Please agree to be contacted before you submit.');
+  }
+  const thankYou = String(page.thank_you || 'Thank you! We will contact you soon.');
+  // Spam trap: pretend success and do not create a lead.
+  if (input.website && input.website.trim()) {
+    return { ok: true, lead_id: '', thank_you: thankYou };
+  }
+  // Double-submit guard: the same email or phone in the last 2 minutes returns the same lead.
+  const emailNorm = input.email ? normalizeEmail(input.email) : null;
+  const phoneNorm = input.phone ? normalizePhone(input.phone) : null;
+  if (emailNorm || phoneNorm) {
+    const dup = await client.query(
+      `select l.id from leads l join persons p on p.id = l.person_id
+        where l.tenant_id = $1 and l.deleted_at is null and l.first_seen_at >= $2
+          and (($3 is not null and p.email_normalized = $3) or ($4 is not null and p.phone_e164 = $4))
+        order by l.first_seen_at desc limit 1`,
+      [tenantId, new Date(Date.now() - 2 * 60_000).toISOString(), emailNorm, phoneNorm],
+    );
+    if (dup.rows[0]) return { ok: true, lead_id: String(dup.rows[0].id), thank_you: thankYou };
+  }
   await client.query(
     `insert into lead_sources (id, tenant_id, source_key, label, channel)
      values ($1, $2, 'landing_page', 'Landing page', 'website')
@@ -986,7 +1093,8 @@ export function renderLandingHtml(page: LandingPage, brand: { brand_name: string
     ${showPhone ? '<label>Phone</label><input name="phone" type="tel" maxlength="40">' : ''}
     ${showCity || showState || showZip ? '<div class="row">' + (showCity ? '<div><label>City</label><input name="city" maxlength="120"></div>' : '') + (showState ? '<div><label>State (2 letters)</label><input name="state" maxlength="2"></div>' : '') + (showZip ? '<div><label>ZIP</label><input name="zip" maxlength="12"></div>' : '') + '</div>' : ''}
     ${showProduct ? `<label>What do you need help with?</label><select name="product_interest"><option value="">Select one</option>${productOptions}</select>` : ''}
-    <label class="consent"><input type="checkbox" name="consent" style="width:auto;margin-top:3px"> I agree to be contacted by ${escapeHtml(brand.brand_name)} about my request.</label>
+    <label class="consent"><input type="checkbox" name="consent" required style="width:auto;margin-top:3px"> I agree to be contacted by ${escapeHtml(brand.brand_name)} about my request.</label>
+    <div style="position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden" aria-hidden="true"><label>Website<input name="website" tabindex="-1" autocomplete="off"></label></div>
     <button type="submit">${escapeHtml(page.cta_label || 'Get my free quote')}</button>
     <div class="msg" id="lp-msg"></div>
   </form>
@@ -995,6 +1103,7 @@ export function renderLandingHtml(page: LandingPage, brand: { brand_name: string
 (function(){var f=document.getElementById('lp-form'),m=document.getElementById('lp-msg');
 f.addEventListener('submit',function(e){e.preventDefault();m.className='msg';m.textContent='';
 var fd=new FormData(f),o={};fd.forEach(function(v,k){o[k]=v});o.consent=!!o.consent;
+if(!o.consent){m.className='msg err';m.textContent='Please agree to be contacted before you submit.';return;}
 fetch('/api/v1/sites/${encodeURIComponent(page.slug)}/submit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)})
 .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j}})})
 .then(function(res){if(res.ok){m.className='msg ok';m.textContent=res.j.thank_you||'Thank you!';f.reset();}
@@ -1059,18 +1168,14 @@ export function stripeConfigured(): boolean {
   return Boolean(process.env.STRIPE_SECRET_KEY?.trim());
 }
 
-async function startStripeCheckout(
-  client: Db,
-  tenantId: string,
+/** Network call only. Run this outside a database transaction so a slow Stripe reply cannot lock writes. */
+export async function createStripeCheckoutSession(
   payment: PaymentRequest,
+  tenantId: string,
   baseUrl: string,
-): Promise<PaymentRequest> {
+): Promise<{ id: string; url: string }> {
   const key = process.env.STRIPE_SECRET_KEY?.trim();
   if (!key) throw new DomainError('stripe_not_configured', 409, 'Add STRIPE_SECRET_KEY on the server to take card payments online.');
-  const onlineSettings = await getGrowthSettings(client, tenantId);
-  if (!onlineSettings.payments_enabled) {
-    throw new DomainError('payments_disabled', 409, 'Turn on online card payments in Payment settings first.');
-  }
   const origin = (baseUrl || '').replace(/\/+$/, '');
   const params = new URLSearchParams();
   params.set('mode', 'payment');
@@ -1102,11 +1207,21 @@ async function startStripeCheckout(
     if (e instanceof DomainError) throw e;
     throw new DomainError('stripe_error', 502, 'Could not reach Stripe. Try again.');
   }
+  return { id: data.id, url: data.url };
+}
+
+export async function saveStripeCheckout(client: Db, tenantId: string, id: string, sessionId: string, url: string): Promise<PaymentRequest> {
   await client.query(
     'update payment_requests set stripe_session_id = $1, stripe_checkout_url = $2, updated_at = $3 where id = $4 and tenant_id = $5',
-    [data.id, data.url, nowIso(), payment.id, tenantId],
+    [sessionId, url, nowIso(), id, tenantId],
   );
-  return { ...payment, stripe_session_id: data.id, stripe_checkout_url: data.url };
+  const row = await client.query('select * from payment_requests where id = $1 and tenant_id = $2', [id, tenantId]);
+  return mapPayment(row.rows[0]);
+}
+
+export async function deletePaymentRequest(client: Db, tenantId: string, id: string): Promise<{ ok: true }> {
+  await client.query('delete from payment_requests where id = $1 and tenant_id = $2', [id, tenantId]);
+  return { ok: true };
 }
 
 export async function createPaymentRequest(
@@ -1115,7 +1230,7 @@ export async function createPaymentRequest(
   input: z.infer<typeof paymentCreateSchema>,
   userId: string | null,
   ip?: string | null,
-  baseUrl = '',
+  _baseUrl = '',
 ): Promise<PaymentRequest> {
   let name = String(input.customer_name ?? '').trim();
   let email = String(input.customer_email ?? '').trim();
@@ -1158,42 +1273,48 @@ export async function createPaymentRequest(
     [tenantId, userId, id, JSON.stringify({ amount_cents: input.amount_cents, currency, lead_id: leadId }), ip ?? null],
   );
   const row = await client.query('select * from payment_requests where id = $1 and tenant_id = $2', [id, tenantId]);
-  let payment = mapPayment(row.rows[0]);
-  if (input.create_checkout) {
-    payment = await startStripeCheckout(client, tenantId, payment, baseUrl);
-  }
-  return payment;
+  return mapPayment(row.rows[0]);
 }
 
-export async function syncPayment(client: Db, tenantId: string, id: string): Promise<PaymentRequest> {
+export async function getPaymentRequest(client: Db, tenantId: string, id: string): Promise<PaymentRequest | null> {
   const cur = await client.query('select * from payment_requests where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
-  const row = cur.rows[0];
-  if (!row) throw new DomainError('not_found', 404, 'Payment request not found.');
-  if (row.status === 'paid') return mapPayment(row);
+  return cur.rows[0] ? mapPayment(cur.rows[0]) : null;
+}
+
+export async function getPaymentRequestByToken(client: Db, tenantId: string, token: string): Promise<PaymentRequest | null> {
+  const cur = await client.query('select * from payment_requests where token = $1 and tenant_id = $2 limit 1', [token, tenantId]);
+  return cur.rows[0] ? mapPayment(cur.rows[0]) : null;
+}
+
+/** Network call only. Run this outside a database transaction. */
+export async function fetchStripeSessionPaid(sessionId: string): Promise<boolean> {
   const key = process.env.STRIPE_SECRET_KEY?.trim();
-  if (!key || !row.stripe_session_id) return mapPayment(row);
-  let paid = false;
+  if (!key || !sessionId) return false;
   try {
-    const res = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(String(row.stripe_session_id))}`, {
+    const res = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
       headers: { Authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(15_000),
     });
-    if (res.ok) {
-      const data = (await res.json()) as { payment_status?: string };
-      paid = data.payment_status === 'paid';
-    }
+    if (!res.ok) return false;
+    const data = (await res.json()) as { payment_status?: string };
+    return data.payment_status === 'paid';
   } catch {
-    paid = false;
+    return false;
   }
-  if (paid) {
+}
+
+export async function applyStripePaid(client: Db, tenantId: string, id: string): Promise<PaymentRequest> {
+  const cur = await client.query('select * from payment_requests where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
+  const row = cur.rows[0];
+  if (!row) throw new DomainError('not_found', 404, 'Payment request not found.');
+  if (row.status !== 'paid') {
     await client.query(
       "update payment_requests set status = 'paid', paid_at = $1, updated_at = $1 where id = $2 and tenant_id = $3",
       [nowIso(), id, tenantId],
     );
-    const next = await client.query('select * from payment_requests where id = $1 and tenant_id = $2', [id, tenantId]);
-    return mapPayment(next.rows[0]);
   }
-  return mapPayment(row);
+  const next = await client.query('select * from payment_requests where id = $1 and tenant_id = $2', [id, tenantId]);
+  return mapPayment(next.rows[0]);
 }
 
 export async function markPaymentPaid(client: Db, tenantId: string, id: string, userId: string | null, ip?: string | null): Promise<PaymentRequest> {
@@ -1231,12 +1352,6 @@ export async function getPublicPayment(client: Db, tenantId: string, token: stri
   return { payment: mapPayment(row), instructions: settings.payment_instructions, brand };
 }
 
-export async function syncPublicPayment(client: Db, tenantId: string, token: string): Promise<{ status: string }> {
-  const res = await client.query('select id from payment_requests where token = $1 and tenant_id = $2 limit 1', [token, tenantId]);
-  if (!res.rows[0]) throw new DomainError('not_found', 404, 'Payment link not found.');
-  const p = await syncPayment(client, tenantId, String(res.rows[0].id));
-  return { status: p.status };
-}
 
 export function renderPaymentHtml(
   data: { payment: PaymentRequest; instructions: string; brand: { brand_name: string; color_primary: string } },
@@ -1297,8 +1412,9 @@ f.addEventListener('submit',function(e){e.preventDefault();var m=document.getEle
 fetch('/api/v1/reviews/${encodeURIComponent(token)}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rating:rating,feedback:fb.value})})
 .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j}})})
 .then(function(res){if(res.ok){m.className='msg ok';m.textContent='Thank you for your review!';f.style.display='none';
-var extra='';if(res.j.links){if(res.j.links.google)extra+='<a href="'+res.j.links.google+'" target="_blank" rel="noopener">Review us on Google</a>';if(res.j.links.facebook)extra+='<a href="'+res.j.links.facebook+'" target="_blank" rel="noopener">Review us on Facebook</a>';}
-if(extra){var d=document.createElement('div');d.className='links';d.innerHTML=extra;m.parentNode.appendChild(d);}}
+var extra='';if(res.j.links){var box=document.createElement('div');box.className='links';
+function addLink(href,label){if(typeof href!=='string'||!/^https?:\/\//i.test(href))return;var a=document.createElement('a');a.href=href;a.target='_blank';a.rel='noopener';a.textContent=label;box.appendChild(a);}
+addLink(res.j.links.google,'Review us on Google');addLink(res.j.links.facebook,'Review us on Facebook');if(box.childNodes.length)m.parentNode.appendChild(box);}}
 else{m.className='msg err';m.textContent=(res.j&&res.j.message)||'Choose a star rating first.';}})
 .catch(function(){m.className='msg err';m.textContent='Network error. Please try again.';});});})();</script>
 </body></html>`;
@@ -1626,18 +1742,174 @@ export async function deleteWorkflow(client: Db, tenantId: string, id: string): 
   return { ok: true };
 }
 
+interface WorkflowLead {
+  id: string;
+  first_name: string;
+  last_name: string;
+  email: string | null;
+}
+
+async function workflowLead(client: Db, tenantId: string, leadId: string): Promise<WorkflowLead | null> {
+  const res = await client.query(
+    `select l.id, p.first_name, p.last_name, p.email from leads l join persons p on p.id = l.person_id
+      where l.id = $1 and l.tenant_id = $2 and l.deleted_at is null limit 1`,
+    [leadId, tenantId],
+  );
+  const r = res.rows[0];
+  if (!r) return null;
+  return { id: String(r.id), first_name: String(r.first_name ?? ''), last_name: String(r.last_name ?? ''), email: (r.email as string | null) ?? null };
+}
+
+function fillLeadTokens(text: string, lead: WorkflowLead): string {
+  const name = `${lead.first_name} ${lead.last_name}`.trim();
+  return text
+    .replace(/\{\{\s*name\s*\}\}/gi, name)
+    .replace(/\{\{\s*first_name\s*\}\}/gi, lead.first_name)
+    .replace(/\{\{\s*last_name\s*\}\}/gi, lead.last_name);
+}
+
+interface WorkflowAdvanceResult {
+  tasks: number;
+  reviews: number;
+  waiting: boolean;
+  done: boolean;
+}
+
+/**
+ * Run the next group of steps for one enrolled lead. Steps run in order. A wait step saves the
+ * next run time and stops. Every task and email step creates its own task. Review requests are
+ * created only after a policy is issued and are scheduled after review_delay_days.
+ */
+async function advanceWorkflowEnrollment(
+  client: Db,
+  tenantId: string,
+  enrollmentId: string,
+  userId: string | null,
+): Promise<WorkflowAdvanceResult> {
+  const out: WorkflowAdvanceResult = { tasks: 0, reviews: 0, waiting: false, done: false };
+  const enrRes = await client.query('select * from workflow_enrollments where id = $1 and tenant_id = $2 limit 1', [enrollmentId, tenantId]);
+  const enr = enrRes.rows[0];
+  if (!enr || enr.status !== 'active') return out;
+  const wfRes = await client.query('select * from workflows where id = $1 and tenant_id = $2 limit 1', [enr.workflow_id, tenantId]);
+  if (!wfRes.rows[0]) {
+    await client.query("update workflow_enrollments set status = 'cancelled', updated_at = $1 where id = $2 and tenant_id = $3", [nowIso(), enrollmentId, tenantId]);
+    return out;
+  }
+  const w = mapWorkflow(wfRes.rows[0]);
+  const lead = await workflowLead(client, tenantId, String(enr.lead_id));
+  if (!lead) {
+    await client.query("update workflow_enrollments set status = 'cancelled', updated_at = $1 where id = $2 and tenant_id = $3", [nowIso(), enrollmentId, tenantId]);
+    return out;
+  }
+  // Use the step snapshot saved when the lead joined, so editing the workflow does not change work in flight.
+  const steps = enr.steps_json ? sanitizeSteps(parseObjArray(enr.steps_json)) : w.steps;
+  let index = Number(enr.next_step_index ?? 0);
+  while (index < steps.length) {
+    const step = steps[index];
+    if (step.type === 'wait') {
+      const days = step.delay_days && step.delay_days > 0 ? step.delay_days : 1;
+      index += 1;
+      await client.query(
+        'update workflow_enrollments set next_step_index = $1, next_run_at = $2, updated_at = $3, last_error = null where id = $4 and tenant_id = $5',
+        [index, addDaysIso(days), nowIso(), enrollmentId, tenantId],
+      );
+      out.waiting = true;
+      return out;
+    }
+    if (step.type === 'task' || step.type === 'email') {
+      const key = `${w.id}:${index}`;
+      // Older tasks used the workflow id alone as the key. Check it too for the first step to avoid duplicates after upgrade.
+      const legacyKey = index === 0 ? w.id : null;
+      const dup = await client.query(
+        "select id from lead_tasks where tenant_id = $1 and lead_id = $2 and source = 'workflow' and (automation_key = $3 or ($4 is not null and automation_key = $4)) limit 1",
+        [tenantId, lead.id, key, legacyKey],
+      );
+      if (!dup.rows[0]) {
+        const rawTitle = step.type === 'task' ? (step.title || w.name) : `Send email: ${step.subject || w.name}`;
+        const title = fillLeadTokens(rawTitle, lead).slice(0, 200);
+        const notes = step.type === 'email' ? (step.body ? fillLeadTokens(step.body, lead) : null) : null;
+        const now = nowIso();
+        await client.query(
+          `insert into lead_tasks (id, tenant_id, lead_id, title, notes, due_at, status, source, automation_key, created_at, updated_at)
+           values ($1, $2, $3, $4, $5, $6, 'open', 'workflow', $7, $8, $8)`,
+          [uuid(), tenantId, lead.id, title, notes, now, key, now],
+        );
+        out.tasks += 1;
+      }
+    } else if (step.type === 'review_request') {
+      // Review requests only make sense after a policy is issued.
+      if (w.trigger_type === 'policy_issued' && lead.email) {
+        const sourceKey = `wf:${w.id}:${lead.id}:${index}`;
+        const dup = await client.query('select id from review_requests where tenant_id = $1 and source_key = $2 limit 1', [tenantId, sourceKey]);
+        if (!dup.rows[0]) {
+          const settings = await getGrowthSettings(client, tenantId);
+          const now = nowIso();
+          const name = `${lead.first_name} ${lead.last_name}`.trim() || 'Customer';
+          await client.query(
+            `insert into review_requests (id, tenant_id, lead_id, customer_name, customer_email, token, created_by, created_at, scheduled_for, source_key)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+            [uuid(), tenantId, lead.id, name, normalizeEmail(String(lead.email)), crypto.randomBytes(18).toString('hex'), userId, now, addDaysIso(settings.review_delay_days), sourceKey],
+          );
+          out.reviews += 1;
+        }
+      }
+    }
+    index += 1;
+    await client.query(
+      'update workflow_enrollments set next_step_index = $1, updated_at = $2 where id = $3 and tenant_id = $4',
+      [index, nowIso(), enrollmentId, tenantId],
+    );
+  }
+  out.done = true;
+  await client.query(
+    "update workflow_enrollments set status = 'done', next_step_index = $1, next_run_at = $2, updated_at = $2, last_error = null where id = $3 and tenant_id = $4",
+    [index, nowIso(), enrollmentId, tenantId],
+  );
+  return out;
+}
+
+export async function listWorkflowEnrollments(client: Db, tenantId: string): Promise<Record<string, unknown>[]> {
+  const res = await client.query(
+    `select e.id, e.workflow_id, e.lead_id, e.status, e.next_step_index, e.next_run_at, e.last_error,
+            e.created_at, w.name as workflow_name, coalesce(e.steps_json, w.steps_json) as steps_json, p.first_name, p.last_name
+       from workflow_enrollments e
+       join workflows w on w.id = e.workflow_id and w.tenant_id = e.tenant_id
+       join leads l on l.id = e.lead_id and l.tenant_id = e.tenant_id
+       join persons p on p.id = l.person_id
+      where e.tenant_id = $1 and e.status = 'active'
+      order by e.next_run_at asc limit 50`,
+    [tenantId],
+  );
+  return res.rows.map((r) => {
+    const steps = sanitizeSteps(parseObjArray(r.steps_json));
+    const idx = Number(r.next_step_index ?? 0);
+    return {
+      id: r.id,
+      workflow_id: r.workflow_id,
+      lead_id: r.lead_id,
+      workflow_name: r.workflow_name,
+      lead_name: `${r.first_name ?? ''} ${r.last_name ?? ''}`.trim(),
+      next_step_index: idx,
+      next_step_type: steps[idx]?.type ?? null,
+      steps_total: steps.length,
+      next_run_at: r.next_run_at,
+      last_error: r.last_error ?? null,
+    };
+  });
+}
+
 export async function runWorkflowNow(
   client: Db,
   tenantId: string,
   id: string,
   userId: string | null = null,
-): Promise<{ summary: string; tasks: number; reviews: number; leads: number }> {
+): Promise<{ summary: string; tasks: number; reviews: number; leads: number; enrolled: number; waiting: number }> {
   const cur = await client.query('select * from workflows where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
   const row = cur.rows[0];
   if (!row) throw new DomainError('not_found', 404, 'Workflow not found.');
   const w = mapWorkflow(row);
   const now = nowIso();
-  const cutoff = new Date(Date.now() - 7 * 86_400_000).toISOString();
+  const cutoff = new Date(Date.now() - 7 * DAY_MS).toISOString();
   let leads: Record<string, any>[] = [];
   if (w.trigger_type === 'new_lead') {
     const res = await client.query(
@@ -1672,58 +1944,63 @@ export async function runWorkflowNow(
     );
     leads = res.rows;
   }
-  const hasTaskStep = w.steps.some((s) => s.type === 'task' || s.type === 'email');
-  // Review requests only make sense after a policy is issued.
-  const hasReviewStep = w.trigger_type === 'policy_issued' && w.steps.some((s) => s.type === 'review_request');
-  const taskStep = w.steps.find((s) => s.type === 'task') ?? w.steps.find((s) => s.type === 'email');
-  const waitDays = w.steps.filter((s) => s.type === 'wait').reduce((sum, s) => sum + (s.delay_days ?? 0), 0);
-  const dueAt = new Date(Date.now() + waitDays * 86_400_000).toISOString();
   let tasks = 0;
   let reviews = 0;
+  let enrolled = 0;
+  let waiting = 0;
   for (const lead of leads) {
-    const name = `${lead.first_name ?? ''} ${lead.last_name ?? ''}`.trim();
-    if (hasTaskStep && taskStep) {
-      const dup = await client.query(
-        "select id from lead_tasks where tenant_id = $1 and lead_id = $2 and source = 'workflow' and automation_key = $3 and status = 'open' limit 1",
-        [tenantId, lead.id, w.id],
-      );
-      if (!dup.rows[0]) {
-        const rawTitle = taskStep.type === 'task' ? (taskStep.title || w.name) : `Send email: ${taskStep.subject || w.name}`;
-        const title = rawTitle.replace(/\{\{\s*name\s*\}\}/gi, name).slice(0, 200);
-        const notes = taskStep.type === 'email' ? (taskStep.body ?? null) : null;
-        await client.query(
-          `insert into lead_tasks (id, tenant_id, lead_id, title, notes, due_at, status, source, automation_key, created_at, updated_at)
-           values ($1, $2, $3, $4, $5, $6, 'open', 'workflow', $7, $8, $8)`,
-          [uuid(), tenantId, lead.id, title, notes, dueAt, w.id, now],
-        );
-        tasks += 1;
-      }
-    }
-    if (hasReviewStep && lead.email) {
-      const dup = await client.query('select id from review_requests where tenant_id = $1 and lead_id = $2 limit 1', [tenantId, lead.id]);
-      if (!dup.rows[0]) {
-        await client.query(
-          `insert into review_requests (id, tenant_id, lead_id, customer_name, customer_email, token, created_by, created_at)
-           values ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [uuid(), tenantId, lead.id, name || 'Customer', normalizeEmail(String(lead.email)), crypto.randomBytes(18).toString('hex'), userId, now],
-        );
-        reviews += 1;
-      }
-    }
+    const existing = await client.query('select id from workflow_enrollments where tenant_id = $1 and workflow_id = $2 and lead_id = $3 limit 1', [tenantId, w.id, lead.id]);
+    if (existing.rows[0]) continue;
+    const enrollmentId = uuid();
+    await client.query(
+      `insert into workflow_enrollments (id, tenant_id, workflow_id, lead_id, status, next_step_index, next_run_at, steps_json, created_at, updated_at)
+       values ($1, $2, $3, $4, 'active', 0, $5, $6, $5, $5)`,
+      [enrollmentId, tenantId, w.id, lead.id, now, JSON.stringify(w.steps)],
+    );
+    enrolled += 1;
+    const stepOut = await advanceWorkflowEnrollment(client, tenantId, enrollmentId, userId);
+    tasks += stepOut.tasks;
+    reviews += stepOut.reviews;
+    if (stepOut.waiting) waiting += 1;
   }
   const summary = leads.length === 0
     ? 'No matching leads right now.'
-    : `Checked ${leads.length} lead(s): created ${tasks} task(s) and ${reviews} review request(s).`;
+    : enrolled === 0
+      ? `Checked ${leads.length} lead(s): they are already in this workflow.`
+      : `Started ${enrolled} lead(s): created ${tasks} task(s) and ${reviews} review request(s) now${waiting > 0 ? `; ${waiting} lead(s) wait for the next step` : ''}.`;
   await client.query(
     'insert into workflow_runs (id, tenant_id, workflow_id, status, summary, created_at) values ($1, $2, $3, $4, $5, $6)',
     [uuid(), tenantId, w.id, leads.length === 0 ? 'skipped' : 'done', summary, now],
   );
   await client.query('update workflows set last_run_at = $1, updated_at = $1 where id = $2 and tenant_id = $3', [now, w.id, tenantId]);
-  return { summary, tasks, reviews, leads: leads.length };
+  return { summary, tasks, reviews, leads: leads.length, enrolled, waiting };
+}
+
+/** Timer hook: continue active workflow enrollments whose next step is due. */
+export async function runDueWorkflowEnrollments(client: Db, tenantId: string): Promise<number> {
+  const res = await client.query(
+    "select id from workflow_enrollments where tenant_id = $1 and status = 'active' and next_run_at <= $2 order by next_run_at asc limit 50",
+    [tenantId, nowIso()],
+  );
+  let ran = 0;
+  for (const row of res.rows) {
+    try {
+      await advanceWorkflowEnrollment(client, tenantId, String(row.id), null);
+      ran += 1;
+    } catch (e) {
+      const msg = e instanceof DomainError ? e.message : 'step_failed';
+      // Retry in one hour. Keep the other enrollments moving.
+      await client.query(
+        'update workflow_enrollments set last_error = $1, next_run_at = $2, updated_at = $3 where id = $4 and tenant_id = $5',
+        [msg.slice(0, 300), new Date(Date.now() + 3_600_000).toISOString(), nowIso(), row.id, tenantId],
+      );
+    }
+  }
+  return ran;
 }
 
 export async function runEnabledWorkflows(client: Db, tenantId: string): Promise<number> {
-  const cutoff = new Date(Date.now() - 86_400_000).toISOString();
+  const cutoff = new Date(Date.now() - DAY_MS).toISOString();
   const res = await client.query(
     "select id from workflows where tenant_id = $1 and enabled = 1 and (last_run_at is null or last_run_at <= $2) limit 20",
     [tenantId, cutoff],
@@ -1756,47 +2033,60 @@ export const receptionistChatSchema = z.object({
   model: z.string().trim().max(100).optional().nullable(),
 });
 
-export async function receptionistAnswer(
-  client: Db,
+/**
+ * Public receptionist reply. Database reads and writes are split so the AI network call
+ * runs outside any SQLite write transaction.
+ */
+export async function receptionistAnswerFlow(
   tenantId: string,
   input: z.infer<typeof receptionistChatSchema>,
 ): Promise<{ answer: string; model: string | null }> {
-  const settings = await getGrowthSettings(client, tenantId);
-  if (!settings.receptionist_enabled) {
-    throw new DomainError('receptionist_disabled', 409, 'Turn on the receptionist first.');
-  }
-  const now = nowIso();
-  if (!settings.receptionist_ai_enabled) {
-    const answer = settings.receptionist_greeting;
-    await client.query(
-      "insert into receptionist_inquiries (id, tenant_id, kind, question, answer, created_at) values ($1, $2, 'chat', $3, $4, $5)",
-      [uuid(), tenantId, input.question, answer, now],
-    );
-    return { answer, model: null };
-  }
-  let answer = settings.receptionist_greeting;
+  type Prep =
+    | { done: true; answer: string }
+    | { done: false; settings: GrowthSettings; context: string; agency: string };
+  const prep: Prep = await withTenant(tenantId, async (c) => {
+    const settings = await getGrowthSettings(c, tenantId);
+    if (!settings.receptionist_enabled) {
+      throw new DomainError('receptionist_disabled', 409, 'Turn on the receptionist first.');
+    }
+    if (!settings.receptionist_ai_enabled) {
+      await c.query(
+        "insert into receptionist_inquiries (id, tenant_id, kind, question, answer, created_at) values ($1, $2, 'chat', $3, $4, $5)",
+        [uuid(), tenantId, input.question, settings.receptionist_greeting, nowIso()],
+      );
+      return { done: true, answer: settings.receptionist_greeting };
+    }
+    const hits = await searchKnowledge(c, tenantId, input.question, 4);
+    return {
+      done: false,
+      settings,
+      context: hits.map((h) => `[${h.title}] ${h.content}`).join('\n').slice(0, 6000),
+      agency: await tenantName(c, tenantId),
+    };
+  });
+  if (prep.done) return { answer: prep.answer, model: null };
+  let answer = prep.settings.receptionist_greeting;
   let model: string | null = null;
   try {
-    const hits = await searchKnowledge(client, tenantId, input.question, 4);
-    const context = hits.map((h) => `[${h.title}] ${h.content}`).join('\n').slice(0, 6000);
     const history = (input.history ?? []).map((h) => `${h.role === 'user' ? 'Visitor' : 'Agent'}: ${h.content}`).join('\n');
-    const agency = await tenantName(client, tenantId);
     const result = await aiDraft(
       'You are the friendly after-hours receptionist for a life-insurance agency. Answer briefly (1 to 3 sentences) using ONLY the knowledge ' +
         'context below. Never invent rates, carriers, coverage, legal, tax or medical advice. Never ask for Social Security numbers, ' +
         'medical details or payment card numbers. If the answer is not in the context, say the team will follow up and offer a call back. ' +
         'Reply in the language of the visitor. Return only the reply text.',
-      `Agency: ${agency}\nKnowledge context:\n${context || '(no knowledge documents yet)'}\n\nConversation:\n${history}\nVisitor: ${input.question}`,
+      `Agency: ${prep.agency}\nKnowledge context:\n${prep.context || '(no knowledge documents yet)'}\n\nConversation:\n${history}\nVisitor: ${input.question}`,
       input.model ?? null,
     );
     answer = result.text;
     model = result.model;
   } catch {
-    answer = settings.receptionist_after_hours || settings.receptionist_greeting;
+    answer = prep.settings.receptionist_after_hours || prep.settings.receptionist_greeting;
   }
-  await client.query(
-    "insert into receptionist_inquiries (id, tenant_id, kind, question, answer, created_at) values ($1, $2, 'chat', $3, $4, $5)",
-    [uuid(), tenantId, input.question, answer, now],
+  await withTenant(tenantId, (c) =>
+    c.query(
+      "insert into receptionist_inquiries (id, tenant_id, kind, question, answer, created_at) values ($1, $2, 'chat', $3, $4, $5)",
+      [uuid(), tenantId, input.question, answer, nowIso()],
+    ),
   );
   return { answer, model };
 }
@@ -1812,7 +2102,10 @@ export async function recordMissedCall(
   input: z.infer<typeof missedCallSchema>,
 ): Promise<{ ok: true; reply: string | null }> {
   const settings = await getGrowthSettings(client, tenantId);
-  const reply = settings.receptionist_enabled ? settings.receptionist_sms_reply : null;
+  if (!settings.receptionist_enabled) {
+    throw new DomainError('receptionist_disabled', 409, 'Turn on the receptionist first.');
+  }
+  const reply = settings.receptionist_sms_reply;
   await client.query(
     "insert into receptionist_inquiries (id, tenant_id, kind, name, phone, answer, created_at) values ($1, $2, 'missed_call', $3, $4, $5, $6)",
     [uuid(), tenantId, input.name?.trim() || null, input.phone.trim(), reply, nowIso()],
@@ -1845,6 +2138,7 @@ export async function getGrowthOverview(client: Db, tenantId: string) {
   const schedules = await listReportSchedules(client, tenantId);
   const workflows = await listWorkflows(client, tenantId);
   const runs = await listWorkflowRuns(client, tenantId);
+  const enrollments = await listWorkflowEnrollments(client, tenantId);
   const leadsRes = await client.query(
     `select l.id, p.first_name, p.last_name, p.email, l.status
        from leads l join persons p on p.id = l.person_id
@@ -1863,6 +2157,7 @@ export async function getGrowthOverview(client: Db, tenantId: string) {
     schedules,
     workflows,
     runs,
+    enrollments,
     leads: leadsRes.rows as { id: string; first_name: string; last_name: string; email: string | null; status: string }[],
     status: {
       stripe_configured: stripeConfigured(),

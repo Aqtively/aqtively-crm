@@ -94,17 +94,18 @@ import {
   sendWeeklyDigest, updateAutomation, updateLeadTaskStatus,
 } from './automations.js';
 import {
-  cancelPayment, claimSocialPost, completeSocialPost, createLandingPage, createPaymentRequest, createReportSchedule,
-  createReviewRequest, createSocialPost, createWorkflow, deleteLandingPage, deleteReportSchedule, deleteReviewRequest,
-  deleteSocialPost, deleteWorkflow, draftSocialPosts, draftWorkflow, getGrowthOverview, getPublicLandingPage,
+  applyStripePaid, cancelPayment, claimSocialPost, completeSocialPost, createLandingPage, createPaymentRequest, createReportSchedule,
+  createReviewRequest, createSocialPost, createStripeCheckoutSession, createWorkflow, deleteLandingPage, deletePaymentRequest,
+  deleteReportSchedule, deleteReviewRequest, deleteSocialPost, deleteWorkflow, draftSocialPosts, draftWorkflow,
+  fetchStripeSessionPaid, getGrowthOverview, getPaymentRequest, getPaymentRequestByToken, getPublicLandingPage,
   getPublicPayment, getPublicReview, growthSettingsSchema, landingPageSchema, landingPageUpdateSchema,
   landingSubmitSchema, listInquiries, markPaymentPaid, missedCallSchema, paymentCreateSchema,
-  processDueSocialPosts, publishSocialPost, receptionistAnswer, receptionistChatSchema, recordMissedCall,
+  getGrowthSettings, processDueReviewRequests, processDueSocialPosts, publishSocialPostFlow, receptionistAnswerFlow, receptionistChatSchema, recordMissedCall,
   renderLandingHtml, renderPaymentHtml, reportScheduleSchema, reportScheduleUpdateInputSchema, reviewCreateSchema,
-  reviewPageHtml, reviewSubmitSchema, reviewUpdateRequestSchema, runDueReportSchedules, runEnabledWorkflows,
-  runWorkflowNow, sendReportSchedule, sendReviewRequest, socialDraftSchema, socialPostSchema, socialPostUpdateSchema,
-  socialStatus, socialWorkerAuthorized, submitLandingPage, submitReview, suggestReviewReply, syncPayment,
-  syncPublicPayment, updateGrowthSettings, updateInquiry, updateLandingPage, updateReportSchedule, updateReviewRequest,
+  reviewPageHtml, reviewSubmitSchema, reviewUpdateRequestSchema, runDueReportSchedules, runDueWorkflowEnrollments,
+  runEnabledWorkflows, runWorkflowNow, saveStripeCheckout, sendReportSchedule, sendReviewRequest, socialDraftSchema,
+  socialPostSchema, socialPostUpdateSchema, socialStatus, socialWorkerAuthorized, submitLandingPage, submitReview,
+  suggestReviewReplyFlow, updateGrowthSettings, updateInquiry, updateLandingPage, updateReportSchedule, updateReviewRequest,
   updateSocialPost, updateWorkflow, workflowDraftSchema, workflowSaveSchema, workflowUpdateInputSchema,
 } from './growth.js';
 
@@ -3067,25 +3068,65 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
     const { token } = req.params as { token: string };
     try {
-      return await withTenant(config.tenantId, (c) => syncPublicPayment(c, config.tenantId, token));
+      const existing = await withTenant(config.tenantId, (c) => getPaymentRequestByToken(c, config.tenantId, token));
+      if (!existing) return reply.code(404).send({ error: 'not_found', message: 'Payment link not found.' });
+      if (existing.status !== 'paid' && existing.stripe_session_id) {
+        // Network call runs outside the database transaction.
+        const paid = await fetchStripeSessionPaid(existing.stripe_session_id);
+        if (paid) {
+          const updated = await withTenant(config.tenantId, (c) => applyStripePaid(c, config.tenantId, existing.id));
+          return { status: updated.status };
+        }
+      }
+      return { status: existing.status };
     } catch (e) {
       return growthError(reply, e);
     }
   });
 
-  // Public AI receptionist chat and missed-call text-back hook.
+  // Public AI receptionist chat and missed-call text-back hook. Each agency website origin must be on the allowlist.
+  const receptionistCors = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    const origin = String(req.headers.origin ?? '').trim().replace(/\/+$/, '');
+    if (!origin) return;
+    let allowed: string[] = [];
+    try {
+      const settings = await withTenant(config.tenantId, (c) => getGrowthSettings(c, config.tenantId));
+      allowed = settings.receptionist_allowed_origins.split(/[\s,]+/).map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean);
+    } catch {
+      allowed = [];
+    }
+    if (!allowed.includes(origin)) return;
+    reply.header('Access-Control-Allow-Origin', origin);
+    reply.header('Vary', 'Origin');
+    reply.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    reply.header('Access-Control-Allow-Headers', 'content-type');
+    reply.header('Access-Control-Max-Age', '600');
+  };
+
+  app.options('/api/v1/receptionist/chat', async (req, reply) => {
+    await receptionistCors(req, reply);
+    return reply.code(204).send();
+  });
+
   app.post('/api/v1/receptionist/chat', async (req, reply) => {
+    await receptionistCors(req, reply);
     if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
     const parsed = receptionistChatSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
     try {
-      return await withTenant(config.tenantId, (c) => receptionistAnswer(c, config.tenantId, parsed.data));
+      return await receptionistAnswerFlow(config.tenantId, parsed.data);
     } catch (e) {
       return growthError(reply, e);
     }
   });
 
+  app.options('/api/v1/receptionist/missed-call', async (req, reply) => {
+    await receptionistCors(req, reply);
+    return reply.code(204).send();
+  });
+
   app.post('/api/v1/receptionist/missed-call', async (req, reply) => {
+    await receptionistCors(req, reply);
     if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
     const parsed = missedCallSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
@@ -3183,7 +3224,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     const model = String((req.body as { model?: string } | null)?.model ?? '').trim() || null;
     try {
-      return await withTenant(config.tenantId, (c) => suggestReviewReply(c, config.tenantId, id, model));
+      return await suggestReviewReplyFlow(config.tenantId, id, model);
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3222,7 +3263,16 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = socialPostSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const post = await withTenant(config.tenantId, (c) => createSocialPost(c, config.tenantId, parsed.data, user.id, req.ip, growthBaseUrl(req)));
+      const created = await withTenant(config.tenantId, (c) => createSocialPost(c, config.tenantId, parsed.data, user.id, req.ip, growthBaseUrl(req)));
+      let post = created;
+      if (parsed.data.publish_now) {
+        try {
+          post = await publishSocialPostFlow(config.tenantId, created.id);
+        } catch (e) {
+          await withTenant(config.tenantId, (c) => deleteSocialPost(c, config.tenantId, created.id)).catch(() => {});
+          throw e;
+        }
+      }
       return reply.code(201).send({ post });
     } catch (e) {
       return growthError(reply, e);
@@ -3250,7 +3300,10 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = socialPostUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
-      const post = await withTenant(config.tenantId, (c) => updateSocialPost(c, config.tenantId, id, parsed.data, growthBaseUrl(req)));
+      let post = await withTenant(config.tenantId, (c) => updateSocialPost(c, config.tenantId, id, parsed.data, growthBaseUrl(req)));
+      if (post.status === 'queued') {
+        post = await publishSocialPostFlow(config.tenantId, id);
+      }
       return { post };
     } catch (e) {
       return growthError(reply, e);
@@ -3263,7 +3316,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const post = await withTenant(config.tenantId, (c) => publishSocialPost(c, config.tenantId, id, growthBaseUrl(req)));
+      const post = await publishSocialPostFlow(config.tenantId, id);
       return { post };
     } catch (e) {
       return growthError(reply, e);
@@ -3329,6 +3382,18 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
     try {
       const payment = await withTenant(config.tenantId, (c) => createPaymentRequest(c, config.tenantId, parsed.data, user.id, req.ip, growthBaseUrl(req)));
+      if (parsed.data.create_checkout) {
+        try {
+          // Network call runs outside the database transaction.
+          const session = await createStripeCheckoutSession(payment, config.tenantId, growthBaseUrl(req));
+          const saved = await withTenant(config.tenantId, (c) => saveStripeCheckout(c, config.tenantId, payment.id, session.id, session.url));
+          return reply.code(201).send({ payment: saved });
+        } catch (e) {
+          // Do not leave a payment row without the checkout the owner asked for.
+          await withTenant(config.tenantId, (c) => deletePaymentRequest(c, config.tenantId, payment.id)).catch(() => {});
+          throw e;
+        }
+      }
       return reply.code(201).send({ payment });
     } catch (e) {
       return growthError(reply, e);
@@ -3341,8 +3406,17 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
-      const payment = await withTenant(config.tenantId, (c) => syncPayment(c, config.tenantId, id));
-      return { payment };
+      const existing = await withTenant(config.tenantId, (c) => getPaymentRequest(c, config.tenantId, id));
+      if (!existing) return reply.code(404).send({ error: 'not_found', message: 'Payment request not found.' });
+      if (existing.status !== 'paid' && existing.stripe_session_id) {
+        // Network call runs outside the database transaction.
+        const paid = await fetchStripeSessionPaid(existing.stripe_session_id);
+        if (paid) {
+          const payment = await withTenant(config.tenantId, (c) => applyStripePaid(c, config.tenantId, id));
+          return { payment };
+        }
+      }
+      return { payment: existing };
     } catch (e) {
       return growthError(reply, e);
     }
@@ -3548,6 +3622,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   let alertTimer: NodeJS.Timeout | null = null;
   let pushTimer: NodeJS.Timeout | null = null;
   let automationTimer: NodeJS.Timeout | null = null;
+  const scheduledBaseUrl = config.publicBaseUrl || process.env.RENDER_EXTERNAL_URL?.trim() || 'http://localhost:3000';
   app.addHook('onReady', async () => {
     automationTimer = setInterval(() => {
       withTenant(config.tenantId, async (c) => {
@@ -3555,11 +3630,14 @@ export async function buildApp(): Promise<FastifyInstance> {
         try {
           await runDueReportSchedules(c, config.tenantId);
           await runEnabledWorkflows(c, config.tenantId);
-          await processDueSocialPosts(c, config.tenantId);
+          await runDueWorkflowEnrollments(c, config.tenantId);
+          await processDueReviewRequests(c, config.tenantId, scheduledBaseUrl);
         } catch {
           // Growth suite jobs are best effort; prospecting automations must still run.
         }
       }).catch(() => {});
+      // Social publish uses its own transactions so the webhook call never holds a database write lock.
+      void processDueSocialPosts(config.tenantId).catch(() => {});
     }, 5 * 60_000);
     automationTimer.unref?.();
     alertTimer = setInterval(() => {

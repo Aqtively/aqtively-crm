@@ -186,9 +186,13 @@ function ReviewsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: (
           <div className="field"><label htmlFor="gr-subj-es">{t('growth.reviews.subjectEs')}</label><input id="gr-subj-es" value={settings.review_subject_es} onChange={(e) => setS('review_subject_es', e.target.value)} disabled={!isAdmin} /></div>
           <div className="field"><label htmlFor="gr-body-es">{t('growth.reviews.bodyEs')}</label><textarea id="gr-body-es" rows={4} value={settings.review_body_es} onChange={(e) => setS('review_body_es', e.target.value)} disabled={!isAdmin} /></div>
           <p className="helper">{t('growth.reviews.tokensHint')}</p>
-          <button type="button" className="btn primary" onClick={() => void saveSettings()} disabled={busy === 'settings' || !isAdmin}>
-            {busy === 'settings' ? t('growth.saving') : t('growth.save')}
-          </button>
+          {isAdmin ? (
+            <button type="button" className="btn primary" onClick={() => void saveSettings()} disabled={busy === 'settings'}>
+              {busy === 'settings' ? t('growth.saving') : t('growth.save')}
+            </button>
+          ) : (
+            <p className="helper">{t('growth.adminOnly')}</p>
+          )}
         </section>
       </div>
 
@@ -216,6 +220,10 @@ function ReviewsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: (
                     <span className={`grow-pill ${r.status === 'reviewed' ? 'ok' : r.status === 'pending' ? 'warn' : 'info'}`}>{t(`growth.status.${r.status}`)}</span>
                   </div>
                 </div>
+                {r.status === 'pending' && r.scheduled_for && (
+                  <div className="grow-meta">{t('growth.reviews.scheduledFor')}: {fmtDate(r.scheduled_for)}</div>
+                )}
+                {r.send_error && <div className="grow-meta" style={{ color: 'var(--red)' }}>{t('growth.reviews.sendError')}: {r.send_error}</div>}
                 {r.feedback && <div className="grow-body">“{r.feedback}”</div>}
                 <div className="field" style={{ marginTop: 8 }}>
                   <label htmlFor={`reply-${r.id}`}>{t('growth.reviews.reply')}</label>
@@ -418,7 +426,7 @@ function emptyPage() {
   };
 }
 
-function SitesTab({ data, reload }: { data: GrowthOverview; reload: () => Promise<void> }) {
+function SitesTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: () => Promise<void>; isAdmin: boolean }) {
   const { t } = useI18n();
   const { notice, busy, setBusy, flash } = useAction();
   const [form, setForm] = useState(emptyPage());
@@ -460,6 +468,7 @@ function SitesTab({ data, reload }: { data: GrowthOverview; reload: () => Promis
   return (
     <div className="grow-grid">
       <SetupNote tone="ok" title={t('growth.setup.sitesOk')} items={[t('growth.setup.sitesOk1'), t('growth.setup.sitesTip')]} />
+      {isAdmin ? (
       <section className="panel panelpad">
         <h3>{editingId ? t('growth.sites.editTitle') : t('growth.sites.newTitle')} <Hint title={t('growth.hintTitle')} text={t('growth.sites.hint')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
         <div className="sub">{t('growth.sites.newSub')}</div>
@@ -494,6 +503,9 @@ function SitesTab({ data, reload }: { data: GrowthOverview; reload: () => Promis
           {editingId && <button type="button" className="btn" onClick={reset}>{t('growth.cancel')}</button>}
         </div>
       </section>
+      ) : (
+        <div className="panel panelpad"><p className="helper" style={{ margin: 0 }}>{t('growth.adminOnly')}</p></div>
+      )}
 
       <section className="panel panelpad">
         <h3>{t('growth.sites.listTitle')}</h3>
@@ -519,13 +531,17 @@ function SitesTab({ data, reload }: { data: GrowthOverview; reload: () => Promis
                 <div className="grow-actions">
                   <a className="btn sm" href={`/s/${p.slug}`} target="_blank" rel="noreferrer">{t('growth.open')}</a>
                   <button type="button" className="btn sm" onClick={async () => { const ok = await copyText(`${origin()}/s/${p.slug}`); flash(ok ? t('growth.copied') : `${origin()}/s/${p.slug}`, !ok); }}>{t('growth.copyLink')}</button>
-                  <button type="button" className="btn sm" onClick={() => edit(p)}>{t('growth.edit')}</button>
-                  <button type="button" className="btn sm" disabled={busy === `pub-${p.id}`} onClick={() => void act(`pub-${p.id}`, () => api.growthUpdateSite(p.id, { published: !p.published }), p.published ? 'growth.sites.unpublished' : 'growth.sites.publishedMsg')}>
-                    {p.published ? t('growth.sites.unpublish') : t('growth.sites.publish')}
-                  </button>
-                  <button type="button" className="btn sm" disabled={busy === `del-${p.id}`} onClick={() => { if (window.confirm(t('growth.confirmDelete'))) void act(`del-${p.id}`, () => api.growthDeleteSite(p.id), 'growth.deleted'); }}>
-                    {t('growth.delete')}
-                  </button>
+                  {isAdmin && (
+                    <>
+                      <button type="button" className="btn sm" onClick={() => edit(p)}>{t('growth.edit')}</button>
+                      <button type="button" className="btn sm" disabled={busy === `pub-${p.id}`} onClick={() => void act(`pub-${p.id}`, () => api.growthUpdateSite(p.id, { published: !p.published }), p.published ? 'growth.sites.unpublished' : 'growth.sites.publishedMsg')}>
+                        {p.published ? t('growth.sites.unpublish') : t('growth.sites.publish')}
+                      </button>
+                      <button type="button" className="btn sm" disabled={busy === `del-${p.id}`} onClick={() => { if (window.confirm(t('growth.confirmDelete'))) void act(`del-${p.id}`, () => api.growthDeleteSite(p.id), 'growth.deleted'); }}>
+                        {t('growth.delete')}
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             ))}
@@ -589,6 +605,7 @@ function PaymentsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: 
           : settings.payments_enabled ? [t('growth.setup.payOk1')] : [t('growth.setup.payOff1')]}
       />
       <div className="grow-stack">
+        {isAdmin && (
         <section className="panel panelpad">
           <h3>{t('growth.payments.newTitle')} <Hint title={t('growth.hintTitle')} text={t('growth.payments.hint')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
           <div className="sub">{t('growth.payments.newSub')}</div>
@@ -619,6 +636,7 @@ function PaymentsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: 
             {busy === 'create' ? t('growth.working') : t('growth.payments.create')}
           </button>
         </section>
+        )}
 
         <section className="panel panelpad">
           <h3>{t('growth.payments.settingsTitle')}</h3>
@@ -627,9 +645,13 @@ function PaymentsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: 
             <label><input type="checkbox" checked={settings.payments_enabled} onChange={(e) => setSettings((p) => ({ ...p, payments_enabled: e.target.checked }))} disabled={!isAdmin || !data.status.stripe_configured} /> {t('growth.payments.enabled')}</label>
           </div>
           <div className="field"><label htmlFor="gp-instr">{t('growth.payments.instructions')}</label><textarea id="gp-instr" rows={3} value={settings.payment_instructions} onChange={(e) => setSettings((p) => ({ ...p, payment_instructions: e.target.value }))} disabled={!isAdmin} /></div>
-          <button type="button" className="btn primary" onClick={() => void saveSettings()} disabled={busy === 'settings' || !isAdmin}>
-            {busy === 'settings' ? t('growth.saving') : t('growth.save')}
-          </button>
+          {isAdmin ? (
+            <button type="button" className="btn primary" onClick={() => void saveSettings()} disabled={busy === 'settings'}>
+              {busy === 'settings' ? t('growth.saving') : t('growth.save')}
+            </button>
+          ) : (
+            <p className="helper">{t('growth.adminOnly')}</p>
+          )}
         </section>
       </div>
 
@@ -654,13 +676,13 @@ function PaymentsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: 
                 <div className="grow-actions">
                   <a className="btn sm" href={`/pay/${p.token}`} target="_blank" rel="noreferrer">{t('growth.open')}</a>
                   <button type="button" className="btn sm" onClick={async () => { const ok = await copyText(`${origin()}/pay/${p.token}`); flash(ok ? t('growth.copied') : `${origin()}/pay/${p.token}`, !ok); }}>{t('growth.copyLink')}</button>
-                  {p.status === 'pending' && p.stripe_session_id && data.status.stripe_configured && (
+                  {isAdmin && p.status === 'pending' && p.stripe_session_id && data.status.stripe_configured && (
                     <button type="button" className="btn sm" disabled={busy === `sync-${p.id}`} onClick={() => void act(`sync-${p.id}`, () => api.growthSyncPayment(p.id), 'growth.saved')}>{t('growth.payments.sync')}</button>
                   )}
-                  {p.status === 'pending' && (
+                  {isAdmin && p.status === 'pending' && (
                     <button type="button" className="btn sm primary" disabled={busy === `paid-${p.id}`} onClick={() => void act(`paid-${p.id}`, () => api.growthMarkPaid(p.id), 'growth.saved')}>{t('growth.payments.markPaid')}</button>
                   )}
-                  {p.status === 'pending' && (
+                  {isAdmin && p.status === 'pending' && (
                     <button type="button" className="btn sm" disabled={busy === `cancel-${p.id}`} onClick={() => void act(`cancel-${p.id}`, () => api.growthCancelPayment(p.id), 'growth.saved')}>{t('growth.cancel')}</button>
                   )}
                 </div>
@@ -742,10 +764,17 @@ function ReceptionistTab({ data, reload, isAdmin }: { data: GrowthOverview; relo
           <div className="field"><label htmlFor="sms-reply">{t('growth.receptionist.smsReply')}</label><input id="sms-reply" value={settings.receptionist_sms_reply} onChange={(e) => setS('receptionist_sms_reply', e.target.value)} disabled={!isAdmin} />
             <p className="helper">{t('growth.receptionist.smsHint')}</p>
           </div>
+          <div className="field"><label htmlFor="allowed-origins">{t('growth.receptionist.allowedOrigins')}</label><input id="allowed-origins" value={settings.receptionist_allowed_origins} onChange={(e) => setS('receptionist_allowed_origins', e.target.value)} disabled={!isAdmin} placeholder="https://www.youragency.com" />
+            <p className="helper">{t('growth.receptionist.allowedOriginsHint')}</p>
+          </div>
           <p className="helper">{t('growth.receptionist.aiHint')}</p>
-          <button type="button" className="btn primary" onClick={() => void save()} disabled={busy === 'save' || !isAdmin}>
-            {busy === 'save' ? t('growth.saving') : t('growth.save')}
-          </button>
+          {isAdmin ? (
+            <button type="button" className="btn primary" onClick={() => void save()} disabled={busy === 'save'}>
+              {busy === 'save' ? t('growth.saving') : t('growth.save')}
+            </button>
+          ) : (
+            <p className="helper">{t('growth.adminOnly')}</p>
+          )}
         </section>
 
         <section className="panel panelpad">
@@ -836,6 +865,7 @@ function ReportsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: (
         title={t(data.status.email_ready ? 'growth.setup.reportsOk' : 'growth.setup.reportsWarn')}
         items={[t(data.status.email_ready ? 'growth.setup.reportsOk1' : 'growth.setup.reportsWarn1')]}
       />
+      {isAdmin && (
       <section className="panel panelpad">
         <h3>{t('growth.reports.newTitle')} <Hint title={t('growth.hintTitle')} text={t('growth.reports.hint')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
         <div className="sub">{t('growth.reports.newSub')}</div>
@@ -854,12 +884,14 @@ function ReportsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: (
           <div className="field"><label htmlFor="rep-to">{t('growth.reports.recipients')}</label><input id="rep-to" value={recipients} onChange={(e) => setRecipients(e.target.value)} placeholder="owner@agency.com, team@agency.com" /></div>
         </div>
         <div className="grow-checks">
-          <label><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} disabled={!isAdmin} /> {t('growth.reports.enabled')}</label>
+          <label><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> {t('growth.reports.enabled')}</label>
         </div>
-        <button type="button" className="btn primary" onClick={() => void create()} disabled={busy === 'create' || !name.trim() || !recipients.trim() || !isAdmin}>
+        <button type="button" className="btn primary" onClick={() => void create()} disabled={busy === 'create' || !name.trim() || !recipients.trim()}>
           {busy === 'create' ? t('growth.working') : t('growth.reports.create')}
         </button>
       </section>
+      )}
+      {!isAdmin && <div className="panel panelpad"><p className="helper" style={{ margin: 0 }}>{t('growth.adminOnly')}</p></div>}
 
       <section className="panel panelpad">
         <h3>{t('growth.reports.listTitle')}</h3>
@@ -882,17 +914,19 @@ function ReportsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: (
                   <span>{t('growth.reports.last')}: {fmtDate(s.last_sent_at)}</span>
                   {s.last_status && <span>{s.last_status}</span>}
                 </div>
+                {isAdmin && (
                 <div className="grow-actions">
                   <button type="button" className="btn sm primary" disabled={busy === `send-${s.id}`} onClick={() => void act(`send-${s.id}`, () => api.growthSendSchedule(s.id), 'growth.reports.sent')}>
                     {busy === `send-${s.id}` ? t('growth.working') : t('growth.reports.sendNow')}
                   </button>
-                  <button type="button" className="btn sm" disabled={!isAdmin || busy === `tog-${s.id}`} onClick={() => void act(`tog-${s.id}`, () => api.growthUpdateSchedule(s.id, { enabled: !s.enabled }), 'growth.saved')}>
+                  <button type="button" className="btn sm" disabled={busy === `tog-${s.id}`} onClick={() => void act(`tog-${s.id}`, () => api.growthUpdateSchedule(s.id, { enabled: !s.enabled }), 'growth.saved')}>
                     {s.enabled ? t('growth.reports.turnOff') : t('growth.reports.turnOn')}
                   </button>
-                  <button type="button" className="btn sm" disabled={!isAdmin || busy === `del-${s.id}`} onClick={() => { if (window.confirm(t('growth.confirmDelete'))) void act(`del-${s.id}`, () => api.growthDeleteSchedule(s.id), 'growth.deleted'); }}>
+                  <button type="button" className="btn sm" disabled={busy === `del-${s.id}`} onClick={() => { if (window.confirm(t('growth.confirmDelete'))) void act(`del-${s.id}`, () => api.growthDeleteSchedule(s.id), 'growth.deleted'); }}>
                     {t('growth.delete')}
                   </button>
                 </div>
+                )}
               </div>
             ))}
           </div>
@@ -959,6 +993,7 @@ function WorkflowsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload:
         items={[t('growth.setup.workflowsInfo1'), t('growth.setup.workflowsInfo2')]}
       />
       <div className="grow-stack">
+        {isAdmin && (
         <section className="panel panelpad">
           <h3>{t('growth.workflows.buildTitle')} <Hint title={t('growth.hintTitle')} text={t('growth.workflows.hint')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
           <div className="sub">{t('growth.workflows.buildSub')}</div>
@@ -997,7 +1032,7 @@ function WorkflowsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload:
                 ))}
               </div>
               <div className="grow-actions">
-                <button type="button" className="btn primary" disabled={busy === 'save' || !isAdmin} onClick={() => void saveDraft()}>
+                <button type="button" className="btn primary" disabled={busy === 'save'} onClick={() => void saveDraft()}>
                   {busy === 'save' ? t('growth.saving') : t('growth.workflows.save')}
                 </button>
                 <button type="button" className="btn" onClick={() => setDraft(null)}>{t('growth.cancel')}</button>
@@ -1005,6 +1040,8 @@ function WorkflowsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload:
             </div>
           )}
         </section>
+        )}
+        {!isAdmin && <div className="panel panelpad"><p className="helper" style={{ margin: 0 }}>{t('growth.adminOnly')}</p></div>}
 
         <section className="panel panelpad">
           <h3>{t('growth.workflows.runsTitle')}</h3>
@@ -1023,6 +1060,37 @@ function WorkflowsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload:
                     </div>
                     <div className="grow-body">{String(r.summary ?? '')}</div>
                     <div className="grow-meta">{fmtDate(String(r.created_at))}</div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        <section className="panel panelpad">
+          <h3>{t('growth.workflows.pendingTitle')}</h3>
+          <div className="sub">{t('growth.workflows.pendingSub')}</div>
+          {data.enrollments.length === 0 ? (
+            <div className="grow-empty">{t('growth.workflows.pendingEmpty')}</div>
+          ) : (
+            <div className="grow-list">
+              {data.enrollments.map((raw) => {
+                const e = raw as Record<string, any>;
+                const type = String(e.next_step_type ?? '');
+                return (
+                  <div className="grow-card" key={String(e.id)}>
+                    <div className="grow-card-head">
+                      <div>
+                        <b>{String(e.lead_name || t('growth.receptionist.visitor'))}</b>
+                        <div className="grow-meta">{String(e.workflow_name ?? '')}</div>
+                      </div>
+                      <span className="grow-pill warn">{Number(e.next_step_index ?? 0) + 1}/{Number(e.steps_total ?? 0)}</span>
+                    </div>
+                    <div className="grow-meta">
+                      {type && <span>{t('growth.workflows.nextStep')}: {t(`growth.workflows.step.${type}`)}</span>}
+                      <span>{t('growth.workflows.nextRun')}: {fmtDate(String(e.next_run_at))}</span>
+                    </div>
+                    {e.last_error && <div className="grow-meta" style={{ color: 'var(--red)' }}>{String(e.last_error)}</div>}
                   </div>
                 );
               })}
@@ -1060,17 +1128,19 @@ function WorkflowsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload:
                     </div>
                   ))}
                 </div>
+                {isAdmin && (
                 <div className="grow-actions">
                   <button type="button" className="btn sm primary" disabled={busy === `run-${w.id}`} onClick={() => void run(w)}>
                     {busy === `run-${w.id}` ? t('growth.working') : t('growth.workflows.runNow')}
                   </button>
-                  <button type="button" className="btn sm" disabled={!isAdmin || busy === `tog-${w.id}`} onClick={() => void act(`tog-${w.id}`, () => api.growthUpdateWorkflow(w.id, { enabled: !w.enabled }), 'growth.saved')}>
+                  <button type="button" className="btn sm" disabled={busy === `tog-${w.id}`} onClick={() => void act(`tog-${w.id}`, () => api.growthUpdateWorkflow(w.id, { enabled: !w.enabled }), 'growth.saved')}>
                     {w.enabled ? t('growth.reports.turnOff') : t('growth.reports.turnOn')}
                   </button>
-                  <button type="button" className="btn sm" disabled={!isAdmin || busy === `del-${w.id}`} onClick={() => { if (window.confirm(t('growth.confirmDelete'))) void act(`del-${w.id}`, () => api.growthDeleteWorkflow(w.id), 'growth.deleted'); }}>
+                  <button type="button" className="btn sm" disabled={busy === `del-${w.id}`} onClick={() => { if (window.confirm(t('growth.confirmDelete'))) void act(`del-${w.id}`, () => api.growthDeleteWorkflow(w.id), 'growth.deleted'); }}>
                     {t('growth.delete')}
                   </button>
                 </div>
+                )}
               </div>
             ))}
           </div>
@@ -1168,6 +1238,11 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
               <span className={`grow-ready-pill ${socialReady ? 'ok' : 'off'}`}><i aria-hidden="true" />{t('growth.ready.social')}: {t(socialReady ? 'growth.ready.on' : 'growth.ready.off')}</span>
               <span className="grow-ready-pill ok"><i aria-hidden="true" />{t('growth.ready.sites')}: {t('growth.ready.on')}</span>
             </div>
+            <div className="grow-reco">
+              <b>{t('growth.reco.title')}</b>
+              <span>{t('growth.reco.core')}</span>
+              <span>{t('growth.reco.optional')}</span>
+            </div>
           </>
         )}
       </div>
@@ -1192,7 +1267,7 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
         <>
           {tab === 'reviews' && <ReviewsTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'social' && <SocialTab data={data} reload={reload} />}
-          {tab === 'sites' && <SitesTab data={data} reload={reload} />}
+          {tab === 'sites' && <SitesTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'payments' && <PaymentsTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'receptionist' && <ReceptionistTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'reports' && <ReportsTab data={data} reload={reload} isAdmin={isAdmin} />}

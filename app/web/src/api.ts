@@ -2317,6 +2317,7 @@ export interface GrowthSettings {
   receptionist_after_hours: string;
   receptionist_forward_phone: string | null;
   receptionist_sms_reply: string;
+  receptionist_allowed_origins: string;
   payments_enabled: boolean;
   payment_instructions: string;
   social_auto_publish: boolean;
@@ -2333,6 +2334,8 @@ export interface ReviewRequest {
   feedback: string | null;
   reply: string | null;
   ai_reply: string | null;
+  scheduled_for: string | null;
+  send_error: string | null;
   created_at: string;
   sent_at: string | null;
   responded_at: string | null;
@@ -2481,6 +2484,7 @@ export interface GrowthOverview {
   schedules: ReportSchedule[];
   workflows: Workflow[];
   runs: Record<string, unknown>[];
+  enrollments: Record<string, unknown>[];
   leads: { id: string; first_name: string; last_name: string; email: string | null; status: string }[];
   status: {
     stripe_configured: boolean;
