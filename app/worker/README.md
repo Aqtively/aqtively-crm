@@ -74,7 +74,25 @@ node worker/signal_worker.mjs
   up to 200 candidates to `POST /api/signals/worker/runs/:id/complete`.
 - The CRM removes repeats, matches or creates Business Protection records, and stores the proof
   link. Source settings (cities, ZIP codes, days, years, record cap) live in the CRM.
+- New Business Protection records are not created automatically by default. Every match appears
+  in the signal feed, and a user clicks **Add to Business Protection** on the signals they want.
+  The owner can turn on **Create Business Protection records automatically** in the source settings.
 - The source does not turn on without at least one city or ZIP code. Nothing is sent to leads.
+
+### Weekly run with GitHub Actions (free)
+
+The workflow at `.github/workflows/signal-worker.yml` runs the worker once every Monday at
+13:00 UTC and can also be started by hand from the GitHub **Actions** tab. It sets `SIGNAL_ONCE=1`,
+so the worker runs due jobs once and exits.
+
+Add the repository secret `SIGNAL_WORKER_TOKEN` (GitHub repository → **Settings** →
+**Secrets and variables** → **Actions**) with the same value as `SIGNAL_WORKER_TOKEN` on the CRM.
+To run once by hand in a terminal instead:
+
+```bash
+cd app
+CRM_URL="https://crm.aqtively.com" CRM_SIGNAL_WORKER_TOKEN="same value" SIGNAL_ONCE=1 node worker/signal_worker.mjs
+```
 
 # Aqtively Media Studio voice worker
 

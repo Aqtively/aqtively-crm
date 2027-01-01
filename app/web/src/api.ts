@@ -2036,6 +2036,11 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
+  addSignalEventToBusiness: (id: string) =>
+    request<{ event: SignalEvent; business_id: string; created: boolean }>(`/api/signals/events/${id}/add-business`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   coachBusiness: (payload: { business_id: string; focus?: string | null; language?: 'en' | 'es'; model?: string | null }) =>
     request<{ brief: BusinessCoachBrief }>('/api/coach/business', {
       method: 'POST',

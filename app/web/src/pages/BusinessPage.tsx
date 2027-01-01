@@ -323,7 +323,10 @@ export function BusinessPage() {
           role="tab"
           aria-selected={view === 'records'}
           className={`tab${view === 'records' ? ' on' : ''}`}
-          onClick={() => setView('records')}
+          onClick={() => {
+            setView('records');
+            void load();
+          }}
         >
           {t('biz.view.records')}
         </button>
@@ -344,6 +347,7 @@ export function BusinessPage() {
             setView('records');
             setSelectedId(id);
             setTab('overview');
+            void load();
           }}
         />
       ) : (

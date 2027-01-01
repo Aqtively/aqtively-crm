@@ -64,7 +64,7 @@ export const DEFAULT_SIGNAL_CONFIG: SignalSourceConfig = {
   include_long_tenure: true,
   min_years_open: 15,
   active_only: true,
-  auto_create_business: true,
+  auto_create_business: false,
   max_businesses_per_run: 50,
 };
 
@@ -466,6 +466,75 @@ function maxScore(scores: Record<string, number>): number {
   return best;
 }
 
+interface SignalPayload {
+  external_id: string;
+  type: string;
+  business_name: string;
+  dba: string | null;
+  person_name: string | null;
+  occupation_code: string | null;
+  class_code: string | null;
+  address_line1: string | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+  county_code: string | null;
+  license_number: string | null;
+  original_date: string | null;
+  effective_date: string | null;
+  expiration_date: string | null;
+  primary_status: string | null;
+  secondary_status: string | null;
+  source_url: string;
+}
+
+async function findMatchingBusinessId(client: Db, tenantId: string, businessName: string, zip: string | null): Promise<string | null> {
+  const nameRes = await client.query(
+    `select id, name, zip from businesses where tenant_id = $1 and lower(trim(name)) = lower($2) order by created_at asc limit 20`,
+    [tenantId, businessName],
+  );
+  const wantZip = zip ? zip.slice(0, 5) : null;
+  const found = nameRes.rows.find((r) => {
+    const rName = String(r.name);
+    if (normName(rName) !== normName(businessName)) return false;
+    if (!wantZip || !r.zip) return true;
+    return String(r.zip).slice(0, 5) === wantZip;
+  });
+  if (found) return String(found.id);
+  if (nameRes.rows.length > 0 && !wantZip) return String(nameRes.rows[0].id);
+  return null;
+}
+
+async function createBusinessFromSignal(client: Db, tenantId: string, payload: SignalPayload): Promise<string> {
+  const businessId = uuid();
+  const businessName = payload.business_name;
+  const dbaValue = payload.dba && payload.dba !== businessName ? payload.dba : null;
+  const licenseLabel = payload.license_number ?? payload.external_id;
+  const notes = `Added from public record: Florida DBPR construction license ${licenseLabel}. Source: ${payload.source_url}`;
+  await client.query(
+    `insert into businesses (id, tenant_id, name, dba, entity_type, industry, website, phone, email, address_line1, city, state, zip,
+       years_open, employees, annual_revenue, net_profit, total_debt, business_value, valuation_source, buy_sell_status, stage, language, lead_id, notes)
+     values ($1, $2, $3, $4, null, $5, null, null, null, $6, $7, $8, $9, null, null, null, null, null, null, null, 'none', 'lead', 'en', null, $10)`,
+    [
+      businessId, tenantId, businessName, dbaValue,
+      payload.occupation_code ? `Construction / trades (FL DBPR ${payload.occupation_code})` : 'Construction / trades',
+      payload.address_line1, payload.city, payload.state ?? 'FL', payload.zip, notes,
+    ],
+  );
+  if (payload.person_name) {
+    await client.query(
+      `insert into business_people (id, tenant_id, business_id, person_id, name, role, ownership_pct, is_key_person, phone, email, notes)
+       values ($1, $2, $3, null, $4, $5, null, 1, null, null, $6)`,
+      [
+        uuid(), tenantId, businessId, payload.person_name,
+        payload.dba ? 'Qualifying agent (licensee)' : 'Licensee',
+        `From DBPR license record ${licenseLabel}.`,
+      ],
+    );
+  }
+  return businessId;
+}
+
 export async function completeSignalRun(
   client: Db,
   tenantId: string,
@@ -551,47 +620,9 @@ export async function completeSignalRun(
     matched += 1;
 
     // Match an existing Business Protection record by name, then add one if allowed.
-    const nameRes = await client.query(
-      `select id, name, zip from businesses where tenant_id = $1 and lower(trim(name)) = lower($2) order by created_at asc limit 20`,
-      [tenantId, businessName],
-    );
-    const wantZip = payload.zip ? payload.zip.slice(0, 5) : null;
-    let businessId: string | null = null;
-    let found = nameRes.rows.find((r) => {
-      const rName = String(r.name);
-      if (normName(rName) !== normName(businessName)) return false;
-      if (!wantZip || !r.zip) return true;
-      return String(r.zip).slice(0, 5) === wantZip;
-    });
-    if (!found && nameRes.rows.length > 0 && !wantZip) found = nameRes.rows[0];
-    if (found) businessId = String(found.id);
-
+    let businessId = await findMatchingBusinessId(client, tenantId, businessName, payload.zip);
     if (!businessId && sourceConfig.auto_create_business && businessesCreated < sourceConfig.max_businesses_per_run) {
-      businessId = uuid();
-      const dbaValue = payload.dba && payload.dba !== businessName ? payload.dba : null;
-      const licenseLabel = payload.license_number ?? externalId;
-      const notes = `Added from public record: Florida DBPR construction license ${licenseLabel}. Source: ${sourceUrl}`;
-      await client.query(
-        `insert into businesses (id, tenant_id, name, dba, entity_type, industry, website, phone, email, address_line1, city, state, zip,
-           years_open, employees, annual_revenue, net_profit, total_debt, business_value, valuation_source, buy_sell_status, stage, language, lead_id, notes)
-         values ($1, $2, $3, $4, null, $5, null, null, null, $6, $7, $8, $9, null, null, null, null, null, null, null, 'none', 'lead', 'en', null, $10)`,
-        [
-          businessId, tenantId, businessName, dbaValue,
-          payload.occupation_code ? `Construction / trades (FL DBPR ${payload.occupation_code})` : 'Construction / trades',
-          payload.address_line1, payload.city, payload.state ?? 'FL', payload.zip, notes,
-        ],
-      );
-      if (payload.person_name) {
-        await client.query(
-          `insert into business_people (id, tenant_id, business_id, person_id, name, role, ownership_pct, is_key_person, phone, email, notes)
-           values ($1, $2, $3, null, $4, $5, null, 1, null, null, $6)`,
-          [
-            uuid(), tenantId, businessId, payload.person_name,
-            payload.dba ? 'Qualifying agent (licensee)' : 'Licensee',
-            `From DBPR license record ${licenseLabel}.`,
-          ],
-        );
-      }
+      businessId = await createBusinessFromSignal(client, tenantId, payload);
       businessesCreated += 1;
     }
 
@@ -699,4 +730,62 @@ export async function updateSignalEventStatus(
   );
   const out = await client.query('select * from signal_events where id = $1 and tenant_id = $2 limit 1', [eventId, tenantId]);
   return publicEvent(out.rows[0]);
+}
+
+export async function addSignalEventToBusiness(
+  client: Db,
+  tenantId: string,
+  eventId: string,
+  userId: string | null,
+  ip?: string | null,
+): Promise<{ event: SignalEvent; business_id: string; created: boolean }> {
+  if (!UUID_RE.test(eventId)) throw new DomainError('not_found', 404, 'Signal not found.');
+  const curRes = await client.query('select * from signal_events where id = $1 and tenant_id = $2 limit 1', [eventId, tenantId]);
+  const cur = curRes.rows[0];
+  if (!cur) throw new DomainError('not_found', 404, 'Signal not found.');
+  const existingBizId = cur.business_id ? String(cur.business_id) : null;
+  if (existingBizId) {
+    const biz = await client.query('select id from businesses where id = $1 and tenant_id = $2 limit 1', [existingBizId, tenantId]);
+    if (biz.rows[0]) return { event: publicEvent(cur), business_id: existingBizId, created: false };
+  }
+  const d = safeParse(cur.details);
+  const payload: SignalPayload = {
+    external_id: cleanText(d.external_id, 64) ?? String(cur.id),
+    type: String(cur.type),
+    business_name: String(cur.business_name),
+    dba: cleanText(d.dba, 200) ?? (cur.dba ? String(cur.dba) : null),
+    person_name: cleanText(d.person_name, 200) ?? (cur.person_name ? String(cur.person_name) : null),
+    occupation_code: cleanText(d.occupation_code, 12),
+    class_code: cleanText(d.class_code, 12),
+    address_line1: cleanText(d.address_line1, 160) ?? (cur.address_line1 ? String(cur.address_line1) : null),
+    city: cleanText(d.city, 80) ?? (cur.city ? String(cur.city) : null),
+    state: cleanText(d.state, 2) ?? (cur.state ? String(cur.state) : null),
+    zip: cleanText(d.zip, 20) ?? (cur.zip ? String(cur.zip) : null),
+    county_code: cleanText(d.county_code, 10),
+    license_number: cleanText(d.license_number, 64),
+    original_date: cleanText(d.original_date, 20),
+    effective_date: cleanText(d.effective_date, 20),
+    expiration_date: cleanText(d.expiration_date, 20),
+    primary_status: cleanText(d.primary_status, 4),
+    secondary_status: cleanText(d.secondary_status, 4),
+    source_url: String(cur.source_url ?? ''),
+  };
+  let businessId = await findMatchingBusinessId(client, tenantId, payload.business_name, payload.zip);
+  let created = false;
+  if (!businessId) {
+    businessId = await createBusinessFromSignal(client, tenantId, payload);
+    created = true;
+  }
+  const now = nowIso();
+  await client.query(
+    'update signal_events set business_id = $3, updated_at = $4 where id = $1 and tenant_id = $2',
+    [eventId, tenantId, businessId, now],
+  );
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'signal_event.added_to_business', 'signal_event', $3, $4, $5)`,
+    [tenantId, userId, eventId, JSON.stringify({ business_id: businessId, created }), ip ?? null],
+  );
+  const out = await client.query('select * from signal_events where id = $1 and tenant_id = $2 limit 1', [eventId, tenantId]);
+  return { event: publicEvent(out.rows[0]), business_id: businessId, created };
 }

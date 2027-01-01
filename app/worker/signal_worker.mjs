@@ -13,6 +13,7 @@
  *   CRM_URL                    e.g. https://crm.aqtively.com
  *   CRM_SIGNAL_WORKER_TOKEN    same value as SIGNAL_WORKER_TOKEN on the CRM
  *   SIGNAL_POLL_MS             optional, default 60000
+ *   SIGNAL_ONCE                optional, "1" runs due jobs once and exits (for cron/GitHub Actions)
  *   SIGNAL_TENANT_ID           optional agency tenant id (default: the CRM's TENANT_ID)
  *   SIGNAL_WORKER_ID           optional worker name
  */
@@ -22,6 +23,7 @@ import { pathToFileURL } from 'node:url';
 const CRM_URL = (process.env.CRM_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '');
 const TOKEN = (process.env.CRM_SIGNAL_WORKER_TOKEN || process.env.SIGNAL_WORKER_TOKEN || '').trim();
 const POLL_MS = Math.max(5000, Number(process.env.SIGNAL_POLL_MS || 60000));
+const ONCE = /^(1|true|yes)$/i.test((process.env.SIGNAL_ONCE || '').trim());
 const TENANT_ID = (process.env.SIGNAL_TENANT_ID || '').trim();
 const WORKER_ID = process.env.SIGNAL_WORKER_ID || `signal-worker-${process.pid}`;
 const MAX_CANDIDATES = 200;
@@ -35,7 +37,7 @@ export const DEFAULT_CONFIG = {
   include_long_tenure: true,
   min_years_open: 15,
   active_only: true,
-  auto_create_business: true,
+  auto_create_business: false,
   max_businesses_per_run: 50,
 };
 
@@ -284,12 +286,10 @@ export async function tick() {
   if (TENANT_ID) claimBody.tenant_id = TENANT_ID;
   const claimRes = await api('/api/signals/worker/claim', claimBody);
   if (claimRes.status === 503) {
-    console.error('CRM says signals are not configured yet (set SIGNAL_WORKER_TOKEN there). Retrying later.');
-    return false;
+    throw new Error('CRM says signals are not configured yet (set SIGNAL_WORKER_TOKEN there).');
   }
   if (!claimRes.ok) {
-    console.error('Claim failed with HTTP', claimRes.status);
-    return false;
+    throw new Error(`Claim failed with HTTP ${claimRes.status}`);
   }
   const data = await claimRes.json();
   const job = data.job;
@@ -298,7 +298,7 @@ export async function tick() {
   try {
     const result = await runJob(job);
     const done = await api(`/api/signals/worker/runs/${job.run_id}/complete`, { ...result, ...tenantPart });
-    if (!done.ok) console.error('Complete failed', job.run_id, done.status);
+    if (!done.ok) throw new Error(`Complete failed with HTTP ${done.status}`);
     console.log(`Signal run ${job.source_key}: scanned ${result.rows_scanned}, sent ${result.candidates.length} candidate(s).`);
   } catch (err) {
     console.error('Signal run failed', job.run_id, err.message);
@@ -307,8 +307,26 @@ export async function tick() {
       error: String(err.message || 'Signal worker failed').slice(0, 500),
       ...tenantPart,
     }).catch(() => {});
+    if (ONCE) throw err;
   }
   return true;
+}
+
+async function runOnce() {
+  if (!TOKEN) {
+    console.error('Missing CRM_SIGNAL_WORKER_TOKEN (same value as SIGNAL_WORKER_TOKEN on the CRM).');
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`Signal worker ${WORKER_ID} single run for ${CRM_URL}.`);
+  let ran = 0;
+  for (;;) {
+    const worked = await tick();
+    if (!worked) break;
+    ran += 1;
+    if (ran >= 5) break;
+  }
+  console.log(ran > 0 ? `Signal worker finished ${ran} run(s).` : 'Signal worker: no due source.');
 }
 
 async function loop() {
@@ -329,5 +347,12 @@ async function loop() {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  void loop();
+  if (ONCE) {
+    runOnce().catch((err) => {
+      console.error('Worker once error:', err.message);
+      process.exitCode = 1;
+    });
+  } else {
+    void loop();
+  }
 }

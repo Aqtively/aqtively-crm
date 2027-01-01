@@ -121,7 +121,7 @@ describe('Signals & Outbound (Phase 0) API', () => {
         new_license_days: 60,
         include_long_tenure: true,
         min_years_open: 15,
-        auto_create_business: true,
+        auto_create_business: false,
         max_businesses_per_run: 50,
       },
     });
@@ -263,8 +263,8 @@ describe('Signals & Outbound (Phase 0) API', () => {
       payload: { status: 'done', rows_scanned: 500, candidates: [candidate(), longTenure], tenant_id: TENANT_A },
     });
     expect(done.statusCode, JSON.stringify(done.json())).toBe(200);
-    expect(done.json()).toMatchObject({ signals_new: 2, businesses_created: 2 });
-    expect(done.json().run).toMatchObject({ status: 'done', rows_scanned: 500, rows_matched: 2, signals_new: 2, businesses_created: 2 });
+    expect(done.json()).toMatchObject({ signals_new: 2, businesses_created: 0 });
+    expect(done.json().run).toMatchObject({ status: 'done', rows_scanned: 500, rows_matched: 2, signals_new: 2, businesses_created: 0 });
 
     // Completing the same run again is rejected.
     expect(
@@ -292,15 +292,61 @@ describe('Signals & Outbound (Phase 0) API', () => {
       status: 'new',
       source_url: DATASET_URL,
     });
-    expect(newEvent.business_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(newEvent.business_id).toBeNull();
     expect(newEvent.evidence_text).toContain('CBC099001');
+    const longEvent = view.events.find((e: { type: string }) => e.type === 'license_long_tenure');
+    expect(longEvent.business_id).toBeNull();
 
-    const business = await db.query('select name, stage, city, zip, industry, buy_sell_status, notes from businesses where id = $1', [newEvent.business_id]);
+    // Auto-create is off by default: no Business Protection records were added.
+    const noBiz = await db.query('select count(*) as n from businesses where tenant_id = $1', [TENANT_A]);
+    expect(Number(noBiz.rows[0].n)).toBe(0);
+
+    // A signed-out user cannot add a record. A signed-in user can add one signal by hand.
+    expect(
+      (await app.inject({ method: 'POST', url: `/api/signals/events/${newEvent.id}/add-business`, payload: {} })).statusCode,
+    ).toBe(401);
+    const add1 = await app.inject({
+      method: 'POST',
+      url: `/api/signals/events/${newEvent.id}/add-business`,
+      headers: { cookie: agentCookie },
+      payload: {},
+    });
+    expect(add1.statusCode, JSON.stringify(add1.json())).toBe(200);
+    expect(add1.json().created).toBe(true);
+    expect(add1.json().business_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(add1.json().event.business_id).toBe(add1.json().business_id);
+    const newBusinessId = add1.json().business_id as string;
+
+    // Clicking again reuses the same record. The second signal gets its own record.
+    const addAgain = await app.inject({
+      method: 'POST',
+      url: `/api/signals/events/${newEvent.id}/add-business`,
+      headers: { cookie: agentCookie },
+      payload: {},
+    });
+    expect(addAgain.statusCode).toBe(200);
+    expect(addAgain.json()).toMatchObject({ business_id: newBusinessId, created: false });
+    const add2 = await app.inject({
+      method: 'POST',
+      url: `/api/signals/events/${longEvent.id}/add-business`,
+      headers: { cookie: agentCookie },
+      payload: {},
+    });
+    expect(add2.statusCode, JSON.stringify(add2.json())).toBe(200);
+    expect(add2.json().created).toBe(true);
+    expect(add2.json().business_id).not.toBe(newBusinessId);
+    expect(
+      (await app.inject({ method: 'POST', url: `/api/signals/events/${uuid()}/add-business`, headers: { cookie: agentCookie }, payload: {} })).statusCode,
+    ).toBe(404);
+
+    const business = await db.query('select name, stage, city, zip, industry, buy_sell_status, notes from businesses where id = $1', [newBusinessId]);
     expect(business.rows[0]).toMatchObject({ name: 'TAMPA BAY TEST BUILDERS LLC', stage: 'lead', city: 'TAMPA', zip: '33601', buy_sell_status: 'none' });
     expect(business.rows[0].notes).toContain('DBPR construction license CBC099001');
-    const people = await db.query('select name, role, is_key_person from business_people where business_id = $1', [newEvent.business_id]);
+    const people = await db.query('select name, role, is_key_person from business_people where business_id = $1', [newBusinessId]);
     expect(people.rows).toHaveLength(1);
     expect(people.rows[0]).toMatchObject({ name: 'DOE, JANE', is_key_person: 1 });
+    const twoBiz = await db.query('select count(*) as n from businesses where tenant_id = $1', [TENANT_A]);
+    expect(Number(twoBiz.rows[0].n)).toBe(2);
 
     // Owner queues another run; the same candidates do not create repeats.
     const runRes = await app.inject({
@@ -327,17 +373,17 @@ describe('Signals & Outbound (Phase 0) API', () => {
       payload: { status: 'done', rows_scanned: 500, candidates: [candidate(), longTenure, extra], tenant_id: TENANT_A },
     });
     expect(done3.statusCode, JSON.stringify(done3.json())).toBe(200);
-    expect(done3.json()).toMatchObject({ signals_new: 1, businesses_created: 1 });
+    expect(done3.json()).toMatchObject({ signals_new: 1, businesses_created: 0 });
 
     const bizCount = await db.query('select count(*) as n from businesses where tenant_id = $1', [TENANT_A]);
-    expect(Number(bizCount.rows[0].n)).toBe(3);
+    expect(Number(bizCount.rows[0].n)).toBe(2);
     const signalCount = await db.query('select count(*) as n from signal_events where tenant_id = $1', [TENANT_A]);
     expect(Number(signalCount.rows[0].n)).toBe(3);
 
     // Matching reuses an existing business with the same name and ZIP.
     await app.inject({
       method: 'PATCH',
-      url: '/api/businesses/' + newEvent.business_id,
+      url: '/api/businesses/' + newBusinessId,
       headers: { cookie: ownerCookie },
       payload: {
         name: 'TAMPA BAY TEST BUILDERS LLC', dba: null, entity_type: 'llc', industry: 'Construction', website: null, phone: null, email: null,
@@ -366,7 +412,7 @@ describe('Signals & Outbound (Phase 0) API', () => {
       "select business_id from signal_events where tenant_id = $1 and dedupe_key = 'fl_dbpr_construction:license_new:CBC099003'",
       [TENANT_A],
     );
-    expect(matched.rows[0].business_id).toBe(newEvent.business_id);
+    expect(matched.rows[0].business_id).toBe(newBusinessId);
 
     // Dismiss one signal: it leaves the open feed and the count drops.
     const dismiss = await app.inject({
@@ -381,6 +427,34 @@ describe('Signals & Outbound (Phase 0) API', () => {
     expect(after.json().events.some((e: { id: string }) => e.id === newEvent.id)).toBe(false);
     expect(after.json().counts).toMatchObject({ new: 3, dismissed: 1, total: 4 });
     expect((await app.inject({ method: 'PATCH', url: `/api/signals/events/${uuid()}`, headers: { cookie: agentCookie }, payload: { status: 'dismissed' } })).statusCode).toBe(404);
+  });
+
+  it('creates records automatically only when the owner turns auto-create on, up to the cap', async () => {
+    const on = await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/fl_dbpr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { cities: ['TAMPA'], auto_create_business: true, max_businesses_per_run: 1 } },
+    });
+    expect(on.statusCode, JSON.stringify(on.json())).toBe(200);
+    expect(on.json().source.config.auto_create_business).toBe(true);
+    const claim = await app.inject({
+      method: 'POST',
+      url: '/api/signals/worker/claim',
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const done = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${claim.json().job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { status: 'done', candidates: [candidate(), longTenure], tenant_id: TENANT_A },
+    });
+    expect(done.statusCode, JSON.stringify(done.json())).toBe(200);
+    expect(done.json()).toMatchObject({ signals_new: 2, businesses_created: 1 });
+    const events = (await db.query('select business_id from signal_events where tenant_id = $1', [TENANT_A])).rows;
+    expect(events.filter((r) => r.business_id !== null)).toHaveLength(1);
+    expect(events.filter((r) => r.business_id === null)).toHaveLength(1);
   });
 
   it('records a failed run and keeps the source error', async () => {

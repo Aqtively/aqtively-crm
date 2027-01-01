@@ -196,11 +196,13 @@ function SourceCard({
 function EventRow({
   event,
   onOpenBusiness,
+  onAddBusiness,
   onDismiss,
   busy,
 }: {
   event: SignalEvent;
   onOpenBusiness?: (id: string) => void;
+  onAddBusiness: (event: SignalEvent) => void;
   onDismiss: (event: SignalEvent, status: 'new' | 'dismissed') => void;
   busy: boolean;
 }) {
@@ -230,6 +232,11 @@ function EventRow({
             {t('sig.openBusiness')}
           </button>
         )}
+        {!event.business_id && (
+          <button type="button" className="btn sm primary" onClick={() => onAddBusiness(event)} disabled={busy}>
+            {t('sig.addBusiness')}
+          </button>
+        )}
         <button type="button" className="btn sm" onClick={() => onDismiss(event, 'dismissed')} disabled={busy}>
           {t('sig.dismiss')}
         </button>
@@ -245,6 +252,7 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
   const [error, setError] = useState(false);
   const [actionError, setActionError] = useState('');
   const [dismissBusy, setDismissBusy] = useState<string | null>(null);
+  const [addBusy, setAddBusy] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -265,6 +273,21 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
 
   function replaceSource(next: SignalSource) {
     setData((prev) => (prev ? { ...prev, sources: prev.sources.map((s) => (s.key === next.key ? next : s)) } : prev));
+  }
+
+  async function addToBusiness(event: SignalEvent) {
+    setAddBusy(event.id);
+    setActionError('');
+    try {
+      const r = await api.addSignalEventToBusiness(event.id);
+      setData((prev) =>
+        prev ? { ...prev, events: prev.events.map((e) => (e.id === event.id ? r.event : e)) } : prev,
+      );
+    } catch {
+      setActionError(t('sig.addError'));
+    } finally {
+      setAddBusy(null);
+    }
   }
 
   async function dismiss(event: SignalEvent) {
@@ -343,8 +366,9 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
               key={e.id}
               event={e}
               onOpenBusiness={onOpenBusiness}
+              onAddBusiness={(ev) => void addToBusiness(ev)}
               onDismiss={(ev) => void dismiss(ev)}
-              busy={dismissBusy === e.id}
+              busy={dismissBusy === e.id || addBusy === e.id}
             />
           ))}
         </div>
