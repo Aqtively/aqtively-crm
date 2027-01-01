@@ -1,0 +1,40 @@
+name: Signal worker
+
+# Runs the Business Protection signal worker once a week.
+# The worker reads public records and posts signals to the CRM. It sends no messages.
+# Add the repository secret SIGNAL_WORKER_TOKEN with the same value as the
+# SIGNAL_WORKER_TOKEN variable on the CRM service.
+
+on:
+  schedule:
+    # Every Monday at 13:00 UTC (8:00 AM Eastern Standard Time).
+    - cron: '0 13 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signal-worker
+  cancel-in-progress: false
+
+jobs:
+  run-signal-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run the signal worker once
+        env:
+          CRM_URL: https://crm.aqtively.com
+          CRM_SIGNAL_WORKER_TOKEN: ${{ secrets.SIGNAL_WORKER_TOKEN }}
+          SIGNAL_ONCE: '1'
+          SIGNAL_WORKER_ID: github-actions
+        run: node app/worker/signal_worker.mjs
