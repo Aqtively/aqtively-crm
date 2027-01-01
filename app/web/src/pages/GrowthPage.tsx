@@ -281,8 +281,9 @@ const CHANNEL_LIMIT: Record<string, number> = {
 const CHANNEL_ICON: Record<string, string> = {
   facebook: 'f', instagram: 'IG', linkedin: 'in', google_business: 'G', x: 'X', tiktok: '♪', youtube: '▶',
 };
-const AYRSHARE_HOME = 'https://app.ayrshare.com/';
-const AYRSHARE_KEY_URL = 'https://app.ayrshare.com/api-key';
+const POSTIZ_GUIDE_URL = 'https://docs.postiz.com/self-host/installation/docker-compose';
+const POSTIZ_HOME = 'https://postiz.com/';
+const POSTIZ_KEY_HELP = 'https://docs.postiz.com/public-api/introduction';
 
 function channelIcon(key: string): string {
   return CHANNEL_ICON[key] ?? key.slice(0, 2).toUpperCase();
@@ -301,15 +302,17 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
   const [connection, setConnection] = useState<SocialConnectionInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [showKeyForm, setShowKeyForm] = useState(false);
-  const [ayrKey, setAyrKey] = useState('');
+  const [postizUrl, setPostizUrl] = useState(data.settings.postiz_url || '');
+  const [postizKey, setPostizKey] = useState('');
 
+  const hasPostiz = Boolean(data.status.social_postiz_configured);
   const hasAyr = Boolean(data.status.social_ayrshare_configured);
   const hasHook = Boolean(data.status.social_webhook_configured);
   const hasWorker = Boolean(data.status.social_worker_configured);
-  const socialReady = hasAyr || hasHook || hasWorker;
+  const socialReady = hasPostiz || hasAyr || hasHook || hasWorker;
   const provider: SocialConnectionInfo['provider'] = connection?.provider
-    ?? (hasAyr ? 'ayrshare' : hasHook ? 'webhook' : hasWorker ? 'worker' : 'none');
-  const verified = !hasAyr || !connection || connection.verified;
+    ?? (hasPostiz ? 'postiz' : hasAyr ? 'ayrshare' : hasHook ? 'webhook' : hasWorker ? 'worker' : 'none');
+  const verified = !(hasPostiz || hasAyr) || !connection || connection.verified;
   const accounts = connection?.accounts ?? [];
 
   const checkConnection = useCallback(async () => {
@@ -320,22 +323,22 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
       setConnection(info);
     } catch (e) {
       setConnection({
-        provider: hasAyr ? 'ayrshare' : hasHook ? 'webhook' : 'worker', connected: true, verified: false,
+        provider: hasPostiz ? 'postiz' : hasAyr ? 'ayrshare' : hasHook ? 'webhook' : 'worker', connected: true, verified: false,
         accounts: [], email: null, title: null, post_count: null, post_quota: null, error: errText(e, t('growth.error')),
       });
     } finally { setChecking(false); }
-  }, [socialReady, hasAyr, hasHook, t]);
+  }, [socialReady, hasPostiz, hasAyr, hasHook, t]);
 
   useEffect(() => { void checkConnection(); }, [checkConnection]);
 
   const channelLabel = (key: string) => (CHANNELS.includes(key) ? t(`growth.channel.${key}`) : key.charAt(0).toUpperCase() + key.slice(1));
 
-  async function connectAyrshare() {
-    if (!ayrKey.trim()) return;
+  async function connectPostiz() {
+    if (!postizUrl.trim() || !postizKey.trim()) return;
     setBusy('connect');
     try {
-      await api.growthUpdateSettings({ ayrshare_api_key: ayrKey.trim() });
-      setAyrKey('');
+      await api.growthUpdateSettings({ postiz_url: postizUrl.trim(), postiz_api_key: postizKey.trim() });
+      setPostizKey('');
       setShowKeyForm(false);
       const info = await api.growthSocialConnection();
       setConnection(info);
@@ -348,13 +351,15 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
     } catch (e) { flash(errText(e, t('growth.error')), true); } finally { setBusy(null); }
   }
 
-  async function disconnectAyrshare() {
+  async function disconnectPostiz() {
     if (!window.confirm(t('growth.social.confirmDisconnect'))) return;
     setBusy('disconnect');
     try {
-      await api.growthUpdateSettings({ clear_ayrshare_api_key: true });
+      await api.growthUpdateSettings({ clear_postiz_api_key: true, postiz_url: '' });
       setConnection(null);
       setShowKeyForm(false);
+      setPostizKey('');
+      setPostizUrl('');
       flash(t('growth.social.disconnected'));
       await reload();
     } catch (e) { flash(errText(e, t('growth.error')), true); } finally { setBusy(null); }
@@ -398,13 +403,19 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
   function keyForm() {
     return (
       <div className="grow-keyform">
-        <label htmlFor="gs-ayr-key">{t('growth.social.apiKey')}</label>
+        <label htmlFor="gs-postiz-url">{t('growth.social.serverUrl')}</label>
+        <input
+          id="gs-postiz-url" autoComplete="off" value={postizUrl}
+          onChange={(e) => setPostizUrl(e.target.value)} placeholder={t('growth.social.serverUrlPlaceholder')} maxLength={500}
+        />
+        <p className="helper">{t('growth.social.serverUrlHint')}</p>
+        <label htmlFor="gs-postiz-key" style={{ marginTop: 10 }}>{t('growth.social.apiKey')}</label>
         <div className="copyrow">
           <input
-            id="gs-ayr-key" type="password" autoComplete="off" value={ayrKey}
-            onChange={(e) => setAyrKey(e.target.value)} placeholder={t('growth.social.apiKeyPlaceholder')} maxLength={500}
+            id="gs-postiz-key" type="password" autoComplete="off" value={postizKey}
+            onChange={(e) => setPostizKey(e.target.value)} placeholder={t('growth.social.apiKeyPlaceholder')} maxLength={500}
           />
-          <button type="button" className="btn primary" disabled={!ayrKey.trim() || busy === 'connect'} onClick={() => void connectAyrshare()}>
+          <button type="button" className="btn primary" disabled={!postizUrl.trim() || !postizKey.trim() || busy === 'connect'} onClick={() => void connectPostiz()}>
             {busy === 'connect' ? t('growth.social.connecting') : t('growth.social.connectBtn')}
           </button>
         </div>
@@ -435,12 +446,12 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
         </div>
         <div className="grow-connect-notice"><Notice n={notice} /></div>
 
-        {provider === 'ayrshare' ? (
+        {provider === 'postiz' ? (
           <div className="grow-connect-body single">
             <div className="grow-connect-main">
               {connection?.error && <div className="grow-connect-alert" role="alert">{connection.error}</div>}
               <div className="grow-provider-row">
-                <span className="grow-provider-badge">{t('growth.social.providerLabel')}: <b>{t('growth.social.providerAyrshare')}</b></span>
+                <span className="grow-provider-badge">{t('growth.social.providerLabel')}: <b>{t('growth.social.providerPostiz')}</b></span>
                 {connection?.title && <span>{connection.title}</span>}
                 {connection?.email && <span>{connection.email}</span>}
                 {connection?.post_quota != null && connection.post_count != null && (
@@ -462,7 +473,7 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
               )}
               {!connection?.error && accounts.length === 0 && <p className="grow-connect-hint">{t('growth.social.connectedNoAccounts')}</p>}
               <div className="grow-connect-actions">
-                <a className="btn primary" href={AYRSHARE_HOME} target="_blank" rel="noreferrer">{t('growth.social.manageAccounts')}</a>
+                <a className="btn primary" href={/^https:\/\//i.test(data.settings.postiz_url) ? data.settings.postiz_url : POSTIZ_HOME} target="_blank" rel="noreferrer">{t('growth.social.manageAccounts')}</a>
                 <button type="button" className="btn" onClick={() => void checkConnection()} disabled={checking}>
                   {checking ? t('growth.social.checking') : t('growth.social.refresh')}
                 </button>
@@ -475,7 +486,7 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
                 <button type="button" className="grow-linkbtn" onClick={() => navigateTo('growth', { tab: 'connections' })}>{t('growth.social.openConnections')}</button>
               </details>
               {isAdmin && (
-                <button type="button" className="grow-disconnect" onClick={() => void disconnectAyrshare()} disabled={busy === 'disconnect'}>
+                <button type="button" className="grow-disconnect" onClick={() => void disconnectPostiz()} disabled={busy === 'disconnect'}>
                   {t('growth.social.disconnect')}
                 </button>
               )}
@@ -486,7 +497,7 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
             <div className="grow-connect-main">
               <div className="grow-provider-row">
                 <span className="grow-provider-badge">
-                  {t('growth.social.providerLabel')}: <b>{t(provider === 'webhook' ? 'growth.social.providerWebhook' : 'growth.social.providerWorker')}</b>
+                  {t('growth.social.providerLabel')}: <b>{t(provider === 'webhook' ? 'growth.social.providerWebhook' : provider === 'worker' ? 'growth.social.providerWorker' : 'growth.social.providerAyrshare')}</b>
                 </span>
               </div>
               <p className="grow-connect-hint">{t('growth.social.advancedConnected')}</p>
@@ -509,7 +520,7 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
                     <b>{t('growth.social.step1Title')}</b>
                     <p>{t('growth.social.step1Body')}</p>
                   </div>
-                  <a className="btn sm" href={AYRSHARE_HOME} target="_blank" rel="noreferrer">{t('growth.social.step1Btn')}</a>
+                  <a className="btn sm" href={POSTIZ_GUIDE_URL} target="_blank" rel="noreferrer">{t('growth.social.step1Btn')}</a>
                 </div>
                 <div className="grow-onboard-step">
                   <span className="grow-onboard-num">2</span>
@@ -517,7 +528,7 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
                     <b>{t('growth.social.step2Title')}</b>
                     <p>{t('growth.social.step2Body')}</p>
                   </div>
-                  <a className="btn sm" href={AYRSHARE_HOME} target="_blank" rel="noreferrer">{t('growth.social.step2Btn')}</a>
+                  <a className="btn sm" href={POSTIZ_HOME} target="_blank" rel="noreferrer">{t('growth.social.step2Btn')}</a>
                 </div>
                 <div className="grow-onboard-step is-key">
                   <span className="grow-onboard-num">3</span>
@@ -525,7 +536,7 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
                     <b>{t('growth.social.step3Title')}</b>
                     <p>{t('growth.social.step3Body')}</p>
                     {keyForm()}
-                    <a className="grow-link-light" href={AYRSHARE_KEY_URL} target="_blank" rel="noreferrer">{t('growth.social.openKeyPage')}</a>
+                    <a className="grow-link-light" href={POSTIZ_KEY_HELP} target="_blank" rel="noreferrer">{t('growth.social.openKeyPage')}</a>
                   </div>
                 </div>
               </div>
@@ -541,6 +552,7 @@ function SocialTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: ()
                 <li>{t('growth.social.need1')}</li>
                 <li>{t('growth.social.need2')}</li>
                 <li>{t('growth.social.need3')}</li>
+                <li>{t('growth.social.need4')}</li>
               </ul>
               <p>{t('growth.social.secureNote')}</p>
             </aside>

@@ -57,6 +57,8 @@ export interface GrowthSettings {
   social_token_set: boolean;
   social_worker_token_set: boolean;
   ayrshare_key_set: boolean;
+  postiz_key_set: boolean;
+  postiz_url: string;
   ai_api_key_set: boolean;
   ai_model: string;
   ai_base_url: string;
@@ -95,6 +97,8 @@ export async function getGrowthSettings(client: Db, tenantId: string): Promise<G
     social_token_set: Boolean(String(r.social_publish_token ?? '').trim()),
     social_worker_token_set: Boolean(String(r.social_worker_token ?? '').trim()),
     ayrshare_key_set: Boolean(String(r.ayrshare_api_key ?? '').trim()),
+    postiz_key_set: Boolean(String(r.postiz_api_key ?? '').trim()),
+    postiz_url: String(r.postiz_url ?? ''),
     ai_api_key_set: Boolean(String(r.ai_api_key ?? '').trim()),
     ai_model: String(r.ai_model ?? ''),
     ai_base_url: String(r.ai_base_url ?? ''),
@@ -108,6 +112,8 @@ export interface GrowthProviderConfig {
   socialToken: string;
   socialWorkerToken: string;
   ayrshareKey: string;
+  postizKey: string;
+  postizUrl: string;
   aiKey: string;
   aiModel: string;
   aiBaseUrl: string;
@@ -125,6 +131,8 @@ export async function getGrowthProviderConfig(client: Db, tenantId: string): Pro
     socialToken: String(r.social_publish_token ?? '').trim() || env('SOCIAL_PUBLISH_TOKEN'),
     socialWorkerToken: String(r.social_worker_token ?? '').trim() || env('SOCIAL_WORKER_TOKEN'),
     ayrshareKey: String(r.ayrshare_api_key ?? '').trim() || env('AYRSHARE_API_KEY'),
+    postizKey: String(r.postiz_api_key ?? '').trim() || env('POSTIZ_API_KEY'),
+    postizUrl: String(r.postiz_url ?? '').trim() || env('POSTIZ_URL'),
     aiKey: String(r.ai_api_key ?? '').trim(),
     aiModel: String(r.ai_model ?? '').trim() || env('AI_MODEL') || 'gpt-4o-mini',
     aiBaseUrl: String(r.ai_base_url ?? '').trim() || env('AI_BASE_URL') || 'https://api.openai.com/v1',
@@ -245,6 +253,9 @@ export const growthSettingsSchema = z.object({
   clear_social_worker_token: z.boolean().optional(),
   ayrshare_api_key: z.string().trim().max(500).optional().nullable(),
   clear_ayrshare_api_key: z.boolean().optional(),
+  postiz_api_key: z.string().trim().max(500).optional().nullable(),
+  clear_postiz_api_key: z.boolean().optional(),
+  postiz_url: z.string().trim().max(500).optional().nullable(),
   ai_api_key: z.string().trim().max(500).optional().nullable(),
   clear_ai_api_key: z.boolean().optional(),
   ai_model: z.string().trim().max(120).optional(),
@@ -275,6 +286,10 @@ export async function updateGrowthSettings(
   const socialToken = nextSecret(input.social_publish_token, input.clear_social_publish_token, (raw.social_publish_token as string | null) ?? null);
   const socialWorkerToken = nextSecret(input.social_worker_token, input.clear_social_worker_token, (raw.social_worker_token as string | null) ?? null);
   const ayrshareKey = nextSecret(input.ayrshare_api_key, input.clear_ayrshare_api_key, (raw.ayrshare_api_key as string | null) ?? null);
+  const postizKey = nextSecret(input.postiz_api_key, input.clear_postiz_api_key, (raw.postiz_api_key as string | null) ?? null);
+  const postizUrl = input.postiz_url === undefined
+    ? String(raw.postiz_url ?? '')
+    : (input.postiz_url === null || input.postiz_url === '' ? '' : input.postiz_url);
   const aiKey = nextSecret(input.ai_api_key, input.clear_ai_api_key, (raw.ai_api_key as string | null) ?? null);
   const socialUrl = input.social_publish_url === undefined ? ((raw.social_publish_url as string | null) ?? null) : cleanUrl(input.social_publish_url, null);
   const aiModel = input.ai_model === undefined ? String(raw.ai_model ?? '') : input.ai_model;
@@ -305,6 +320,8 @@ export async function updateGrowthSettings(
     social_token_set: Boolean(socialToken),
     social_worker_token_set: Boolean(socialWorkerToken),
     ayrshare_key_set: Boolean(ayrshareKey),
+    postiz_key_set: Boolean(postizKey),
+    postiz_url: postizUrl,
     ai_api_key_set: Boolean(aiKey),
     ai_model: aiModel,
     ai_base_url: aiBaseUrl,
@@ -316,7 +333,8 @@ export async function updateGrowthSettings(
        receptionist_forward_phone = $14, receptionist_sms_reply = $15, payments_enabled = $16, payment_instructions = $17,
        social_auto_publish = $18, receptionist_allowed_origins = $19,
        stripe_secret_key = $20, social_publish_url = $21, social_publish_token = $22, social_worker_token = $23,
-       ai_api_key = $24, ai_model = $25, ai_base_url = $26, ayrshare_api_key = $27, updated_at = $28
+       ai_api_key = $24, ai_model = $25, ai_base_url = $26, ayrshare_api_key = $27,
+       postiz_api_key = $28, postiz_url = $29, updated_at = $30
      where tenant_id = $1`,
     [
       tenantId, next.reviews_enabled ? 1 : 0, next.review_delay_days, next.review_subject_en, next.review_body_en,
@@ -325,7 +343,7 @@ export async function updateGrowthSettings(
       next.receptionist_after_hours, next.receptionist_forward_phone, next.receptionist_sms_reply,
       next.payments_enabled ? 1 : 0, next.payment_instructions, next.social_auto_publish ? 1 : 0,
       next.receptionist_allowed_origins, stripeSecret, socialUrl, socialToken, socialWorkerToken,
-      aiKey, aiModel, aiBaseUrl, ayrshareKey, nowIso(),
+      aiKey, aiModel, aiBaseUrl, ayrshareKey, postizKey, postizUrl || null, nowIso(),
     ],
   );
   await client.query(
@@ -822,6 +840,7 @@ export async function resolveSocialWorkerTenant(token: unknown): Promise<{ tenan
 
 export function socialStatus(cfg: GrowthProviderConfig) {
   return {
+    postiz_configured: Boolean(cfg.postizKey && cfg.postizUrl),
     ayrshare_configured: Boolean(cfg.ayrshareKey),
     webhook_configured: Boolean(cfg.socialUrl),
     worker_configured: Boolean(cfg.socialWorkerToken),
@@ -833,6 +852,7 @@ type SocialPublishResult = { ok: boolean; externalId: string | null; errorText: 
 type PreparedSocialPublish =
   | { kind: 'done'; post: SocialPost }
   | { kind: 'webhook'; post: SocialPost; webhook: string; token: string }
+  | { kind: 'postiz'; post: SocialPost; apiBase: string; apiKey: string }
   | { kind: 'ayrshare'; post: SocialPost; apiKey: string }
   | { kind: 'worker'; post: SocialPost };
 
@@ -912,7 +932,7 @@ async function fetchAyrshareProfile(apiKey: string): Promise<AyrshareProfile> {
 }
 
 export interface SocialConnectionInfo {
-  provider: 'ayrshare' | 'webhook' | 'worker' | 'none';
+  provider: 'postiz' | 'ayrshare' | 'webhook' | 'worker' | 'none';
   connected: boolean;
   verified: boolean;
   accounts: string[];
@@ -927,6 +947,22 @@ export interface SocialConnectionInfo {
 export async function getSocialConnectionFlow(tenantId: string): Promise<SocialConnectionInfo> {
   const cfg = await providerConfigForTenant(tenantId);
   const empty = { accounts: [] as string[], email: null, title: null, post_count: null, post_quota: null };
+  if (cfg.postizKey && cfg.postizUrl) {
+    try {
+      const apiBase = postizApiBase(cfg.postizUrl);
+      const integrations = await fetchPostizIntegrations(apiBase, cfg.postizKey);
+      let title = cfg.postizUrl;
+      try { title = new URL(cfg.postizUrl).hostname; } catch { /* keep raw value */ }
+      return {
+        provider: 'postiz', connected: true, verified: true,
+        accounts: normalizePostizAccounts(integrations), email: null, title,
+        post_count: null, post_quota: null, error: null,
+      };
+    } catch (e) {
+      const msg = e instanceof DomainError ? e.message : 'Could not verify the Postiz connection.';
+      return { provider: 'postiz', connected: true, verified: false, ...empty, error: msg };
+    }
+  }
   if (cfg.ayrshareKey) {
     try {
       const profile = await fetchAyrshareProfile(cfg.ayrshareKey);
@@ -955,6 +991,7 @@ async function prepareSocialPublish(
   if (!row) throw new DomainError('not_found', 404, 'Post not found.');
   if (row.status === 'published') return { kind: 'done', post: mapSocial(row) };
   const cfg = await getGrowthProviderConfig(client, tenantId);
+  if (cfg.postizKey && cfg.postizUrl) return { kind: 'postiz', post: mapSocial(row), apiBase: postizApiBase(cfg.postizUrl), apiKey: cfg.postizKey };
   if (cfg.ayrshareKey) return { kind: 'ayrshare', post: mapSocial(row), apiKey: cfg.ayrshareKey };
   if (cfg.socialUrl) return { kind: 'webhook', post: mapSocial(row), webhook: cfg.socialUrl, token: cfg.socialToken };
   if (cfg.socialWorkerToken) {
@@ -1002,6 +1039,204 @@ async function sendSocialWebhook(webhook: string, token: string, post: SocialPos
     errorText = 'network_error';
   }
   return { ok, externalId, errorText };
+}
+
+const POSTIZ_KEY_REJECTED = 'Postiz did not accept this API key. Open Postiz, then Settings > API and copy the key again.';
+const POSTIZ_CHANNEL: Record<string, SocialChannel> = {
+  facebook: 'facebook',
+  instagram: 'instagram',
+  'instagram-standalone': 'instagram',
+  linkedin: 'linkedin',
+  'linkedin-page': 'linkedin',
+  gmb: 'google_business',
+  x: 'x',
+  tiktok: 'tiktok',
+  youtube: 'youtube',
+};
+
+/** Turn a Postiz web address into its public API base. Blocks internal addresses. */
+function postizApiBase(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new DomainError('social_postiz_url', 422, 'Enter your Postiz web address first.');
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new DomainError('social_postiz_url', 422, 'Enter a valid web address, for example https://postiz.yourdomain.com.');
+  }
+  if (url.protocol !== 'https:') {
+    throw new DomainError('social_postiz_url', 422, 'Use an https:// address for your Postiz server.');
+  }
+  const host = url.hostname.toLowerCase();
+  if (
+    host === 'localhost' || host === '::1' || host.endsWith('.local') ||
+    /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  ) {
+    throw new DomainError('social_postiz_url', 422, 'Use a public https:// address for your Postiz server.');
+  }
+  const path = url.pathname.replace(/\/+$/, '');
+  if (path.endsWith('/public/v1')) return `${url.origin}${path}`;
+  if (host === 'api.postiz.com') return `${url.origin}/public/v1`;
+  return `${url.origin}/api/public/v1`;
+}
+
+interface PostizIntegration {
+  id: string;
+  name: string;
+  identifier: string;
+  profile: string;
+  disabled: boolean;
+}
+
+function normalizePostizAccounts(list: PostizIntegration[]): string[] {
+  const out: string[] = [];
+  for (const item of list) {
+    if (item.disabled) continue;
+    const mapped = POSTIZ_CHANNEL[item.identifier];
+    if (mapped && !out.includes(mapped)) out.push(mapped);
+  }
+  return out;
+}
+
+async function fetchPostizIntegrations(apiBase: string, apiKey: string): Promise<PostizIntegration[]> {
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase}/integrations`, {
+      headers: { Authorization: apiKey, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    throw new DomainError('social_connection_failed', 502, 'Could not reach your Postiz server. Check the server address and try again.');
+  }
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) throw new DomainError('social_key_rejected', 422, POSTIZ_KEY_REJECTED);
+    if (res.status === 404) throw new DomainError('social_connection_failed', 502, 'Could not find the Postiz API at this address. Use the full API address, for example https://postiz.example.com/api/public/v1.');
+    throw new DomainError('social_connection_failed', 502, `Your Postiz server returned an error (${res.status}). Try again.`);
+  }
+  const data = await res.json().catch(() => null) as unknown;
+  const rows = Array.isArray(data)
+    ? data
+    : (data && typeof data === 'object' && Array.isArray((data as Record<string, unknown>).integrations)
+      ? (data as Record<string, unknown>).integrations as unknown[]
+      : []);
+  const out: PostizIntegration[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const r = row as Record<string, unknown>;
+    const id = String(r.id ?? '').trim();
+    const identifier = String(r.identifier ?? r.providerIdentifier ?? '').trim();
+    if (!id || !identifier) continue;
+    out.push({
+      id,
+      name: String(r.name ?? identifier),
+      identifier,
+      profile: String(r.profile ?? ''),
+      disabled: Boolean(r.disabled),
+    });
+  }
+  return out;
+}
+
+function postizSettings(identifier: string, post: SocialPost): Record<string, unknown> {
+  const settings: Record<string, unknown> = { __type: identifier };
+  if (identifier === 'instagram' || identifier === 'instagram-standalone') settings.post_type = 'post';
+  if (identifier === 'x') settings.who_can_reply_post = 'everyone';
+  if (identifier === 'linkedin' || identifier === 'linkedin-page') settings.post_as_images_carousel = false;
+  if (identifier === 'gmb') {
+    settings.topicType = 'STANDARD';
+    if (post.link_url) {
+      settings.callToActionType = 'LEARN_MORE';
+      settings.callToActionUrl = post.link_url;
+    }
+  }
+  if (identifier === 'youtube') {
+    const title = (post.body.split('\n')[0] || 'Aqtively post').replace(/\s+/g, ' ').trim().slice(0, 95);
+    settings.title = title.length >= 2 ? title : 'Aqtively post';
+    settings.type = 'public';
+    settings.selfDeclaredMadeForKids = 'no';
+  }
+  if (identifier === 'tiktok') {
+    settings.privacy_level = 'PUBLIC_TO_EVERYONE';
+    settings.duet = false;
+    settings.stitch = false;
+    settings.comment = true;
+    settings.autoAddMusic = 'no';
+    settings.brand_content_toggle = false;
+    settings.brand_organic_toggle = false;
+    settings.content_posting_method = 'DIRECT_POST';
+  }
+  return settings;
+}
+
+/** Publish one post through a self-hosted Postiz server. Runs outside a database transaction. */
+async function sendPostizPost(apiBase: string, apiKey: string, post: SocialPost): Promise<SocialPublishResult> {
+  const headers = { Authorization: apiKey, Accept: 'application/json', 'Content-Type': 'application/json' };
+  let integrations: PostizIntegration[];
+  try {
+    integrations = await fetchPostizIntegrations(apiBase, apiKey);
+  } catch (e) {
+    return { ok: false, externalId: null, errorText: e instanceof DomainError ? e.message : 'Could not load Postiz channels.' };
+  }
+  const integration = integrations.find((i) => !i.disabled && POSTIZ_CHANNEL[i.identifier] === post.channel);
+  if (!integration) {
+    return { ok: false, externalId: null, errorText: `No ${post.channel} account is linked in Postiz. Open Postiz, add the channel, and try again.` };
+  }
+
+  let image: { id: string; path: string }[] = [];
+  if (post.media_url) {
+    let uploadRes: Response;
+    try {
+      uploadRes = await fetch(`${apiBase}/upload-from-url`, {
+        method: 'POST', headers, body: JSON.stringify({ url: post.media_url }), signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      return { ok: false, externalId: null, errorText: 'Could not send the media link to Postiz.' };
+    }
+    const media = (await uploadRes.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!uploadRes.ok || !media.id || !media.path) {
+      const msg = typeof media.message === 'string' && media.message ? media.message : `http_${uploadRes.status}`;
+      return { ok: false, externalId: null, errorText: `Postiz could not load the media: ${msg}`.slice(0, 300) };
+    }
+    image = [{ id: String(media.id), path: String(media.path) }];
+  }
+
+  const text = post.link_url && !post.body.includes(post.link_url) ? `${post.body}\n\n${post.link_url}` : post.body;
+  const payload = {
+    type: 'now',
+    date: post.scheduled_at ?? nowIso(),
+    shortLink: false,
+    tags: [],
+    posts: [{
+      integration: { id: integration.id },
+      value: [{ content: text, image }],
+      settings: postizSettings(integration.identifier, post),
+    }],
+  };
+
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase}/posts`, {
+      method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(30_000),
+    });
+  } catch {
+    return { ok: false, externalId: null, errorText: 'network_error' };
+  }
+  const data = await res.json().catch(() => null) as unknown;
+  if (!res.ok) {
+    let message = `http_${res.status}`;
+    if (data && typeof data === 'object') {
+      const d = data as Record<string, unknown>;
+      if (typeof d.message === 'string' && d.message) message = d.message;
+      else if (Array.isArray(d.message) && d.message.length > 0) message = String(d.message[0]);
+      else if (typeof d.error === 'string' && d.error) message = d.error;
+    }
+    return { ok: false, externalId: null, errorText: message.slice(0, 300) };
+  }
+  const first = Array.isArray(data) ? data[0] : data;
+  const row = first && typeof first === 'object' ? (first as Record<string, unknown>) : null;
+  const externalId = row ? (row.postId ?? row.id ?? null) : null;
+  return { ok: true, externalId: externalId == null ? null : String(externalId), errorText: '' };
 }
 
 /** Publish one post through Ayrshare. Runs outside a database transaction. */
@@ -1066,14 +1301,18 @@ async function finishSocialPublish(client: Db, tenantId: string, id: string, res
 export async function publishSocialPostFlow(tenantId: string, id: string): Promise<SocialPost> {
   const prepared = await withTenant(tenantId, (c) => prepareSocialPublish(c, tenantId, id));
   if (prepared.kind === 'done' || prepared.kind === 'worker') return prepared.post;
-  const result = prepared.kind === 'ayrshare'
-    ? await sendAyrsharePost(prepared.apiKey, prepared.post)
-    : await sendSocialWebhook(prepared.webhook, prepared.token, prepared.post);
+  const result = prepared.kind === 'postiz'
+    ? await sendPostizPost(prepared.apiBase, prepared.apiKey, prepared.post)
+    : prepared.kind === 'ayrshare'
+      ? await sendAyrsharePost(prepared.apiKey, prepared.post)
+      : await sendSocialWebhook(prepared.webhook, prepared.token, prepared.post);
   const out = await withTenant(tenantId, (c) => finishSocialPublish(c, tenantId, id, result));
   if (out.error !== null) {
-    const message = prepared.kind === 'ayrshare'
-      ? `Ayrshare could not publish this post: ${out.error}. Open Ayrshare to check your linked account and permissions.`
-      : `The social webhook failed (${out.error}). Check your social webhook settings in Connections.`;
+    const message = prepared.kind === 'postiz'
+      ? `Postiz could not publish this post: ${out.error}. Check your linked account in Postiz.`
+      : prepared.kind === 'ayrshare'
+        ? `Ayrshare could not publish this post: ${out.error}. Open Ayrshare to check your linked account and permissions.`
+        : `The social webhook failed (${out.error}). Check your social webhook settings in Connections.`;
     throw new DomainError('social_publish_failed', 502, message);
   }
   return out.post;
@@ -1082,7 +1321,7 @@ export async function publishSocialPostFlow(tenantId: string, id: string): Promi
 /** Timer hook: publish due posts when Ayrshare or a webhook is configured. Worker tokens use the claim routes instead. */
 export async function processDueSocialPosts(tenantId: string): Promise<number> {
   const cfg = await providerConfigForTenant(tenantId);
-  if (!cfg.socialUrl && !cfg.ayrshareKey) return 0;
+  if (!cfg.socialUrl && !cfg.ayrshareKey && !(cfg.postizKey && cfg.postizUrl)) return 0;
   const due = await withTenant(tenantId, (c) =>
     c.query(
       "select id from social_posts where tenant_id = $1 and status = 'scheduled' and scheduled_at is not null and scheduled_at <= $2 order by scheduled_at asc limit 10",
@@ -2793,6 +3032,7 @@ export async function getGrowthOverview(client: Db, tenantId: string) {
     leads: leadsRes.rows as { id: string; first_name: string; last_name: string; email: string | null; status: string }[],
     status: {
       stripe_configured: Boolean(cfg.stripeKey),
+      social_postiz_configured: socialStatus(cfg).postiz_configured,
       social_ayrshare_configured: socialStatus(cfg).ayrshare_configured,
       social_webhook_configured: socialStatus(cfg).webhook_configured,
       social_worker_configured: socialStatus(cfg).worker_configured,

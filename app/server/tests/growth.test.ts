@@ -674,3 +674,117 @@ describe('Simple social connection with Ayrshare', () => {
     } finally { fetchMock.mockRestore(); }
   });
 });
+
+describe('Free social connection with Postiz', () => {
+  it('saves the Postiz address and key without exposing the key and lists linked channels', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      expect(String(input)).toBe('https://postiz.agency.test/api/public/v1/integrations');
+      const headers = init?.headers as Record<string, string>;
+      expect(headers.Authorization).toBe('pz_test_key');
+      return new Response(JSON.stringify([
+        { id: 'fb_1', name: 'Agency Page', identifier: 'facebook', disabled: false },
+        { id: 'ig_1', name: 'Agency IG', identifier: 'instagram', disabled: false },
+        { id: 'gmb_1', name: 'Google Profile', identifier: 'gmb', disabled: false },
+        { id: 'x_1', name: 'Agency X', identifier: 'x', disabled: false },
+        { id: 'old_1', name: 'Old Page', identifier: 'linkedin', disabled: true },
+      ]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    try {
+      const saved = await app.inject({
+        method: 'PATCH', url: '/api/growth/settings', headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf },
+        payload: { postiz_url: 'https://postiz.agency.test', postiz_api_key: 'pz_test_key' },
+      });
+      expect(saved.statusCode, JSON.stringify(saved.json())).toBe(200);
+      expect(saved.body).not.toContain('pz_test_key');
+      expect(saved.json().settings.postiz_key_set).toBe(true);
+      expect(saved.json().settings.postiz_url).toBe('https://postiz.agency.test');
+
+      const overview = await app.inject({ method: 'GET', url: '/api/growth/overview', headers: { cookie: ownerCookie } });
+      expect(overview.json().status.social_postiz_configured).toBe(true);
+
+      const conn = await app.inject({ method: 'GET', url: '/api/growth/social/connection', headers: { cookie: ownerCookie } });
+      expect(conn.statusCode, JSON.stringify(conn.json())).toBe(200);
+      expect(conn.json()).toMatchObject({
+        provider: 'postiz', connected: true, verified: true,
+        title: 'postiz.agency.test', post_count: null, post_quota: null, error: null,
+      });
+      expect(conn.json().accounts).toEqual(['facebook', 'instagram', 'google_business', 'x']);
+      expect(conn.body).not.toContain('pz_test_key');
+    } finally { fetchMock.mockRestore(); }
+  });
+
+  it('publishes a post through Postiz with media upload and stores the external post id', async () => {
+    await setGrowthSettings({ postiz_url: 'https://postiz.agency.test', postiz_api_key: 'pz_publish_key' });
+    const calls: { url: string; headers: Record<string, string>; body: Record<string, unknown> | null }[] = [];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+      calls.push({ url, headers, body });
+      if (url.endsWith('/integrations')) {
+        return new Response(JSON.stringify([
+          { id: 'fb_int', identifier: 'facebook', disabled: false },
+          { id: 'ig_int', identifier: 'instagram', disabled: false },
+        ]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.endsWith('/upload-from-url')) {
+        return new Response(JSON.stringify({ id: 'media_1', path: 'https://uploads.postiz.test/img.jpg' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.endsWith('/posts')) {
+        return new Response(JSON.stringify([{ postId: 'pz_post_1', integration: 'ig_int' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST', url: '/api/growth/social/posts', headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf },
+        payload: {
+          channel: 'instagram', body: 'Hello from the agency',
+          link_url: 'https://agency.example/quote', media_url: 'https://cdn.example/img.jpg', publish_now: true,
+        },
+      });
+      expect(res.statusCode, JSON.stringify(res.json())).toBe(201);
+      expect(res.json().post.status).toBe('published');
+      expect(res.json().post.external_id).toBe('pz_post_1');
+      expect(calls).toHaveLength(3);
+      expect(calls[0].url).toBe('https://postiz.agency.test/api/public/v1/integrations');
+      expect(calls[1].url).toBe('https://postiz.agency.test/api/public/v1/upload-from-url');
+      expect(calls[1].body).toEqual({ url: 'https://cdn.example/img.jpg' });
+      expect(calls[2].url).toBe('https://postiz.agency.test/api/public/v1/posts');
+      expect(calls[2].headers.Authorization).toBe('pz_publish_key');
+      expect(calls[2].body).toMatchObject({
+        type: 'now',
+        posts: [{
+          integration: { id: 'ig_int' },
+          value: [{ content: 'Hello from the agency\n\nhttps://agency.example/quote', image: [{ id: 'media_1', path: 'https://uploads.postiz.test/img.jpg' }] }],
+          settings: { __type: 'instagram', post_type: 'post' },
+        }],
+      });
+    } finally { fetchMock.mockRestore(); }
+  });
+
+  it('shows a clear error when Postiz rejects the key and lets the owner disconnect', async () => {
+    await setGrowthSettings({ postiz_url: 'https://postiz.agency.test', postiz_api_key: 'pz_bad_key' });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } }),
+    );
+    try {
+      const conn = await app.inject({ method: 'GET', url: '/api/growth/social/connection', headers: { cookie: ownerCookie } });
+      expect(conn.statusCode).toBe(200);
+      expect(conn.json().provider).toBe('postiz');
+      expect(conn.json().verified).toBe(false);
+      expect(String(conn.json().error)).toContain('did not accept this API key');
+      expect(conn.body).not.toContain('pz_bad_key');
+
+      const cleared = await app.inject({
+        method: 'PATCH', url: '/api/growth/settings', headers: { cookie: ownerCookie, 'x-csrf-token': ownerCsrf },
+        payload: { clear_postiz_api_key: true, postiz_url: '' },
+      });
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json().settings.postiz_key_set).toBe(false);
+      expect(cleared.json().settings.postiz_url).toBe('');
+      const overview = await app.inject({ method: 'GET', url: '/api/growth/overview', headers: { cookie: ownerCookie } });
+      expect(overview.json().status.social_postiz_configured).toBe(false);
+    } finally { fetchMock.mockRestore(); }
+  });
+});

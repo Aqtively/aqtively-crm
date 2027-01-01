@@ -2374,6 +2374,8 @@ export interface GrowthSettings {
   social_token_set: boolean;
   social_worker_token_set: boolean;
   ayrshare_key_set: boolean;
+  postiz_key_set: boolean;
+  postiz_url: string;
   ai_api_key_set: boolean;
   ai_model: string;
   ai_base_url: string;
@@ -2386,6 +2388,8 @@ export interface GrowthSettings {
   clear_social_worker_token?: boolean;
   ayrshare_api_key?: string;
   clear_ayrshare_api_key?: boolean;
+  postiz_api_key?: string;
+  clear_postiz_api_key?: boolean;
   ai_api_key?: string;
   clear_ai_api_key?: boolean;
 }
@@ -2409,7 +2413,7 @@ export interface ReviewRequest {
 }
 
 export interface SocialConnectionInfo {
-  provider: 'ayrshare' | 'webhook' | 'worker' | 'none';
+  provider: 'postiz' | 'ayrshare' | 'webhook' | 'worker' | 'none';
   connected: boolean;
   verified: boolean;
   accounts: string[];
@@ -2651,6 +2655,7 @@ export interface GrowthOverview {
   leads: { id: string; first_name: string; last_name: string; email: string | null; status: string }[];
   status: {
     stripe_configured: boolean;
+    social_postiz_configured: boolean;
     social_ayrshare_configured: boolean;
     social_webhook_configured: boolean;
     social_worker_configured: boolean;
