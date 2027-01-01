@@ -3,42 +3,36 @@ import type { Db } from './db.js';
 import { DomainError } from './errors.js';
 import { normalizePhone } from './normalize.js';
 import { callWindowForState } from './callWindow.js';
+import {
+  activePhoneProvider,
+  bridgeTokenSecret,
+  telnyxErrorMessage,
+  type ActivePhoneProvider,
+} from './telephony.js';
 
 /**
- * Phase 16: click-to-call from the CRM through Twilio.
+ * Phase 16: click-to-call from the CRM through Telnyx or Twilio.
  *
- * The CRM asks Twilio to call the signed-in user's iPhone first. When the user
- * answers, Twilio fetches our TwiML bridge URL, which tells Twilio to dial the
- * lead and connect the two legs. The lead sees the Twilio number as caller ID.
- * If Twilio machine detection says the iPhone answered by voicemail, the bridge
- * hangs up instead of dialing the lead.
+ * The CRM asks the phone provider to call the signed-in user's iPhone first. When
+ * the user answers, the provider fetches our bridge XML URL, which tells it to
+ * dial the lead and connect the two legs. The lead sees our phone number as
+ * caller ID. If machine detection says the iPhone answered by voicemail, the
+ * bridge hangs up instead of dialing the lead.
  *
- *   TWILIO_ACCOUNT_SID     Twilio account SID (AC...)
- *   TWILIO_AUTH_TOKEN      Twilio auth token (also signs the short-lived bridge token)
- *   TWILIO_PHONE_NUMBER    voice-capable Twilio number in E.164 (+1...)
- *   PUBLIC_BASE_URL        public app URL for the TwiML callback (defaults to RENDER_EXTERNAL_URL)
+ * Telnyx (used first when all four are set):
+ *   TELNYX_API_KEY          Telnyx API key (also signs the short-lived bridge token)
+ *   TELNYX_ACCOUNT_SID      Telnyx account UUID
+ *   TELNYX_TEXML_APP_ID     TeXML application ID (the "ApplicationSid" field)
+ *   TELNYX_PHONE_NUMBER     voice-capable Telnyx number in E.164 (+1...)
+ * Twilio (used when Telnyx is not complete):
+ *   TWILIO_ACCOUNT_SID      Twilio account SID (AC...)
+ *   TWILIO_AUTH_TOKEN       Twilio auth token (also signs the short-lived bridge token)
+ *   TWILIO_PHONE_NUMBER     voice-capable Twilio number in E.164 (+1...)
+ * PUBLIC_BASE_URL          public app URL for the bridge callback (defaults to RENDER_EXTERNAL_URL)
  */
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BRIDGE_TTL_MS = 10 * 60 * 1000;
-
-const env = (name: string) => (process.env[name] ?? '').trim();
-
-export interface TwilioConfig {
-  sid: string;
-  token: string;
-  from: string;
-  base: string;
-  configured: boolean;
-}
-
-export function twilioConfig(): TwilioConfig {
-  const sid = env('TWILIO_ACCOUNT_SID');
-  const token = env('TWILIO_AUTH_TOKEN');
-  const from = normalizePhone(env('TWILIO_PHONE_NUMBER')) ?? '';
-  const base = (env('PUBLIC_BASE_URL') || env('RENDER_EXTERNAL_URL') || 'https://crm.aqtively.com').replace(/\/+$/, '');
-  return { sid, token, from, base, configured: Boolean(sid && token && from) };
-}
 
 export interface DialSettings {
   configured: boolean;
@@ -48,11 +42,11 @@ export interface DialSettings {
 
 export async function getDialSettings(client: Db, tenantId: string, userId: string): Promise<DialSettings> {
   const res = await client.query('select dial_phone from users where id = $1 and tenant_id = $2 limit 1', [userId, tenantId]);
-  const cfg = twilioConfig();
+  const provider = activePhoneProvider();
   return {
-    configured: cfg.configured,
+    configured: provider.name !== null,
     phone: (res.rows[0]?.dial_phone as string | null) ?? null,
-    caller_id: cfg.configured ? cfg.from : null,
+    caller_id: provider.name ? provider.from : null,
   };
 }
 
@@ -88,14 +82,14 @@ export async function setDialPhone(
       ip ?? null,
     ],
   );
-  const cfg = twilioConfig();
-  return { configured: cfg.configured, phone, caller_id: cfg.configured ? cfg.from : null };
+  const provider = activePhoneProvider();
+  return { configured: provider.name !== null, phone, caller_id: provider.name ? provider.from : null };
 }
 
 interface BridgePayload {
   /** Lead phone in E.164. */
   p: string;
-  /** Twilio caller ID in E.164. */
+  /** Caller ID in E.164. */
   c: string;
   /** Expiry in epoch milliseconds. */
   e: number;
@@ -133,20 +127,21 @@ function xmlEscape(s: string): string {
 }
 
 /**
- * TwiML for the voice bridge. Twilio calls this URL when the agent answers the
- * iPhone leg. Invalid or expired token -> reject. Voicemail answer -> hang up.
+ * TeXML/TwiML for the voice bridge. The provider calls this URL when the agent
+ * answers the iPhone leg. Invalid or expired token -> reject. Voicemail or fax
+ * answer -> hang up. Twilio sends AnsweredBy on this URL; Telnyx sends it to the
+ * StatusCallback URL, which uses this same route.
  */
 export function bridgeTwiml(
   token: string | undefined,
   answeredBy?: string | null,
 ): { status: number; xml: string } {
-  const cfg = twilioConfig();
-  const data = verifyBridgeToken(token, cfg.token);
+  const data = verifyBridgeToken(token, bridgeTokenSecret());
   if (!data) {
     return { status: 403, xml: '<?xml version="1.0" encoding="UTF-8"?><Response><Reject/></Response>' };
   }
   const by = (answeredBy ?? '').toLowerCase();
-  if (by.includes('machine')) {
+  if (by.includes('machine') || by === 'fax') {
     return { status: 200, xml: '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>' };
   }
   return {
@@ -164,7 +159,102 @@ export interface BridgeCallResult {
   call_sid: string;
 }
 
-/** Ring the user's iPhone through Twilio; the bridge dials the lead when they answer. */
+async function startTwilioBridgeCall(
+  provider: Extract<ActivePhoneProvider, { name: 'twilio' }>,
+  agentPhone: string,
+  bridgeUrl: string,
+): Promise<{ status: string; callSid: string }> {
+  const params = new URLSearchParams();
+  params.set('To', agentPhone);
+  params.set('From', provider.from);
+  params.set('Url', bridgeUrl);
+  params.set('Timeout', '30');
+  // Ask Twilio to detect voicemail before the bridge URL runs; the bridge hangs up on machine.
+  params.set('MachineDetection', 'Enable');
+
+  let res: Response;
+  try {
+    res = await fetch(
+      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(provider.sid)}/Calls.json`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${Buffer.from(`${provider.sid}:${provider.token}`).toString('base64')}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params.toString(),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+  } catch {
+    throw new DomainError('twilio_error', 502, 'Could not reach the call service.');
+  }
+  let data: any = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok || !data || typeof data.sid !== 'string') {
+    const msg = typeof data?.message === 'string' ? data.message.slice(0, 200) : `Call service error (${res.status}).`;
+    throw new DomainError('twilio_error', 502, msg);
+  }
+  return { status: typeof data.status === 'string' ? data.status : 'queued', callSid: data.sid };
+}
+
+async function startTelnyxBridgeCall(
+  provider: Extract<ActivePhoneProvider, { name: 'telnyx' }>,
+  agentPhone: string,
+  bridgeUrl: string,
+): Promise<{ status: string; callSid: string }> {
+  // Telnyx TeXML takes the same bridge URL for instructions and for the status
+  // callback. With synchronous machine detection, Telnyx sends AnsweredBy to the
+  // StatusCallback and uses the XML in that response as the call instructions.
+  const payload = {
+    From: provider.from,
+    To: agentPhone,
+    ApplicationSid: provider.appId,
+    Url: bridgeUrl,
+    UrlMethod: 'GET',
+    StatusCallback: bridgeUrl,
+    StatusCallbackMethod: 'GET',
+    Timeout: 30,
+    MachineDetection: 'Enable',
+    DetectionMode: 'Premium',
+    AsyncAmd: false,
+  };
+
+  let res: Response;
+  try {
+    res = await fetch(
+      `https://api.telnyx.com/v2/texml/Accounts/${encodeURIComponent(provider.accountSid)}/Calls`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${provider.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+  } catch {
+    throw new DomainError('telnyx_error', 502, 'Could not reach the call service.');
+  }
+  let data: any = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok || !data) {
+    throw new DomainError('telnyx_error', 502, telnyxErrorMessage(data, `Call service error (${res.status}).`));
+  }
+  const callSid = String(data.sid ?? data.call_sid ?? data.data?.call_control_id ?? data.data?.sid ?? '');
+  return { status: typeof data.status === 'string' ? data.status : 'queued', callSid };
+}
+
+/** Ring the user's iPhone through the phone provider; the bridge dials the lead when they answer. */
 export async function startBridgeCall(
   client: Db,
   tenantId: string,
@@ -193,46 +283,18 @@ export async function startBridgeCall(
   const agentPhone = (userRes.rows[0]?.dial_phone as string | null) ?? null;
   if (!agentPhone) throw new DomainError('iphone_missing', 409, 'Add your iPhone number in Settings.');
 
-  const cfg = twilioConfig();
-  if (!cfg.configured) throw new DomainError('twilio_not_configured', 503, 'CRM calling is not set up.');
+  const provider = activePhoneProvider();
+  if (provider.name === null) {
+    throw new DomainError('calling_not_configured', 503, 'CRM calling is not set up.');
+  }
 
-  const token = signBridgeToken({ p: leadPhone, c: cfg.from, e: Date.now() + BRIDGE_TTL_MS }, cfg.token);
-  const bridgeUrl = `${cfg.base}/api/voice/bridge/twiml?token=${encodeURIComponent(token)}`;
-  const params = new URLSearchParams();
-  params.set('To', agentPhone);
-  params.set('From', cfg.from);
-  params.set('Url', bridgeUrl);
-  params.set('Timeout', '30');
-  // Ask Twilio to detect voicemail before the bridge URL runs; the bridge hangs up on machine.
-  params.set('MachineDetection', 'Enable');
+  const secret = provider.name === 'telnyx' ? provider.apiKey : provider.token;
+  const token = signBridgeToken({ p: leadPhone, c: provider.from, e: Date.now() + BRIDGE_TTL_MS }, secret);
+  const bridgeUrl = `${provider.base}/api/voice/bridge/twiml?token=${encodeURIComponent(token)}`;
 
-  let res: Response;
-  try {
-    res = await fetch(
-      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(cfg.sid)}/Calls.json`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${Buffer.from(`${cfg.sid}:${cfg.token}`).toString('base64')}`,
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: params.toString(),
-        signal: AbortSignal.timeout(15000),
-      },
-    );
-  } catch {
-    throw new DomainError('twilio_error', 502, 'Could not reach the call service.');
-  }
-  let data: any = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
-  }
-  if (!res.ok || !data || typeof data.sid !== 'string') {
-    const msg = typeof data?.message === 'string' ? data.message.slice(0, 200) : `Call service error (${res.status}).`;
-    throw new DomainError('twilio_error', 502, msg);
-  }
+  const result = provider.name === 'telnyx'
+    ? await startTelnyxBridgeCall(provider, agentPhone, bridgeUrl)
+    : await startTwilioBridgeCall(provider, agentPhone, bridgeUrl);
 
   const leadName = `${lead.first_name} ${lead.last_name}`.trim();
   await client.query(
@@ -242,9 +304,14 @@ export async function startBridgeCall(
       tenantId,
       userId,
       leadId,
-      JSON.stringify({ call_sid: data.sid, lead: leadName, agent_phone_last4: agentPhone.slice(-4) }),
+      JSON.stringify({
+        provider: provider.name,
+        call_sid: result.callSid,
+        lead: leadName,
+        agent_phone_last4: agentPhone.slice(-4),
+      }),
       ip ?? null,
     ],
   );
-  return { ok: true, lead_name: leadName, status: typeof data.status === 'string' ? data.status : 'queued', call_sid: data.sid };
+  return { ok: true, lead_name: leadName, status: result.status, call_sid: result.callSid };
 }

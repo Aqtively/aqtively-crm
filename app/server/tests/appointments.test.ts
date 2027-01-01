@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app.js';
 import { client, db, closeDb } from '../src/db.js';
@@ -89,10 +89,24 @@ beforeEach(async () => {
   delete process.env.TWILIO_ACCOUNT_SID;
   delete process.env.TWILIO_AUTH_TOKEN;
   delete process.env.TWILIO_PHONE_NUMBER;
+  delete process.env.TELNYX_API_KEY;
+  delete process.env.TELNYX_ACCOUNT_SID;
+  delete process.env.TELNYX_TEXML_APP_ID;
+  delete process.env.TELNYX_PHONE_NUMBER;
+  delete process.env.TELNYX_MESSAGING_PROFILE_ID;
   await resetDb();
   cookie = await login();
   await addMailbox();
   await setAlertPhone();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  delete process.env.TELNYX_API_KEY;
+  delete process.env.TELNYX_ACCOUNT_SID;
+  delete process.env.TELNYX_TEXML_APP_ID;
+  delete process.env.TELNYX_PHONE_NUMBER;
+  delete process.env.TELNYX_MESSAGING_PROFILE_ID;
 });
 
 describe('appointment alerts', () => {
@@ -121,6 +135,44 @@ describe('appointment alerts', () => {
     const ack = await app.inject({ method: 'POST', url: `/api/appointments/alerts/${data.popups[0].id}/ack`, headers: { cookie } });
     expect(ack.statusCode).toBe(200);
     expect((await getAlerts()).popups).toHaveLength(0);
+  });
+
+  it('sends the appointment text reminder through Telnyx when Telnyx is set', async () => {
+    process.env.TELNYX_API_KEY = 'KEY_telnyx_test';
+    process.env.TELNYX_ACCOUNT_SID = 'f5586561-8ff0-4291-a51b-c7dfe4139ff9';
+    process.env.TELNYX_TEXML_APP_ID = '1293384261075731499';
+    process.env.TELNYX_PHONE_NUMBER = '+18135550100';
+    process.env.TELNYX_MESSAGING_PROFILE_ID = 'msg_profile_1';
+
+    const calls: { url: string; init: RequestInit }[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: any, init: any) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ data: { id: 'tx_msg_1' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }));
+
+    const leadId = await createLead('Elena');
+    const startsAt = new Date(Date.now() + 30 * 60_000).toISOString();
+    expect((await createEvent(leadId, startsAt)).statusCode).toBe(201);
+
+    const data = await getAlerts();
+    const sms = data.recent.find((a) => a.channel === 'sms');
+    expect(sms).toMatchObject({ kind: 'reminder1h', status: 'sent', error: null });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('https://api.telnyx.com/v2/messages');
+    expect(calls[0].init.method).toBe('POST');
+    const headers = calls[0].init.headers as Record<string, string>;
+    expect(headers.Authorization).toBe('Bearer KEY_telnyx_test');
+    const body = JSON.parse(String(calls[0].init.body));
+    expect(body).toMatchObject({
+      from: '+18135550100',
+      to: '+18135550199',
+      messaging_profile_id: 'msg_profile_1',
+    });
+    expect(body.text).toContain('Coverage review');
   });
 
   it('schedules day-before and hour-before popups and cancels them when the event is deleted', async () => {

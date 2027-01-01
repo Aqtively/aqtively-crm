@@ -1,5 +1,5 @@
 // Click-to-dial links and providers. The agent picks where calls open:
-// Google Voice (link opens Voice), My iPhone (CRM starts a Twilio bridge call
+// Google Voice (link opens Voice), My iPhone (CRM starts a Telnyx or Twilio bridge call
 // to the agent's iPhone, then connects the lead), or Phone app (tel: link).
 export type DialProvider = 'google_voice' | 'my_iphone' | 'tel';
 

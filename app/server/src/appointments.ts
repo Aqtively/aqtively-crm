@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Db } from './db.js';
-import { twilioConfig } from './bridgeDial.js';
+import { sendProviderSms } from './telephony.js';
 
 /**
  * Appointment alerts and missed appointments.
@@ -12,8 +12,8 @@ import { twilioConfig } from './bridgeDial.js';
  * - popup + text reminder 1 hour before (or at once when booked inside an hour)
  *
  * Popups wait in appointment_alerts until the agent clicks OK. Email reminders go
- * into the email queue as kind "alert" and need the email worker. Texts use Twilio
- * on the server and the agent phone saved in Settings (Dial settings).
+ * into the email queue as kind "alert" and need the email worker. Texts use Telnyx
+ * or Twilio on the server and the agent phone saved in Settings (Dial settings).
  *
  * A missed appointment is an appointment/schedule event whose end time has passed
  * and whose lead is still in Appointment scheduled and not marked Not interested.
@@ -188,25 +188,12 @@ async function alertRecipient(client: Db, tenantId: string, userId: string | nul
 }
 
 async function sendAlertSms(phone: string, body: string): Promise<void> {
-  const cfg = twilioConfig();
-  if (!cfg.configured) throw new Error('Twilio is not set up on the server');
-  const form = new URLSearchParams({ To: phone, From: cfg.from, Body: body });
-  const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(cfg.sid)}/Messages.json`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${Buffer.from(`${cfg.sid}:${cfg.token}`).toString('base64')}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: form.toString(),
-    signal: AbortSignal.timeout(15000),
-  });
-  const data = (await res.json().catch(() => ({}))) as { message?: string };
-  if (!res.ok) throw new Error(data.message || `Twilio SMS failed with HTTP ${res.status}`);
+  await sendProviderSms(phone, body);
 }
 
 /**
  * Send due email and text alerts. Popups are read by the browser; this only
- * handles email (email queue) and SMS (Twilio). Safe to call often.
+ * handles email (email queue) and SMS (Telnyx or Twilio). Safe to call often.
  */
 export async function processDueAppointmentAlerts(client: Db, tenantId: string, nowIso: string = new Date().toISOString()): Promise<void> {
   const due = await client.query(

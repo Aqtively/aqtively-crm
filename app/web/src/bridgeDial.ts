@@ -46,6 +46,7 @@ export async function startBridgeCall(leadId: string, leadName: string): Promise
       outside_calling_hours: 'dial.iphoneHours',
       dnc_blocked: 'dial.iphoneDnc',
       iphone_missing: 'dial.iphoneMissing',
+      calling_not_configured: 'dial.iphoneSetup',
       twilio_not_configured: 'dial.iphoneSetup',
       no_phone: 'dial.iphoneNoPhone',
     };

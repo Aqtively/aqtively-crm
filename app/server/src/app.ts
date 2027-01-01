@@ -2795,12 +2795,28 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
-  // Public TwiML endpoint that Twilio fetches when the user answers their iPhone.
-  // No login: protected by the short-lived signed token in the URL.
+  // Public bridge XML endpoint that Telnyx or Twilio fetches when the user answers
+  // their iPhone. No login: protected by the short-lived signed token in the URL.
+  // Twilio sends AnsweredBy on this request; Telnyx sends it to the same URL as a
+  // GET StatusCallback. A POST form/JSON body is accepted too.
   app.get('/api/voice/bridge/twiml', async (req, reply) => {
     const q = req.query as Record<string, string | undefined>;
     const answeredBy = q.AnsweredBy ?? q.answeredBy ?? null;
     const { status, xml } = bridgeTwiml(q.token, answeredBy);
+    return reply.code(status).type('text/xml; charset=utf-8').send(xml);
+  });
+
+  app.post('/api/voice/bridge/twiml', async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    let body: Record<string, string | undefined> = {};
+    if (typeof req.body === 'string') {
+      body = Object.fromEntries(new URLSearchParams(req.body));
+    } else if (req.body && typeof req.body === 'object') {
+      body = req.body as Record<string, string | undefined>;
+    }
+    const token = q.token ?? body.token;
+    const answeredBy = body.AnsweredBy ?? body.answeredBy ?? q.AnsweredBy ?? q.answeredBy ?? null;
+    const { status, xml } = bridgeTwiml(token, answeredBy);
     return reply.code(status).type('text/xml; charset=utf-8').send(xml);
   });
 

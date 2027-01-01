@@ -3,7 +3,7 @@ import { api, ApiError, type DialSettings } from '../api';
 import { useI18n } from '../i18nContext';
 import { prettyPhone } from '../dial';
 
-// Settings panel for calling from the CRM with an iPhone (Twilio bridge).
+// Settings panel for calling from the CRM with an iPhone (Telnyx or Twilio bridge).
 export function CallSettings() {
   const { t } = useI18n();
   const [settings, setSettings] = useState<DialSettings | null>(null);

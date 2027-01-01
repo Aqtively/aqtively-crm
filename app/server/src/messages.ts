@@ -7,8 +7,8 @@ import type { MessageCampaignInput, MessageWorkerCompleteInput } from './schemas
  * Phase 8: texts (SMS) and voice drops.
  *
  * The CRM keeps campaigns and the send queue. A small worker on your own machine
- * (app/worker/message_worker.mjs) sends each job through your provider (Twilio by
- * default). Provider keys stay in the worker environment, never in the CRM database.
+ * (app/worker/message_worker.mjs) sends each job through your provider (Telnyx or
+ * Twilio). Provider keys stay in the worker environment, never in the CRM database.
  *
  * Rules:
  * - A text needs a granted SMS consent on the person, a phone number, and no DNC flag.

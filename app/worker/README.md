@@ -1,25 +1,38 @@
 ## Message worker (texts and voice drops)
 
-`message_worker.mjs` sends queued texts (SMS) and voice drops for the CRM with Twilio.
-It uses `fetch` (Node 20 or later). Twilio keys stay on this machine, not in the CRM.
+`message_worker.mjs` sends queued texts (SMS) and voice drops for the CRM with Telnyx or Twilio.
+It uses `fetch` (Node 20 or later). Provider keys stay on this machine, not in the CRM.
+
+Telnyx is used when all four Telnyx variables are set. Otherwise Twilio is used when its three variables are set.
 
 ```bash
 cd app
 export CRM_URL="https://crm.aqtively.com"
 export CRM_MESSAGE_WORKER_TOKEN="same value as MESSAGE_WORKER_TOKEN on the CRM"
-export TWILIO_ACCOUNT_SID="AC..."
-export TWILIO_AUTH_TOKEN="..."
-export TWILIO_FROM_NUMBER="+1813..."
-# Optional voice drop voice (Twilio voice name, language):
+
+# Option A: Telnyx
+export TELNYX_API_KEY="KEY..."
+export TELNYX_ACCOUNT_SID="your Telnyx account UUID"
+export TELNYX_TEXML_APP_ID="your TeXML application ID"
+export TELNYX_PHONE_NUMBER="+1813..."
+export TELNYX_MESSAGING_PROFILE_ID="optional, used for SMS"
+
+# Option B: Twilio (used only when the Telnyx variables are not complete)
+# export TWILIO_ACCOUNT_SID="AC..."
+# export TWILIO_AUTH_TOKEN="..."
+# export TWILIO_FROM_NUMBER="+1813..."
+
+# Optional voice drop voice and language:
 export VOICE_NAME="Polly.Joanna"
 export VOICE_LANG="en-US"
 node worker/message_worker.mjs
 ```
 
 - The worker claims one job at a time, sends it, then reports `ok` or the error. When the queue is empty it waits `MESSAGE_POLL_MS` (default 15000) and asks again.
-- A voice drop calls the lead and reads the text aloud with `<Say>`.
+- A voice drop calls the lead and reads the text aloud with `<Say>` (TeXML on Telnyx, TwiML on Twilio).
 - The CRM checks consent, the DNC flag and the suppression list before it queues a job, and checks consent again when the worker claims the job. Do not send to a lead that has no consent.
-- `TWILIO_FROM_NUMBER` must be an SMS-capable number in your Twilio account for texts, and a voice-capable number for voice drops. A2P 10DLC registration is needed for US SMS in most cases. Check Twilio rules before a large send.
+- The `from` number must be SMS-capable for texts and voice-capable for voice drops. A2P 10DLC registration is needed for US SMS in most cases on both providers. For Spanish on Telnyx, pick a Spanish Polly voice such as `VOICE_NAME="Polly.Lupe"`.
+- Telnyx needs a TeXML application and an account with an outbound voice profile. Create the API key in the Telnyx portal under Auth.
 
 ## Email worker (warm-up and blasts)
 

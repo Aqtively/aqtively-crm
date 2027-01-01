@@ -14,6 +14,10 @@ const PASSWORD = 'TestPass!123';
 const SID = 'ACtest0000000000000000000000000001';
 const TOKEN = 'test-auth-token-secret';
 const FROM = '+15005550006';
+const TELNYX_KEY = 'KEYtest0000000000000000000000000001';
+const TELNYX_ACCOUNT = 'f5586561-8ff0-4291-a51b-c7dfe4139ff9';
+const TELNYX_APP = '1293384261075731499';
+const TELNYX_FROM = '+18135550111';
 
 let app: FastifyInstance;
 let ownerCookie = '';
@@ -21,6 +25,7 @@ let agentCookie = '';
 const uuid = () => crypto.randomUUID();
 const envKeys = [
   'TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_PHONE_NUMBER',
+  'TELNYX_API_KEY', 'TELNYX_ACCOUNT_SID', 'TELNYX_TEXML_APP_ID', 'TELNYX_PHONE_NUMBER',
   'PUBLIC_BASE_URL', 'RENDER_EXTERNAL_URL', 'VOICE_CALLING_HOURS', 'VOICE_TIMEZONE',
 ] as const;
 const savedEnv: Record<string, string | undefined> = {};
@@ -80,6 +85,21 @@ function disableTwilio() {
   delete process.env.TWILIO_PHONE_NUMBER;
 }
 
+function enableTelnyx() {
+  process.env.TELNYX_API_KEY = TELNYX_KEY;
+  process.env.TELNYX_ACCOUNT_SID = TELNYX_ACCOUNT;
+  process.env.TELNYX_TEXML_APP_ID = TELNYX_APP;
+  process.env.TELNYX_PHONE_NUMBER = TELNYX_FROM;
+  process.env.PUBLIC_BASE_URL = 'https://crm.example.test';
+}
+
+function disableTelnyx() {
+  delete process.env.TELNYX_API_KEY;
+  delete process.env.TELNYX_ACCOUNT_SID;
+  delete process.env.TELNYX_TEXML_APP_ID;
+  delete process.env.TELNYX_PHONE_NUMBER;
+}
+
 beforeAll(async () => {
   for (const k of envKeys) savedEnv[k] = process.env[k];
   app = await buildApp();
@@ -101,6 +121,7 @@ beforeEach(async () => {
   process.env.VOICE_TIMEZONE = 'America/New_York';
   delete process.env.RENDER_EXTERNAL_URL;
   disableTwilio();
+  disableTelnyx();
 });
 
 afterEach(() => {
@@ -164,7 +185,7 @@ describe('start a bridge call from the CRM', () => {
     await setPhone('(941) 555-0100');
     const notConfigured = await startCall(leadId);
     expect(notConfigured.statusCode).toBe(503);
-    expect(notConfigured.json().error).toBe('twilio_not_configured');
+    expect(notConfigured.json().error).toBe('calling_not_configured');
 
     enableTwilio();
 
@@ -267,6 +288,113 @@ describe('start a bridge call from the CRM', () => {
     expect(audit.rows.length).toBe(1);
     const auditAfter = typeof audit.rows[0].after === 'string' ? JSON.parse(audit.rows[0].after) : audit.rows[0].after;
     expect(auditAfter).toMatchObject({ call_sid: 'CA1234567890', agent_phone_last4: '0100' });
+  });
+
+  it('rings the user iPhone through Telnyx and returns bridge XML that dials the lead', async () => {
+    const leadId = await createLead({
+      first_name: 'Dana', last_name: 'Four', phone: '+18135550304', city: 'Tampa', state: 'FL',
+    });
+    await setPhone('(941) 555-0100');
+    enableTelnyx();
+
+    const calls: { url: string; init: RequestInit }[] = [];
+    const fetchMock = vi.fn(async (url: any, init: any) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ sid: 'call_tx_123', status: 'queued' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await startCall(leadId);
+    expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
+    expect(res.json()).toEqual({ ok: true, lead_name: 'Dana Four', status: 'queued', call_sid: 'call_tx_123' });
+
+    // Telnyx TeXML call: JSON POST to the account Calls resource with the API key.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(calls[0].url).toBe(`https://api.telnyx.com/v2/texml/Accounts/${TELNYX_ACCOUNT}/Calls`);
+    expect(calls[0].init.method).toBe('POST');
+    const headers = calls[0].init.headers as Record<string, string>;
+    expect(headers.Authorization).toBe(`Bearer ${TELNYX_KEY}`);
+    const body = JSON.parse(String(calls[0].init.body));
+    expect(body).toMatchObject({
+      From: TELNYX_FROM,
+      To: '+19415550100',
+      ApplicationSid: TELNYX_APP,
+      Timeout: 30,
+      MachineDetection: 'Enable',
+      DetectionMode: 'Premium',
+      AsyncAmd: false,
+      UrlMethod: 'GET',
+      StatusCallbackMethod: 'GET',
+    });
+    const bridgeUrl = new URL(body.Url);
+    expect(bridgeUrl.origin + bridgeUrl.pathname).toBe('https://crm.example.test/api/voice/bridge/twiml');
+    expect(body.StatusCallback).toBe(body.Url);
+    const token = bridgeUrl.searchParams.get('token')!;
+
+    // Telnyx sends AnsweredBy to the status callback (same URL). Human dials the lead.
+    const twiml = await app.inject({
+      method: 'GET',
+      url: `/api/voice/bridge/twiml?token=${encodeURIComponent(token)}&AnsweredBy=human`,
+    });
+    expect(twiml.statusCode).toBe(200);
+    expect(twiml.headers['content-type']).toContain('text/xml');
+    expect(twiml.body).toContain(`<Dial callerId="${TELNYX_FROM}"><Number>+18135550304</Number></Dial>`);
+
+    // Voicemail or fax on the iPhone leg hangs up instead of dialing the lead.
+    const machine = await app.inject({
+      method: 'GET',
+      url: `/api/voice/bridge/twiml?token=${encodeURIComponent(token)}&AnsweredBy=machine_start`,
+    });
+    expect(machine.statusCode).toBe(200);
+    expect(machine.body).toContain('<Hangup/>');
+    expect(machine.body).not.toContain('<Number>');
+    const fax = await app.inject({
+      method: 'GET',
+      url: `/api/voice/bridge/twiml?token=${encodeURIComponent(token)}&AnsweredBy=fax`,
+    });
+    expect(fax.body).toContain('<Hangup/>');
+
+    // The bridge token is signed with the Telnyx API key, not the Twilio auth token.
+    expect(verifyBridgeToken(token, TELNYX_KEY)).toMatchObject({ p: '+18135550304', c: TELNYX_FROM });
+    expect(verifyBridgeToken(token, TOKEN)).toBeNull();
+
+    // Telnyx wins when both providers are configured; settings show the Telnyx caller ID.
+    enableTwilio();
+    const settings = await app.inject({ method: 'GET', url: '/api/dial/settings', headers: { cookie: ownerCookie } });
+    expect(settings.json()).toMatchObject({ configured: true, caller_id: TELNYX_FROM });
+
+    // Audit row records the provider and call id, and only the last 4 digits of the agent phone.
+    const audit = await db.query("select after from audit_events where action = 'lead.bridge_call_started' order by rowid desc limit 1");
+    const auditAfter = typeof audit.rows[0].after === 'string' ? JSON.parse(audit.rows[0].after) : audit.rows[0].after;
+    expect(auditAfter).toMatchObject({ provider: 'telnyx', call_sid: 'call_tx_123', agent_phone_last4: '0100' });
+  });
+
+  it('reports a Telnyx error without leaking the API key', async () => {
+    const leadId = await createLead({
+      first_name: 'Eve', last_name: 'Five', phone: '+18135550305', city: 'Austin', state: 'TX',
+    });
+    await setPhone('(941) 555-0100');
+    enableTelnyx();
+
+    vi.stubGlobal('fetch', vi.fn(async () =>
+      new Response(JSON.stringify({ errors: [{ title: 'Unprocessable', detail: "Can't be blank: To" }] }), {
+        status: 422,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ));
+    const bad = await startCall(leadId);
+    expect(bad.statusCode).toBe(502);
+    expect(bad.json()).toEqual({ error: 'telnyx_error', message: "Can't be blank: To" });
+    expect(JSON.stringify(bad.json())).not.toContain(TELNYX_KEY);
+
+    // Network failure gives a clear 502.
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network down'); }));
+    const down = await startCall(leadId);
+    expect(down.statusCode).toBe(502);
+    expect(down.json().error).toBe('telnyx_error');
   });
 
   it('reports a Twilio error without leaking credentials and an agent can use their own phone', async () => {
