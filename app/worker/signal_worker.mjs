@@ -294,12 +294,126 @@ function buildWaCandidates(rows, rawConfig, now) {
   return { scanned, candidates: [...fresh, ...longTenure].slice(0, MAX_CANDIDATES) };
 }
 
+/** Decode one Oregon CCB contractor row using the CSV header map. */
+export function decodeOrRow(headerIndex, cols) {
+  if (!Array.isArray(cols)) return null;
+  const get = (name) => {
+    const i = headerIndex.get(name);
+    return i === undefined ? '' : String(cols[i] ?? '').trim();
+  };
+  const license = get('license_number');
+  const businessName = get('full_name');
+  if (!license || !businessName) return null;
+  return {
+    business_name: businessName,
+    licensee_name: get('rmi_name'),
+    license_number: license,
+    license_type: get('license_type').toUpperCase(),
+    license_type_desc: get('endorsement_text'),
+    address_line1: get('address') || null,
+    city: get('city'),
+    state: get('state').toUpperCase(),
+    zip: get('zip_code').slice(0, 10),
+    phone: get('phone_number') || null,
+    effective_date: parseLooseDate(get('orig_regis_date')),
+    expiration_date: parseLooseDate(get('lic_exp_date')),
+  };
+}
+
+/** Oregon CCB active licenses file: header row, active licenses only, original registration date. */
+function buildOrCandidates(rows, rawConfig, now) {
+  const config = normalizeConfig(rawConfig);
+  const citySet = new Set(config.cities);
+  const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));
+  const occSet = new Set(config.occupation_codes);
+  const hasArea = citySet.size > 0 || zipPrefixes.length > 0;
+  const list = Array.isArray(rows) ? rows : [];
+  const headerRow = list.find((r) => {
+    if (!Array.isArray(r)) return false;
+    const cells = r.map((v) => String(v ?? '').trim().toLowerCase());
+    return cells.includes('license_number') && cells.includes('full_name') && cells.includes('orig_regis_date');
+  });
+  if (!headerRow) return { scanned: list.length, candidates: [] };
+  const headerIndex = new Map(headerRow.map((h, i) => [String(h ?? '').trim().toLowerCase(), i]));
+  if (!hasArea) return { scanned: Math.max(0, list.length - 1), candidates: [] };
+
+  const fresh = [];
+  const longTenure = [];
+  let scanned = 0;
+  for (const cols of list) {
+    if (cols === headerRow) continue;
+    scanned += 1;
+    const r = decodeOrRow(headerIndex, cols);
+    if (!r) continue;
+    if (r.state && r.state !== 'OR') continue;
+    const zip5 = r.zip.slice(0, 5);
+    const areaHit = citySet.has(r.city.toUpperCase()) || zipPrefixes.some((p) => zip5.startsWith(p));
+    if (!areaHit) continue;
+    if (occSet.size > 0 && !occSet.has(r.license_type)) continue;
+    if (!r.effective_date) continue;
+    const ageDays = daysBetween(r.effective_date, now);
+    if (ageDays === null || ageDays < 0) continue;
+    const years = ageDays / 365.25;
+    const typeLabel = r.license_type_desc || r.license_type || 'contractor';
+
+    const base = {
+      external_id: r.license_number,
+      business_name: r.business_name,
+      dba: null,
+      person_name: r.licensee_name || null,
+      occupation_code: r.license_type || null,
+      class_code: null,
+      address_line1: r.address_line1,
+      city: r.city || null,
+      state: 'OR',
+      zip: r.zip || null,
+      county_code: null,
+      license_number: r.license_number,
+      original_date: r.effective_date,
+      effective_date: r.effective_date,
+      expiration_date: r.expiration_date,
+      primary_status: null,
+      secondary_status: null,
+      event_date: r.effective_date,
+      source_url: '',
+      evidence_text: '',
+    };
+
+    if (config.include_new_license && ageDays <= config.new_license_days) {
+      fresh.push({
+        ...base,
+        type: 'license_new',
+        scores: { key_person: 40, buy_sell: 30 },
+        evidence_text:
+          `Oregon CCB contractor license ${r.license_number} (${typeLabel}) is new (original registration date ${r.effective_date}). ` +
+          `Business: ${r.business_name}. Principal: ${r.licensee_name || 'not listed'}.`,
+      });
+    }
+    if (config.include_long_tenure && years >= config.min_years_open) {
+      longTenure.push({
+        ...base,
+        type: 'license_long_tenure',
+        scores: { buy_sell: 55, key_person: 40 },
+        evidence_text:
+          `Oregon CCB contractor business ${r.business_name} is licensed since ${r.effective_date} (${Math.floor(years)} years). ` +
+          `License ${r.license_number}. Type ${typeLabel}. Principal: ${r.licensee_name || 'not listed'}.`,
+      });
+    }
+  }
+
+  fresh.sort((a, b) => (a.original_date < b.original_date ? 1 : a.original_date > b.original_date ? -1 : 0));
+  longTenure.sort((a, b) => (a.original_date > b.original_date ? 1 : a.original_date < b.original_date ? -1 : 0));
+  return { scanned, candidates: [...fresh, ...longTenure].slice(0, MAX_CANDIDATES) };
+}
+
 /**
  * Turn public rows into candidate signals for the agency's target area.
- * FL uses the DBPR construction file; WA uses the L&I contractor file.
+ * FL uses the DBPR construction file, WA uses the L&I contractor file, and
+ * OR uses the CCB active license file.
  */
 export function buildCandidates(rows, rawConfig, now = new Date(), sourceKey = 'fl_dbpr_construction') {
   if (sourceKey === 'wa_lni_construction') return buildWaCandidates(rows, rawConfig, now);
+  if (sourceKey === 'or_ccb_construction') return buildOrCandidates(rows, rawConfig, now);
   const config = normalizeConfig(rawConfig);
   const citySet = new Set(config.cities);
   const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));

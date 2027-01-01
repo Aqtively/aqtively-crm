@@ -56,10 +56,12 @@ node worker/email_worker.mjs
 ## Signal worker (Business Protection: Signals & Outbound, phase 0)
 
 `signal_worker.mjs` reads public records for the Signals & Outbound screen in Business Protection.
-It covers the Florida DBPR construction license file and the Washington L&I contractor file.
-States are not added on their own: the owner picks a state from the dropdown on the screen, adds
-it, sets a city or ZIP code, and turns it on. The owner can also remove a state. The worker sends
-no messages and uses only Node 20 `fetch` (no extra packages).
+It covers the Florida DBPR construction license file, the Washington L&I contractor file and the
+Oregon CCB active contractor license file. States are not added on their own: the owner picks a
+state from **Add New State** on the screen, adds it, sets a city or ZIP code, and turns it on.
+The owner can also remove a state. The feed shows each business once. Extra license rows for the
+same business update the stored signal only when they carry better details. The worker sends no
+messages and uses only Node 20 `fetch` (no extra packages).
 
 ```bash
 cd app

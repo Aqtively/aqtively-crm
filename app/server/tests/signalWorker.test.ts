@@ -211,6 +211,58 @@ describe('Washington L&I candidate detection', () => {
   });
 });
 
+describe('Oregon CCB candidate detection', () => {
+  const header = ['license_number', 'license_type', 'related_key', 'related_type', 'county_code', 'county_name', 'lic_exp_date', 'orig_regis_date', 'bond_company', 'bond_amount', 'bond_exp_date', 'ins_company', 'ins_amount', 'ins_exp_date', 'full_name', 'address', 'city', 'state', 'zip_code', 'phone_number', 'fax_number', 'rmi_name', 'exempt_text', 'endorsement_text'];
+  const orRow = (over: Partial<Record<number, string>> = {}): string[] => {
+    const r = new Array(24).fill('');
+    r[0] = '100215'; r[1] = 'RGC'; r[6] = '02/06/2028'; r[7] = '06/20/1994'; r[14] = 'BRUCE HUIE';
+    r[15] = '1 MAIN ST'; r[16] = 'BROOKINGS'; r[17] = 'OR'; r[18] = '97415'; r[21] = 'BRUCE HUIE'; r[23] = 'Residential General Contractor';
+    for (const [i, v] of Object.entries(over)) r[Number(i)] = v as string;
+    return r;
+  };
+  const config = { cities: ['BROOKINGS'], zips: [], include_new_license: true, new_license_days: 60, include_long_tenure: true, min_years_open: 15, active_only: true };
+
+  it('finds new and long-tenure Oregon licenses and skips out-of-area, out-of-state and blank-date rows', () => {
+    const rows = [
+      header,
+      orRow(),
+      orRow({ 0: '100301', 14: 'NEW OREGON BUILDERS LLC', 7: '12/10/2026' }),
+      orRow({ 0: '100302', 14: 'OUT OF STATE BUILDERS LLC', 16: 'PORTLAND', 17: 'WA', 18: '98660' }),
+      orRow({ 0: '100303', 14: 'ELSEWHERE BUILDERS LLC', 16: 'EUGENE', 18: '97401' }),
+      orRow({ 0: '100304', 14: 'NO DATE BUILDERS LLC', 7: '' }),
+    ];
+    const { scanned, candidates } = worker.buildCandidates(rows, config, NOW, 'or_ccb_construction');
+    expect(scanned).toBe(5);
+    expect(candidates.map((c) => c.external_id).sort()).toEqual(['100215', '100301']);
+    const fresh = candidates.find((c) => c.external_id === '100301')!;
+    expect(fresh).toMatchObject({
+      type: 'license_new',
+      business_name: 'NEW OREGON BUILDERS LLC',
+      city: 'BROOKINGS',
+      state: 'OR',
+      zip: '97415',
+      occupation_code: 'RGC',
+      original_date: '2026-12-10',
+    });
+    expect(fresh.evidence_text).toContain('Oregon CCB contractor license 100301');
+    const old = candidates.find((c) => c.external_id === '100215')!;
+    expect(old).toMatchObject({
+      type: 'license_long_tenure',
+      business_name: 'BRUCE HUIE',
+      person_name: 'BRUCE HUIE',
+      original_date: '1994-06-20',
+    });
+    expect(old.evidence_text).toContain('licensed since 1994-06-20');
+  });
+
+  it('applies the Oregon license type filter and returns nothing without an area', () => {
+    const rows = [header, orRow({ 0: '100401', 1: 'CSC2', 14: 'APEX SYSTEMS INC', 7: '06/21/1994' }), orRow({ 0: '100402', 1: 'RGC' })];
+    const filtered = worker.buildCandidates(rows, { ...config, occupation_codes: ['CSC2'] }, NOW, 'or_ccb_construction');
+    expect(filtered.candidates.map((c) => c.external_id)).toEqual(['100401']);
+    expect(worker.buildCandidates(rows, { cities: [], zips: [] }, NOW, 'or_ccb_construction').candidates).toEqual([]);
+  });
+});
+
 describe('signal worker runJob', () => {
   it('downloads the public file and returns a done payload with the proof URL filled in', async () => {
     const csv = '"06","CBC","DOE, JANE","NEW BUILDERS LLC","","1 MAIN ST","","","TAMPA","FL","33601","52","0000001","C","A","12/15/2026","12/15/2026","08/31/2028","","","CBC099001",""\r\n';

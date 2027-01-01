@@ -115,12 +115,17 @@ describe('Signals & Outbound (Phase 0) API', () => {
     expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
     const body = res.json();
     expect(body.sources).toEqual([]);
-    expect(body.catalog).toHaveLength(2);
-    expect(body.catalog.map((c: { key: string }) => c.key).sort()).toEqual(['fl_dbpr_construction', 'wa_lni_construction']);
+    expect(body.catalog).toHaveLength(3);
+    expect(body.catalog.map((c: { key: string }) => c.key).sort()).toEqual(['fl_dbpr_construction', 'or_ccb_construction', 'wa_lni_construction']);
     expect(body.catalog.find((c: { key: string }) => c.key === 'wa_lni_construction')).toMatchObject({
       state: 'WA',
       state_name: 'Washington',
       dataset_url: 'https://data.wa.gov/api/v3/views/m8qx-ubtq/export.csv?accessType=DOWNLOAD',
+    });
+    expect(body.catalog.find((c: { key: string }) => c.key === 'or_ccb_construction')).toMatchObject({
+      state: 'OR',
+      state_name: 'Oregon',
+      dataset_url: 'https://data.oregon.gov/api/v3/views/g77e-6bhs/export.csv?accessType=DOWNLOAD',
     });
     expect(body.events).toEqual([]);
     expect(body.runs).toEqual([]);
@@ -462,10 +467,13 @@ describe('Signals & Outbound (Phase 0) API', () => {
     });
     expect(done4.statusCode, JSON.stringify(done4.json())).toBe(200);
     expect(done4.json().businesses_created).toBe(0);
+    // A second license row for the same business updates the first signal instead of adding a new one.
+    expect(done4.json().signals_new).toBe(0);
     const matched = await db.query(
-      "select business_id from signal_events where tenant_id = $1 and dedupe_key = 'fl_dbpr_construction:license_new:CBC099003'",
+      "select business_id from signal_events where tenant_id = $1 and dedupe_key = 'fl_dbpr_construction:biz:tampa bay test builders llc:FL'",
       [TENANT_A],
     );
+    expect(matched.rows).toHaveLength(1);
     expect(matched.rows[0].business_id).toBe(newBusinessId);
 
     // Dismiss one signal: it leaves the open feed and the count drops.
@@ -479,7 +487,7 @@ describe('Signals & Outbound (Phase 0) API', () => {
     expect(dismiss.json().event.status).toBe('dismissed');
     const after = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: agentCookie } });
     expect(after.json().events.some((e: { id: string }) => e.id === newEvent.id)).toBe(false);
-    expect(after.json().counts).toMatchObject({ new: 3, dismissed: 1, total: 4 });
+    expect(after.json().counts).toMatchObject({ new: 2, dismissed: 1, total: 3 });
     expect((await app.inject({ method: 'PATCH', url: `/api/signals/events/${uuid()}`, headers: { cookie: agentCookie }, payload: { status: 'dismissed' } })).statusCode).toBe(404);
 
     // Removing a state deletes its source, runs, raw rows and signals. Business records stay.
@@ -492,6 +500,94 @@ describe('Signals & Outbound (Phase 0) API', () => {
     expect(cleared.json().counts).toMatchObject({ new: 0, dismissed: 0, total: 0 });
     expect(Number((await db.query('select count(*) as n from signal_raw where tenant_id = $1', [TENANT_A])).rows[0].n)).toBe(0);
     expect(Number((await db.query('select count(*) as n from businesses where tenant_id = $1', [TENANT_A])).rows[0].n)).toBe(2);
+  });
+
+  it('shows each business once and keeps the best license details when several license rows match', async () => {
+    await addSource();
+    const on = await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/fl_dbpr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { cities: ['MIRAMAR'] } },
+    });
+    expect(on.statusCode, JSON.stringify(on.json())).toBe(200);
+    const claim = await app.inject({
+      method: 'POST',
+      url: '/api/signals/worker/claim',
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const row = (over: Record<string, unknown>) =>
+      candidate({ city: 'MIRAMAR', zip: '33023', business_name: 'JWE CONTRACTING', dba: 'JWE CONTRACTING', ...over });
+    const done = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${claim.json().job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done',
+        rows_scanned: 10,
+        candidates: [
+          row({ external_id: 'CBC0001', license_number: 'CBC0001', original_date: '2026-12-07', event_date: '2026-12-07' }),
+          row({ external_id: 'CBC0002', license_number: 'CBC0002', original_date: '2026-12-07', event_date: '2026-12-07' }),
+          row({
+            external_id: 'CBC0003',
+            license_number: 'CBC0003',
+            business_name: 'JWE CONTRACTING',
+            dba: 'JWE CONTRACTING',
+            person_name: 'JWE, OWNER',
+            type: 'license_long_tenure',
+            original_date: '1990-01-01',
+            event_date: '1990-01-01',
+            scores: { buy_sell: 55, key_person: 40 },
+            evidence_text: 'Florida DBPR construction business JWE CONTRACTING is in business since 1990-01-01 (36 years). License CBC0003.',
+          }),
+        ],
+        tenant_id: TENANT_A,
+      },
+    });
+    expect(done.statusCode, JSON.stringify(done.json())).toBe(200);
+    expect(done.json().signals_new).toBe(1);
+
+    const events = await db.query('select type, business_name, person_name, score, evidence_text, details, dedupe_key from signal_events where tenant_id = $1', [TENANT_A]);
+    expect(events.rows).toHaveLength(1);
+    expect(events.rows[0]).toMatchObject({
+      type: 'license_long_tenure',
+      business_name: 'JWE CONTRACTING',
+      person_name: 'JWE, OWNER',
+      score: 55,
+      dedupe_key: 'fl_dbpr_construction:biz:jwe contracting:FL',
+    });
+    expect(JSON.parse(String(events.rows[0].details))).toMatchObject({ license_number: 'CBC0003', original_date: '1990-01-01' });
+    expect(String(events.rows[0].evidence_text)).toContain('CBC0003');
+
+    // A weaker duplicate in a later run does not replace the better license details.
+    await app.inject({ method: 'POST', url: '/api/signals/sources/fl_dbpr_construction/run', headers: { cookie: ownerCookie } });
+    const claim2 = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const done2 = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${claim2.json().job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done',
+        candidates: [
+          row({ external_id: 'CBC0009', license_number: 'CBC0009', original_date: '2026-12-20', event_date: '2026-12-20' }),
+          row({ external_id: 'CBC0010', license_number: 'CBC0010', business_name: 'OTHER MIRAMAR BUILDERS LLC', dba: 'OTHER MIRAMAR BUILDERS LLC' }),
+          row({ external_id: 'CBC0011', license_number: 'CBC0011', business_name: 'JWE CONTRACTING', dba: 'JWE CONTRACTING', state: 'GA' }),
+        ],
+        tenant_id: TENANT_A,
+      },
+    });
+    expect(done2.statusCode, JSON.stringify(done2.json())).toBe(200);
+    expect(done2.json().signals_new).toBe(2);
+    const all = await db.query('select business_name, state, type, score, details from signal_events where tenant_id = $1 order by business_name', [TENANT_A]);
+    expect(all.rows).toHaveLength(3);
+    const jwe = all.rows.find((r) => String(r.business_name) === 'JWE CONTRACTING' && String(r.state) === 'FL');
+    expect(jwe).toMatchObject({ type: 'license_long_tenure', score: 55 });
+    expect(JSON.parse(String(jwe!.details))).toMatchObject({ license_number: 'CBC0003' });
+    expect(all.rows.some((r) => String(r.business_name) === 'OTHER MIRAMAR BUILDERS LLC')).toBe(true);
+    expect(all.rows.some((r) => String(r.business_name) === 'JWE CONTRACTING' && String(r.state) === 'GA')).toBe(true);
   });
 
   it('creates records automatically only when the owner turns auto-create on, up to the cap', async () => {

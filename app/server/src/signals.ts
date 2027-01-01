@@ -55,6 +55,17 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
     interval_days: 7,
     dataset_url: 'https://data.wa.gov/api/v3/views/m8qx-ubtq/export.csv?accessType=DOWNLOAD',
   },
+  {
+    key: 'or_ccb_construction',
+    state: 'OR',
+    state_name: 'Oregon',
+    label: 'Oregon CCB contractor licenses',
+    description:
+      'Weekly public file of active Oregon contractor licenses from the Construction Contractors Board. Finds new licenses and businesses licensed 15+ years. License type codes include RGC, RSC, CGC1, CGC2, CSC1 and CSC2.',
+    cadence: 'weekly',
+    interval_days: 7,
+    dataset_url: 'https://data.oregon.gov/api/v3/views/g77e-6bhs/export.csv?accessType=DOWNLOAD',
+  },
 ];
 
 export interface SignalSourceCatalogItem {
@@ -592,7 +603,28 @@ async function findMatchingBusinessId(client: Db, tenantId: string, businessName
 function sourceMeta(sourceKey: string): { short: string; tag: string } {
   if (sourceKey === 'fl_dbpr_construction') return { short: 'Florida DBPR construction', tag: 'FL DBPR' };
   if (sourceKey === 'wa_lni_construction') return { short: 'Washington L&I contractor', tag: 'WA L&I' };
+  if (sourceKey === 'or_ccb_construction') return { short: 'Oregon CCB contractor', tag: 'OR CCB' };
   return { short: 'Public record', tag: 'public record' };
+}
+
+interface SignalRank {
+  type: string;
+  score: number;
+  original_date: string | null;
+  event_date: string | null;
+  external_id: string;
+}
+
+/** True when a new row for the same business keeps better license details than the stored row. */
+function isBetterSignal(next: SignalRank, current: SignalRank): boolean {
+  if (next.score !== current.score) return next.score > current.score;
+  if (next.type !== current.type) return next.type === 'license_long_tenure';
+  const nextDate = next.original_date ?? next.event_date ?? '';
+  const curDate = current.original_date ?? current.event_date ?? '';
+  if (nextDate && curDate && nextDate !== curDate) {
+    return next.type === 'license_long_tenure' ? nextDate < curDate : nextDate > curDate;
+  }
+  return next.external_id > current.external_id;
 }
 
 async function createBusinessFromSignal(client: Db, tenantId: string, sourceKey: string, payload: SignalPayload): Promise<string> {
@@ -609,7 +641,7 @@ async function createBusinessFromSignal(client: Db, tenantId: string, sourceKey:
     [
       businessId, tenantId, businessName, dbaValue,
       payload.occupation_code ? `Construction / trades (${meta.tag} ${payload.occupation_code})` : `Construction / trades (${meta.tag})`,
-      payload.address_line1, payload.city, payload.state ?? 'FL', payload.zip, notes,
+      payload.address_line1, payload.city, payload.state ?? defOf(sourceKey)?.state ?? 'FL', payload.zip, notes,
     ],
   );
   if (payload.person_name) {
@@ -670,7 +702,6 @@ export async function completeSignalRun(
     const sourceUrl = cleanText(c.source_url, 500);
     if (!externalId || !businessName || !sourceUrl) continue;
     const type = c.type === 'license_long_tenure' ? 'license_long_tenure' : 'license_new';
-    const dedupeKey = `${sourceKey}:${type}:${externalId}`;
 
     const payload = {
       external_id: externalId,
@@ -693,6 +724,11 @@ export async function completeSignalRun(
       secondary_status: cleanText(c.secondary_status, 4),
       source_url: sourceUrl,
     };
+    const stateCode = (payload.state ?? defOf(sourceKey)?.state ?? 'FL').toUpperCase();
+    payload.state = stateCode;
+    // One stored signal per business (name + state). Extra license rows update it only
+    // when they carry better details, such as a higher score or an older tenure date.
+    const dedupeKey = `${sourceKey}:biz:${normName(businessName)}:${stateCode}`;
     const payloadJson = JSON.stringify(payload);
     const hash = crypto.createHash('sha256').update(payloadJson).digest('hex');
     await client.query(
@@ -703,11 +739,56 @@ export async function completeSignalRun(
       [uuid(), tenantId, sourceKey, externalId, payloadJson, hash, now],
     );
 
-    const existing = await client.query(
-      'select id from signal_events where tenant_id = $1 and dedupe_key = $2 limit 1',
+    const scores: Record<string, number> = {};
+    if (c.scores && typeof c.scores === 'object') {
+      for (const [k, v] of Object.entries(c.scores)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 0 && n <= 100) scores[k.slice(0, 40)] = Math.round(n);
+      }
+    }
+    const eventDate = cleanText(c.event_date, 20);
+    const score = maxScore(scores);
+    const evidence = cleanText(c.evidence_text, 1000) ?? `Public record ${externalId}.`;
+    const details: Record<string, unknown> = { ...payload };
+    if (payload.dba) details.dba = payload.dba;
+
+    const existingRes = await client.query(
+      'select * from signal_events where tenant_id = $1 and dedupe_key = $2 limit 1',
       [tenantId, dedupeKey],
     );
-    if (existing.rows[0]) continue;
+    const existing = existingRes.rows[0];
+    if (existing) {
+      const oldDetails = safeParse(existing.details);
+      const current: SignalRank = {
+        type: String(existing.type),
+        score: Number(existing.score ?? 0),
+        original_date: cleanText(oldDetails.original_date, 20),
+        event_date: cleanText(existing.event_date, 20),
+        external_id: cleanText(oldDetails.external_id, 64) ?? String(existing.dedupe_key),
+      };
+      const next: SignalRank = {
+        type,
+        score,
+        original_date: payload.original_date,
+        event_date: eventDate,
+        external_id: externalId,
+      };
+      if (isBetterSignal(next, current)) {
+        await client.query(
+          `update signal_events
+              set type = $3, business_name = $4, dba = $5, person_name = $6, address_line1 = $7, city = $8, state = $9,
+                  zip = $10, event_date = $11, source_url = $12, evidence_text = $13, details = $14, scores = $15,
+                  score = $16, updated_at = $17
+            where id = $1 and tenant_id = $2`,
+          [
+            existing.id, tenantId, type, businessName, payload.dba, payload.person_name, payload.address_line1,
+            payload.city, stateCode, payload.zip, eventDate, sourceUrl, evidence, JSON.stringify(details),
+            JSON.stringify(scores), score, now,
+          ],
+        );
+      }
+      continue;
+    }
     matched += 1;
 
     // Match an existing Business Protection record by name, then add one if allowed.
@@ -717,25 +798,15 @@ export async function completeSignalRun(
       businessesCreated += 1;
     }
 
-    const scores: Record<string, number> = {};
-    if (c.scores && typeof c.scores === 'object') {
-      for (const [k, v] of Object.entries(c.scores)) {
-        const n = Number(v);
-        if (Number.isFinite(n) && n >= 0 && n <= 100) scores[k.slice(0, 40)] = Math.round(n);
-      }
-    }
     const eventId = uuid();
-    const evidence = cleanText(c.evidence_text, 1000) ?? `Public record ${externalId}.`;
-    const details: Record<string, unknown> = { ...payload };
-    if (payload.dba) details.dba = payload.dba;
     await client.query(
       `insert into signal_events (id, tenant_id, source_key, type, business_id, business_name, dba, person_name, address_line1, city, state, zip,
          event_date, found_at, source_url, evidence_text, details, scores, score, status, dedupe_key, created_at, updated_at)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'new', $20, $14, $14)`,
       [
         eventId, tenantId, sourceKey, type, businessId, businessName, payload.dba, payload.person_name,
-        payload.address_line1, payload.city, payload.state ?? 'FL', payload.zip, cleanText(c.event_date, 20), now,
-        sourceUrl, evidence, JSON.stringify(details), JSON.stringify(scores), maxScore(scores), dedupeKey,
+        payload.address_line1, payload.city, stateCode, payload.zip, eventDate, now,
+        sourceUrl, evidence, JSON.stringify(details), JSON.stringify(scores), score, dedupeKey,
       ],
     );
     signalsNew += 1;
