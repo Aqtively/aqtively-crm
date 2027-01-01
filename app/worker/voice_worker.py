@@ -4,8 +4,9 @@
 Polls the CRM for Media Studio jobs and runs them on a machine with the voice
 model installed (your PC with a GPU, or a rented GPU server).
 
-Engines (open source, MIT licensed):
-  chatterbox            Resemble AI Chatterbox TTS (default, English + more)
+Engines (open source):
+  kokoro                Kokoro-82M (Apache-2.0, CPU friendly, preset voices, no cloning)
+  chatterbox            Resemble AI Chatterbox TTS (MIT, clones from the voice sample)
   chatterbox-multilingual  Chatterbox multilingual (set VOICE_LANGUAGE=es for Spanish)
 
 Environment:
@@ -13,8 +14,10 @@ Environment:
   CRM_WORKER_TOKEN     same value as MEDIA_WORKER_TOKEN in the CRM environment
   WORKER_ID            name shown in job rows (default voice-worker-1)
   WORKER_DATA_DIR      where voice samples and output are kept
-  VOICE_ENGINE         chatterbox | chatterbox-multilingual (default chatterbox)
+  VOICE_ENGINE         kokoro | chatterbox | chatterbox-multilingual (default chatterbox)
   VOICE_LANGUAGE       language id for multilingual mode (default en)
+  KOKORO_VOICE         preset voice for kokoro mode (default af_heart)
+  KOKORO_LANG_CODE     kokoro language code: a = English US, b = English UK, e = Spanish (default a)
   WORKER_DEVICE        cuda | cpu (default cuda, falls back to cpu when no GPU)
   WORKER_POLL_SECONDS  wait time between polls when the queue is empty (default 5)
 
@@ -53,6 +56,8 @@ WORKER_ID = os.environ.get("WORKER_ID", "voice-worker-1")
 DATA_DIR = Path(os.environ.get("WORKER_DATA_DIR", str(Path.home() / ".aqtively_worker")))
 ENGINE = os.environ.get("VOICE_ENGINE", "chatterbox").strip()
 LANGUAGE = os.environ.get("VOICE_LANGUAGE", "en").strip()
+KOKORO_VOICE = os.environ.get("KOKORO_VOICE", "af_heart").strip()
+KOKORO_LANG_CODE = os.environ.get("KOKORO_LANG_CODE", "a").strip()
 DEVICE = os.environ.get("WORKER_DEVICE", "cuda").strip()
 POLL_SECONDS = float(os.environ.get("WORKER_POLL_SECONDS", "5"))
 LIPSYNC_COMMAND = os.environ.get("LIPSYNC_COMMAND", "").strip()
@@ -125,6 +130,13 @@ def load_engine():
         return _engine
     import torch  # imported here so --help style checks do not need the packages
 
+    if ENGINE == "kokoro":
+        from kokoro import KPipeline  # type: ignore
+
+        log("loading Kokoro-82M (lang code", KOKORO_LANG_CODE, ")")
+        _engine = KPipeline(lang_code=KOKORO_LANG_CODE)
+        return _engine
+
     device = DEVICE
     if device == "cuda" and not torch.cuda.is_available():
         log("CUDA is not available. Using CPU (slow).")
@@ -160,6 +172,24 @@ def save_sample(voice: dict) -> Path:
 
 
 def generate_speech(text: str, reference: Path) -> Path:
+    out_dir = DATA_DIR / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"{uuid.uuid4().hex}.wav"
+
+    if ENGINE == "kokoro":
+        # Kokoro uses preset voices. The sample is not used as a voice clone.
+        import numpy as np  # type: ignore
+        import soundfile as sf  # type: ignore
+
+        pipeline = load_engine()
+        chunks = []
+        for _gs, _ps, audio in pipeline(text, voice=KOKORO_VOICE):
+            chunks.append(audio.reshape(-1).cpu().numpy() if hasattr(audio, "cpu") else np.asarray(audio).reshape(-1))
+        if not chunks:
+            raise RuntimeError("Kokoro returned no audio")
+        sf.write(str(out), np.concatenate(chunks), 24000)
+        return out
+
     import torchaudio as ta  # type: ignore
 
     if not reference.exists():
@@ -169,9 +199,6 @@ def generate_speech(text: str, reference: Path) -> Path:
     if ENGINE == "chatterbox-multilingual":
         kwargs["language_id"] = LANGUAGE
     wav = model.generate(text, **kwargs)
-    out_dir = DATA_DIR / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"{uuid.uuid4().hex}.wav"
     ta.save(str(out), wav, model.sr)
     return out
 
@@ -234,6 +261,8 @@ def handle(job: dict) -> None:
         reference = save_sample(voice)
         # Load the model now so a broken setup fails at clone time, not later.
         load_engine()
+        if ENGINE == "kokoro":
+            log("kokoro uses the preset voice", KOKORO_VOICE, "; the sample is kept for reference only")
         complete_job(job_id, {"model_voice_id": str(voice.get("id") or job_id)})
         log("voice ready:", reference)
         return

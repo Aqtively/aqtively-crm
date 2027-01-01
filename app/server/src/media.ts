@@ -27,10 +27,14 @@ import type {
 
 export type MediaKind = 'voice_clone' | 'speech' | 'avatar_video';
 
+export type MediaProviderTier = 'free' | 'paid';
+
 export interface MediaProviderDef {
   key: string;
   label: string;
   kinds: MediaKind[];
+  tier: MediaProviderTier;
+  open_source: boolean;
   configured: () => boolean;
 }
 
@@ -65,20 +69,26 @@ export function workerAuthorized(token: unknown): boolean {
 const PROVIDERS: MediaProviderDef[] = [
   {
     key: 'self_hosted',
-    label: 'Self-hosted voice and avatar worker',
+    label: 'Open-source voice and avatar worker',
     kinds: ['voice_clone', 'speech', 'avatar_video'],
+    tier: 'free',
+    open_source: true,
     configured: () => Boolean(workerToken()),
   },
   {
     key: 'elevenlabs',
-    label: 'ElevenLabs cloud voices',
+    label: 'ElevenLabs cloud voices (paid)',
     kinds: ['voice_clone', 'speech'],
+    tier: 'paid',
+    open_source: false,
     configured: () => Boolean(elevenKey()),
   },
   {
     key: 'heygen',
-    label: 'HeyGen cloud avatars',
+    label: 'HeyGen cloud avatars (paid)',
     kinds: ['avatar_video'],
+    tier: 'paid',
+    open_source: false,
     configured: () => Boolean(heygenKey()),
   },
 ];
@@ -130,7 +140,7 @@ function chooseProvider(kind: MediaKind, requested?: string | null, preferred?: 
     throw new DomainError(
       'media_not_configured',
       503,
-      'Add a media provider key in Render: ELEVENLABS_API_KEY for cloud voices, HEYGEN_API_KEY for cloud avatars, or MEDIA_WORKER_TOKEN for the self-hosted worker.',
+      'Connect a media provider in Render. Free open source: MEDIA_WORKER_TOKEN for your own worker. Paid cloud: ELEVENLABS_API_KEY for voices, HEYGEN_API_KEY for avatars.',
     );
   }
   return ready.key;
@@ -510,7 +520,14 @@ export async function processCloudMediaJobs(): Promise<void> {
 
 export async function mediaStatus(client: Db, tenantId: string) {
   await processHeyGenJobs(client, tenantId);
-  const providers = PROVIDERS.map((p) => ({ key: p.key, label: p.label, kinds: p.kinds, configured: p.configured() }));
+  const providers = PROVIDERS.map((p) => ({
+    key: p.key,
+    label: p.label,
+    kinds: p.kinds,
+    tier: p.tier,
+    open_source: p.open_source,
+    configured: p.configured(),
+  }));
   const jobsRes = await client.query('select status, count(*) as n from media_jobs where tenant_id = $1 group by status', [tenantId]);
   const jobCounts: Record<string, number> = { queued: 0, running: 0, done: 0, failed: 0, canceled: 0 };
   for (const r of jobsRes.rows) jobCounts[String(r.status)] = Number(r.n);

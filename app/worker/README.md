@@ -46,9 +46,33 @@ This small program runs on the machine with the voice model. It takes voice clon
 and speech jobs from the CRM and sends the audio back. The CRM only queues jobs and
 stores the results; it does not run the AI model.
 
-The first engine is **Chatterbox** (Resemble AI, MIT license, open source):
-https://github.com/resemble-ai/chatterbox . You can swap the engine later in
-`voice_worker.py` (`load_engine` and `generate_speech`).
+The worker is the free, open-source path. Paid cloud voices (ElevenLabs, HeyGen)
+stay optional add-ons in the CRM and are never needed here.
+
+## Open-source voice engines (checked December 2026)
+
+| Engine | Licence | Hardware | Best for |
+|---|---|---|---|
+| **Kokoro-82M** | Apache-2.0 (code and weights) | CPU, no GPU | Fixed studio voices. 54 voices in 8 languages. Fast. No cloning. |
+| **Qwen3-TTS** | Apache-2.0 | GPU | Cloning a voice from a 3-second clip. 10 languages. Good next step. |
+| **Piper** | GPL-3.0 engine | CPU, also Raspberry Pi | Fast offline speech. Each voice has its own data rights. |
+| **VoxCPM2** | Apache-2.0 | GPU, about 8 GB VRAM | Strongest quality, 48 kHz output, 30 languages. |
+| **Chatterbox** | MIT | GPU, 6 GB or more | Cloning from the uploaded sample. Current default for clones. |
+
+Check the licence of the weights before commercial use. Do not use non-commercial
+weights (XTTS-v2, F5-TTS, ChatTTS) for paid work. Get written consent before you
+clone a voice. Some reports say Chatterbox is no longer maintained, so test it and
+keep the option to move to Qwen3-TTS or VoxCPM2.
+
+This worker includes two voice engines:
+
+- `VOICE_ENGINE=kokoro` uses the preset voice `KOKORO_VOICE` (default `af_heart`).
+  Set `KOKORO_LANG_CODE` to `a` (English US), `b` (English UK) or `e` (Spanish).
+  It does not clone a voice; the uploaded sample is kept for reference only.
+- `VOICE_ENGINE=chatterbox` (default) or `chatterbox-multilingual` clones from the
+  uploaded sample. Set `VOICE_LANGUAGE=es` for Spanish in multilingual mode.
+
+You can add another engine in `voice_worker.py` (`load_engine` and `generate_speech`).
 
 ## What you need
 
@@ -69,13 +93,21 @@ git clone <your repo> aqtively-crm
 cd aqtively-crm/app/worker
 
 python -m venv .venv && source .venv/bin/activate
-pip install chatterbox-tts torch torchaudio
+
+# Option A: Kokoro-82M (Apache-2.0, CPU friendly, preset voices, no cloning)
+pip install kokoro soundfile numpy
+export VOICE_ENGINE=kokoro
+export KOKORO_VOICE=af_heart                # preset voice
+export KOKORO_LANG_CODE=a                   # a = English US, b = English UK, e = Spanish
+
+# Option B: Chatterbox (MIT, clones from the voice sample, needs a GPU)
+# pip install chatterbox-tts torch torchaudio
+# export VOICE_ENGINE=chatterbox            # or chatterbox-multilingual
+# export VOICE_LANGUAGE=en                  # use es for Spanish in multilingual mode
+# export WORKER_DEVICE=cuda                 # falls back to cpu when no GPU is found
 
 export CRM_URL=https://crm.aqtively.com
 export CRM_WORKER_TOKEN=<same value as MEDIA_WORKER_TOKEN>
-export VOICE_ENGINE=chatterbox              # or chatterbox-multilingual
-export VOICE_LANGUAGE=en                    # use es for Spanish in multilingual mode
-export WORKER_DEVICE=cuda                   # falls back to cpu when no GPU is found
 
 python voice_worker.py
 ```
@@ -87,7 +119,8 @@ You should see `voice worker voice-worker-1 -> https://crm.aqtively.com`.
 1. In the CRM, open **Media Studio**. Upload a voice sample with the consent box
    ticked. The CRM queues a `voice_clone` job.
 2. The worker claims the job, saves the sample, loads the model, and marks the voice
-   **Ready**.
+   **Ready**. With Kokoro, the sample is kept for reference and the preset voice is
+   used for speech.
 3. Type a message in **Make speech**. The CRM queues a `speech` job.
 4. The worker makes a WAV file, sends it back, and the CRM shows an audio player in
    the job list.
@@ -102,18 +135,21 @@ Avatar video jobs need one more open-source engine on the worker machine. The wo
 makes the speech audio with Chatterbox, then runs your lip sync command with the
 avatar photo and the audio. The result is an MP4.
 
-Open-source lip sync options (checked 2026-12-30):
+Open-source lip sync options (checked December 2026):
 
-| Engine | Stars | License | Active | Input | Notes |
-|---|---|---|---|---|---|
-| **MuseTalk** (TMElyralab/MuseTalk) | 7.4k | MIT | yes (Dec 2026) | short talking-head video + audio | Best pick for lip sync quality and speed. Real time. Needs a face video, not one photo. |
-| **EchoMimic** (antgroup/echomimic) | 4.4k | Apache-2.0 | yes (Nov 2026) | one portrait photo + audio | Best pick for avatar video from a single photo. Friendly license. |
-| **SadTalker** (OpenTalker/SadTalker) | 14.3k | custom (check it) | yes (Dec 2026) | one portrait photo + audio | Most popular and easy to run. Check the license before commercial use. |
-| **LatentSync** (bytedance/LatentSync) | 6.5k | Apache-2.0 | older (Jun 2025) | video + audio | High quality, less active. |
-| Wav2Lip (Rudrabha/Wav2Lip) | 13.3k | research only (check it) | older (2025) | video + audio | Old, low resolution. Not the first pick. |
+| Engine | Licence | Input | Notes |
+|---|---|---|---|
+| **SadTalker** | Apache-2.0 | one photo + audio | Easiest to run. 3 to 9 GB VRAM. Worker shortcut: `SADTALKER_DIR`. |
+| **InfiniteTalk** | Apache-2.0 | photo or video + audio | Long clips and dubbing. Needs a large GPU. |
+| **EchoMimic V3** | Apache-2.0 | photo + audio | Portrait and half-body animation. About 12 GB VRAM. |
+| **LongCat-Video-Avatar 1.6** | MIT | photo + audio | Stable for long videos (over 10 minutes). Slow: about 16 seconds of compute per second of video on an RTX 4090. |
+| **MuseTalk 1.5** | MIT | short face video + audio | Best lip sync quality and real-time speed. Needs a video, not one photo. |
+| **LivePortrait** | MIT code, but the InsightFace detector is non-commercial | photo + driving video | Swap the face detector before commercial use. |
+| Wav2Lip | non-commercial | video + audio | Old and low resolution. Do not use for paid work. |
 
-Start with **MuseTalk** if you have a short talking-head video clip, or **EchoMimic**
-if you only have a photo. Both have commercial-friendly licenses.
+The CRM avatar job sends one photo. Start with **SadTalker** (light and simple),
+then move to **EchoMimic V3** or **InfiniteTalk** if you have a strong GPU.
+MuseTalk is the next step when the CRM adds video-clip avatar jobs.
 
 Set `LIPSYNC_COMMAND` to any shell command that reads the photo and the audio and
 writes an `.mp4` into the output folder. Use these placeholders: `{image}`, `{audio}`,

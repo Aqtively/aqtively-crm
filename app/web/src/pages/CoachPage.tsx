@@ -27,6 +27,7 @@ import { useI18n } from '../i18nContext';
 import { reasonLabel } from '../components/CarrierMatchApp';
 import { getAiModel, setAiModel } from '../aiModel';
 import { ModelSelect } from '../ModelSelect';
+import { Icon } from '../components/Icon';
 
 const EMPTY_STATUS: AiStatus = { configured: false, model: null, models: [], free_count: 0, providers: [] };
 
@@ -2938,55 +2939,46 @@ export function CoachPage({
   }
 
   return (
-    <>
-      <div className="pagehead">
-        <div>
-          <h1>{t('coach.title')}</h1>
-          <p>{t('coach.subtitle')}</p>
+    <div className="aistudio coachpage">
+      <div className="aihero">
+        <div className="aihero-main">
+          <span className="aihero-ico"><Icon name="target" size={26} /></span>
+          <div className="aihero-txt">
+            <span className="aihero-tag">{t('coach.heroTag')}</span>
+            <h1>{t('coach.title')}</h1>
+            <p>{t('coach.subtitle')}</p>
+          </div>
         </div>
-      </div>
-
-      {(status.providers ?? []).some((p) => p.configured) ? (
-        <div className="coach-providers compact">
-          {(status.providers ?? []).filter((p) => p.configured).map((p) => (
-            <div key={p.key} className="coach-prov on">
-              <span className="coach-dot" />
-              <div>
-                <b>{p.label}</b>
-                <small>{t('coach.providerOn')}</small>
-              </div>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <>
-          <div className="coach-providers">
+        {(status.providers ?? []).length > 0 && (
+          <div className="aihero-stats">
             {(status.providers ?? []).map((p) => (
-              <div key={p.key} className="coach-prov">
-                <span className="coach-dot" />
-                <div>
+              <span key={p.key} className={`aihero-stat${p.configured ? ' on' : ''}`}>
+                <span className="aihero-dot" />
+                <span>
                   <b>{p.label}</b>
-                  <small>{t('coach.providerOff')}</small>
-                </div>
-              </div>
+                  <small>{p.configured ? t('coach.providerOn') : t('coach.providerOff')}</small>
+                </span>
+              </span>
             ))}
           </div>
-          <p className="coach-provider-hint">{t('coach.providerHint')}</p>
-        </>
-      )}
+        )}
+      </div>
 
       {!status.configured && (
-        <div className="panel panelpad coach-alert">
-          <h3 style={{ marginTop: 0 }}>{t('ai.notConfiguredTitle')}</h3>
-          <p className="helper" style={{ marginTop: 6, marginBottom: 0 }}>{t('ai.notConfiguredBody')}</p>
+        <div className="ai-note">
+          <span className="ai-note-ico"><Icon name="sparkles" size={16} /></span>
+          <div className="ai-note-txt">
+            <b>{t('ai.notConfiguredTitle')}</b>
+            <p>{t('ai.notConfiguredBody')}</p>
+          </div>
         </div>
       )}
 
       <div className="panel">
-        <div className="panelpad" style={{ paddingBottom: 0 }}>
+        <div className="coach-modelbar">
           <ModelSelect models={status.models} value={modelChoice} onChange={chooseModel} />
         </div>
-        <div className="tabs" role="tablist">
+        <div className="tabs ai-tabs" role="tablist">
           {(
             [
               ['roleplay', 'coach.tab.roleplay'],
@@ -3472,6 +3464,6 @@ export function CoachPage({
         {tab === 'study' && <StudyPanel modelChoice={modelChoice} />}
         {tab === 'knowledge' && <KnowledgePanel />}
       </div>
-    </>
+    </div>
   );
 }

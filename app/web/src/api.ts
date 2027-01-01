@@ -941,6 +941,8 @@ export interface MediaProviderInfo {
   key: string;
   label: string;
   kinds: string[];
+  tier?: 'free' | 'paid';
+  open_source?: boolean;
   configured: boolean;
 }
 

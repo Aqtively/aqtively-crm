@@ -3,10 +3,12 @@ import { api, type AiStatus } from '../api';
 import { useI18n } from '../i18nContext';
 import { getAiModel, setAiModel } from '../aiModel';
 import { ModelSelect } from '../ModelSelect';
+import { Icon } from '../components/Icon';
 
 type Msg = { role: 'user' | 'assistant'; content: string; model?: string };
 
 const EMPTY_STATUS: AiStatus = { configured: false, model: null, models: [], free_count: 0 };
+const PROMPT_ICONS = ['target', 'chart', 'clock'] as const;
 
 export function AssistantPage() {
   const { t } = useI18n();
@@ -58,77 +60,109 @@ export function AssistantPage() {
     return <div className="panel"><div className="state-box">{t('common.loading')}</div></div>;
   }
 
-  if (!status.configured) {
-    return (
-      <>
-        <div className="pagehead">
-          <div>
+  return (
+    <div className="aistudio aipage">
+      <div className="aihero">
+        <div className="aihero-main">
+          <span className="aihero-ico"><Icon name="sparkles" size={26} /></span>
+          <div className="aihero-txt">
+            <span className="aihero-tag">{t('ai.heroTag')}</span>
             <h1>{t('ai.title')}</h1>
             <p>{t('ai.subtitle')}</p>
           </div>
-        </div>
-        <div className="panel panelpad" style={{ maxWidth: 760 }}>
-          <h3>{t('ai.notConfiguredTitle')}</h3>
-          <p className="helper" style={{ marginTop: 6 }}>{t('ai.notConfiguredBody')}</p>
-        </div>
-      </>
-    );
-  }
-
-  return (
-    <>
-      <div className="pagehead">
-        <div>
-          <h1>{t('ai.title')}</h1>
-          <p>{t('ai.subtitle')}</p>
+          <div className="aihero-actions">
+            <span className={`aihero-stat${status.configured ? ' on' : ''}`}>
+              <span className="aihero-dot" />
+              <span>
+                <b>{status.configured ? t('ai.connected') : t('coach.providerOff')}</b>
+                <small>{t('ai.modelsReady', { n: status.models.length })}</small>
+              </span>
+            </span>
+          </div>
         </div>
       </div>
 
-      <div className="panel panelpad" style={{ maxWidth: 900 }}>
-        <div style={{ marginBottom: 12 }}>
-          <ModelSelect models={status.models} value={modelChoice} onChange={chooseModel} />
+      {!status.configured ? (
+        <div className="ai-note">
+          <span className="ai-note-ico"><Icon name="alert" size={16} /></span>
+          <div className="ai-note-txt">
+            <b>{t('ai.notConfiguredTitle')}</b>
+            <p>{t('ai.notConfiguredBody')}</p>
+          </div>
         </div>
-        {messages.length === 0 && (
-          <div className="stack" style={{ marginBottom: 12 }}>
-            {[t('ai.sample1'), t('ai.sample2'), t('ai.sample3')].map((s) => (
-              <button key={s} type="button" className="btn sm" style={{ alignSelf: 'flex-start' }} onClick={() => void ask(s)}>
-                {s}
-              </button>
+      ) : (
+        <div className="aichat">
+          <div className="aichat-top">
+            <ModelSelect models={status.models} value={modelChoice} onChange={chooseModel} />
+            <span className="aichat-status">
+              <i />
+              {t('ai.connected')} · {t('ai.modelsReady', { n: status.models.length })}
+            </span>
+          </div>
+
+          <div className="aichat-log" aria-live="polite">
+            {messages.length === 0 && !busy && (
+              <div className="aichat-empty">
+                <span className="aichat-orb"><Icon name="sparkles" size={30} /></span>
+                <h2>{t('ai.emptyTitle')}</h2>
+                <p>{t('ai.emptySub')}</p>
+                <div className="aichat-prompts">
+                  {[t('ai.sample1'), t('ai.sample2'), t('ai.sample3')].map((s, i) => (
+                    <button key={s} type="button" className="aichat-prompt" onClick={() => void ask(s)}>
+                      <span className="aichat-prompt-ico"><Icon name={PROMPT_ICONS[i] ?? 'message'} size={17} /></span>
+                      <span>{s}</span>
+                      <span className="aichat-prompt-go">
+                        {t('ai.promptUse')} <Icon name="arrowRight" size={13} />
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {messages.map((m, i) => (
+              <div key={i} className={`aichat-row ${m.role === 'user' ? 'out' : 'in'}`}>
+                <span className="aichat-ava"><Icon name={m.role === 'user' ? 'user' : 'sparkles'} size={15} /></span>
+                <div>
+                  <div className="aichat-bubble">{m.content}</div>
+                  <div className="aichat-meta">
+                    {m.role === 'user'
+                      ? t('ai.you')
+                      : m.model
+                        ? `${t('ai.assistant')} · ${t('ai.via', { model: m.model })}`
+                        : t('ai.assistant')}
+                  </div>
+                </div>
+              </div>
             ))}
+            {busy && (
+              <div className="aichat-row in">
+                <span className="aichat-ava"><Icon name="sparkles" size={15} /></span>
+                <div className="aichat-bubble">
+                  <span className="aichat-typing" aria-label={t('ai.thinking')}><i /><i /><i /></span>
+                </div>
+              </div>
+            )}
+            <div ref={endRef} />
           </div>
-        )}
-        <div className="chatlog" style={{ maxHeight: 460 }}>
-          {messages.map((m, i) => (
-            <div key={i} className={`chatmsg ${m.role === 'user' ? 'out' : 'in'}`}>
-              <div className="bubble">{m.content}</div>
-              <small>
-                {m.role === 'user'
-                  ? t('ai.you')
-                  : m.model
-                    ? `${t('ai.assistant')} · ${t('ai.via', { model: m.model })}`
-                    : t('ai.assistant')}
-              </small>
-            </div>
-          ))}
-          {busy && <div className="chatmsg in"><div className="bubble">{t('ai.thinking')}</div></div>}
-          <div ref={endRef} />
-        </div>
-        {error && <div className="form-error" style={{ marginTop: 10 }}>{t('ai.error')}</div>}
-        <form className="noteform" style={{ margin: '10px 0 0' }} onSubmit={submit}>
-          <textarea
-            value={question}
-            onChange={(e) => setQuestion(e.target.value)}
-            placeholder={t('ai.placeholder')}
-            aria-label={t('ai.placeholder')}
-            maxLength={2000}
-          />
-          <div className="row">
-            <button type="submit" className="btn primary sm" disabled={busy || !question.trim()}>
+
+          {error && <div className="form-error" style={{ margin: '0 16px 10px' }}>{t('ai.error')}</div>}
+
+          <form className="aichat-composer" onSubmit={submit}>
+            <textarea
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              placeholder={t('ai.placeholder')}
+              aria-label={t('ai.placeholder')}
+              maxLength={2000}
+              rows={2}
+            />
+            <button type="submit" className="aichat-send" disabled={busy || !question.trim()}>
               {busy ? t('ai.thinking') : t('ai.send')}
+              <Icon name="arrowRight" size={15} />
             </button>
-          </div>
-        </form>
-      </div>
-    </>
+          </form>
+        </div>
+      )}
+    </div>
   );
 }

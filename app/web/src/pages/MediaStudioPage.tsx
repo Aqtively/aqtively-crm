@@ -4,6 +4,7 @@ import {
   type MediaStatus, type MediaVoice,
 } from '../api';
 import { useI18n } from '../i18nContext';
+import { Icon } from '../components/Icon';
 
 const MAX_SAMPLE_BYTES = 8 * 1024 * 1024;
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
@@ -499,35 +500,53 @@ export function MediaStudioPage() {
   const importedKeys = new Set(voices.filter((v) => v.model_voice_id).map((v) => `${v.provider}:${v.model_voice_id}`));
 
   return (
-    <>
-      <div className="pagehead media-head">
-        <div>
-          <h1>{t('media.title')}</h1>
-          <p>{t('media.subtitle')}</p>
+    <div className="aistudio mediapage">
+      <div className="aihero">
+        <div className="aihero-main">
+          <span className="aihero-ico"><Icon name="film" size={26} /></span>
+          <div className="aihero-txt">
+            <span className="aihero-tag">{t('media.heroTag')}</span>
+            <h1>{t('media.title')}</h1>
+            <p>{t('media.subtitle')}</p>
+          </div>
+          <div className="aihero-actions">
+            <button type="button" className="btn" onClick={() => { void refresh(); void loadCatalog(); }}>
+              {t('media.refresh')}
+            </button>
+          </div>
         </div>
-        <div className="head-actions">
-          <button type="button" className="btn" onClick={() => { void refresh(); void loadCatalog(); }}>
-            {t('media.refresh')}
-          </button>
-        </div>
+        {(status?.providers ?? []).length > 0 && (
+          <div className="aihero-stats">
+            {(status?.providers ?? []).map((p) => (
+              <span key={p.key} className={`aihero-stat${p.configured ? ' on' : ''}`}>
+                <span className="aihero-dot" />
+                <span>
+                  <b>{t(`media.provider.${p.key}`) || p.label}</b>
+                  <small>{p.configured ? t('media.providerOn') : t('media.providerOff')}</small>
+                </span>
+                <span className={`aihero-tier ${p.tier === 'paid' ? 'paid' : 'free'}`}>
+                  {t(p.tier === 'paid' ? 'media.tier.paid' : 'media.tier.free')}
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       {loadError && <div className="form-error">{t('media.error.loadError')}</div>}
 
-      <div className="media-providers">
-        {(status?.providers ?? []).map((p) => (
-          <div key={p.key} className={`media-prov ${p.configured ? 'on' : ''}`}>
-            <span className="media-dot" />
-            <div>
-              <b>{t(`media.provider.${p.key}`) || p.label}</b>
-              <small>{p.configured ? t('media.providerOn') : t('media.providerOff')}</small>
-            </div>
-          </div>
-        ))}
-        <p className="media-provider-hint">{t('media.providerHint')}</p>
+      <div className="media-stack">
+        <div className="media-stack-item">
+          <b><Icon name="bolt" size={14} /> {t('media.stack.freeTitle')}</b>
+          <span>{t('media.stack.freeBody')}</span>
+        </div>
+        <div className="media-stack-item">
+          <b><Icon name="dollar" size={14} /> {t('media.stack.paidTitle')}</b>
+          <span>{t('media.stack.paidBody')}</span>
+        </div>
       </div>
 
-      <div className="tabs media-tabs">
+      <div className="tabs ai-tabs">
         {(['studio', 'voices', 'jobs'] as Tab[]).map((x) => (
           <button key={x} type="button" className={`tab ${tab === x ? 'on' : ''}`} onClick={() => { setTab(x); setError(null); }}>
             {t(`media.tab.${x}`)}
@@ -543,14 +562,18 @@ export function MediaStudioPage() {
           <form className="panel panelpad media-main" onSubmit={runGenerate}>
             <div className="media-format-row">
               <button type="button" className={`media-format ${format === 'voiceover' ? 'on' : ''}`} onClick={() => setFormat('voiceover')}>
-                <span className="media-format-ico">🎙</span>
-                <b>{t('media.studio.voiceover')}</b>
-                <small>{t('media.studio.voiceoverDesc')}</small>
+                <span className="media-format-ico"><Icon name="mic" size={20} /></span>
+                <span className="media-format-txt">
+                  <b>{t('media.studio.voiceover')}</b>
+                  <small>{t('media.studio.voiceoverDesc')}</small>
+                </span>
               </button>
               <button type="button" className={`media-format ${format === 'avatar_video' ? 'on' : ''}`} onClick={() => setFormat('avatar_video')}>
-                <span className="media-format-ico">🎬</span>
-                <b>{t('media.studio.avatar')}</b>
-                <small>{t('media.studio.avatarDesc')}</small>
+                <span className="media-format-ico"><Icon name="film" size={20} /></span>
+                <span className="media-format-txt">
+                  <b>{t('media.studio.avatar')}</b>
+                  <small>{t('media.studio.avatarDesc')}</small>
+                </span>
               </button>
             </div>
 
@@ -973,6 +996,6 @@ export function MediaStudioPage() {
           )}
         </div>
       )}
-    </>
+    </div>
   );
 }

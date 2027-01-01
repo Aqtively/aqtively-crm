@@ -5,6 +5,7 @@ import { BrandingProvider } from './branding';
 import { I18nProvider } from './i18nContext';
 import './styles.css';
 import './design.css';
+import './studio.css';
 
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
