@@ -372,6 +372,52 @@ describe('start a bridge call from the CRM', () => {
     expect(auditAfter).toMatchObject({ provider: 'telnyx', call_sid: 'call_tx_123', agent_phone_last4: '0100' });
   });
 
+  it('accepts Twilio-style POST callbacks with form, JSON and query fields', async () => {
+    enableTwilio();
+    const token = signBridgeToken({ p: '+18135550306', c: FROM, e: Date.now() + 60_000 }, TOKEN);
+
+    // Form callback: AnsweredBy in the form body, token in the query string.
+    const form = await app.inject({
+      method: 'POST',
+      url: `/api/voice/bridge/twiml?token=${encodeURIComponent(token)}`,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: 'AnsweredBy=human&CallSid=CA123',
+    });
+    expect(form.statusCode, form.body).toBe(200);
+    expect(form.headers['content-type']).toContain('text/xml');
+    expect(form.body).toContain(`<Dial callerId="${FROM}"><Number>+18135550306</Number></Dial>`);
+
+    // Form callback with charset and token in the form body: voicemail hangs up.
+    const formCharset = await app.inject({
+      method: 'POST',
+      url: '/api/voice/bridge/twiml',
+      headers: { 'content-type': 'application/x-www-form-urlencoded; charset=utf-8' },
+      payload: `token=${encodeURIComponent(token)}&AnsweredBy=machine_start`,
+    });
+    expect(formCharset.statusCode, formCharset.body).toBe(200);
+    expect(formCharset.body).toContain('<Hangup/>');
+    expect(formCharset.body).not.toContain('<Number>');
+
+    // JSON callback still works.
+    const json = await app.inject({
+      method: 'POST',
+      url: `/api/voice/bridge/twiml?token=${encodeURIComponent(token)}`,
+      payload: { AnsweredBy: 'human' },
+    });
+    expect(json.statusCode, json.body).toBe(200);
+    expect(json.body).toContain('<Dial');
+
+    // A bad form token is rejected with XML, not a parser error.
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/api/voice/bridge/twiml',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: 'token=bogus&AnsweredBy=human',
+    });
+    expect(bad.statusCode).toBe(403);
+    expect(bad.body).toContain('<Reject/>');
+  });
+
   it('reports a Telnyx error without leaking the API key', async () => {
     const leadId = await createLead({
       first_name: 'Eve', last_name: 'Five', phone: '+18135550305', city: 'Austin', state: 'TX',

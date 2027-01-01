@@ -2806,16 +2806,36 @@ export async function buildApp(): Promise<FastifyInstance> {
     return reply.code(status).type('text/xml; charset=utf-8').send(xml);
   });
 
-  app.post('/api/voice/bridge/twiml', async (req, reply) => {
-    const q = req.query as Record<string, string | undefined>;
-    let body: Record<string, string | undefined> = {};
-    if (typeof req.body === 'string') {
-      body = Object.fromEntries(new URLSearchParams(req.body));
-    } else if (req.body && typeof req.body === 'object') {
-      body = req.body as Record<string, string | undefined>;
+  // Callback fields can arrive as a JSON object, a form-urlencoded string, a
+  // parsed form object, a URLSearchParams or a raw Buffer. Normalize all shapes
+  // so Twilio POST form callbacks and Telnyx callbacks both work.
+  const bridgeCallbackFields = (raw: unknown): Record<string, string | undefined> => {
+    if (typeof raw === 'string') return Object.fromEntries(new URLSearchParams(raw));
+    if (raw instanceof URLSearchParams) return Object.fromEntries(raw);
+    if (Buffer.isBuffer(raw)) return Object.fromEntries(new URLSearchParams(raw.toString('utf8')));
+    if (raw && typeof raw === 'object') {
+      const out: Record<string, string | undefined> = {};
+      for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof value === 'string') out[key] = value;
+        else if (Array.isArray(value) && typeof value[0] === 'string') out[key] = value[0];
+      }
+      return out;
     }
-    const token = q.token ?? body.token;
-    const answeredBy = body.AnsweredBy ?? body.answeredBy ?? q.AnsweredBy ?? q.answeredBy ?? null;
+    return {};
+  };
+  const bridgeCallbackField = (fields: Record<string, string | undefined>, name: string): string | undefined => {
+    const want = name.toLowerCase();
+    for (const [key, value] of Object.entries(fields)) {
+      if (key.toLowerCase() === want && value !== undefined) return value;
+    }
+    return undefined;
+  };
+
+  app.post('/api/voice/bridge/twiml', async (req, reply) => {
+    const q = bridgeCallbackFields(req.query);
+    const body = bridgeCallbackFields(req.body);
+    const token = bridgeCallbackField(q, 'token') ?? bridgeCallbackField(body, 'token');
+    const answeredBy = bridgeCallbackField(body, 'AnsweredBy') ?? bridgeCallbackField(q, 'AnsweredBy') ?? null;
     const { status, xml } = bridgeTwiml(token, answeredBy);
     return reply.code(status).type('text/xml; charset=utf-8').send(xml);
   });
