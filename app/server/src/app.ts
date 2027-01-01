@@ -108,7 +108,12 @@ import {
   suggestReviewReplyFlow, updateGrowthSettings, updateInquiry, updateLandingPage, updateReportSchedule, updateReviewRequest,
   updateSocialPost, updateWorkflow, workflowDraftSchema, workflowSaveSchema, workflowUpdateInputSchema,
   findTenantByLandingSlug, findTenantByPaymentToken, findTenantByReviewToken, resolveReceptionistTenant, resolveSocialWorkerTenant,
+  enrollLeadInTriggerWorkflows, createProduct, deleteProduct, growthProductSchema, growthProductUpdateSchema, updateProduct,
 } from './growth.js';
+import {
+  createGrowthForm, deleteGrowthForm, findTenantByFormSlug, formSubmitSchema, getPublicGrowthForm, growthFormSchema,
+  growthFormUpdateSchema, renderGrowthFormHtml, submitGrowthForm, updateGrowthForm,
+} from './growthForms.js';
 import {
   PLAN_LIST, checkGrowthAccess, createTrialSubscription, getBilling, isPlanKey, listActiveGrowthTenants, setTenantPlan,
   type FeatureKey,
@@ -143,6 +148,8 @@ function growthFeatureFor(_method: string, path: string): FeatureKey | FeatureKe
   if (path === '/api/growth/social/ai-draft') return ['social', 'ai'];
   if (path.startsWith('/api/growth/social')) return 'social';
   if (path.startsWith('/api/growth/sites')) return 'sites';
+  if (path.startsWith('/api/growth/forms')) return 'sites';
+  if (path.startsWith('/api/growth/products')) return 'payments';
   if (path.startsWith('/api/growth/payments')) return 'payments';
   if (path.startsWith('/api/growth/reports')) return 'reports';
   if (path.startsWith('/api/growth/workflows/ai')) return ['workflows', 'ai'];
@@ -3234,6 +3241,43 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
+  // Public forms and surveys. Public form slugs are unique across all agencies.
+  app.get('/f/:slug', async (req, reply) => {
+    const { slug } = req.params as { slug: string };
+    const tenantId = await findTenantByFormSlug(pool, slug);
+    if (!tenantId) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>This form is not published.</p>');
+    const data = await withTenant(tenantId, (c) => getPublicGrowthForm(c, tenantId, slug));
+    if (!data) return reply.code(404).type('text/html').send('<!doctype html><meta charset="utf-8"><p>This form is not published.</p>');
+    return reply.header('Cache-Control', 'no-store').type('text/html').send(renderGrowthFormHtml(data.form, data.brand));
+  });
+
+  app.post('/api/v1/forms/:slug/submit', async (req, reply) => {
+    const { slug } = req.params as { slug: string };
+    if (!chatAllowed(req.ip ?? 'unknown')) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = formSubmitSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const tenantId = await findTenantByFormSlug(pool, slug);
+      if (!tenantId) return reply.code(404).send({ error: 'not_found', message: 'Form not found.' });
+      const gate = await withTenant(tenantId, (c) => checkGrowthAccess(c, tenantId, 'sites'));
+      if (!gate.ok) return reply.code(gate.status ?? 402).send({ error: gate.error, message: gate.message });
+      const result = await withTenant(tenantId, async (c) => {
+        const out = await submitGrowthForm(c, tenantId, slug, parsed.data, {
+          ip: req.ip, userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        if (out.lead_id) {
+          await enrollLeadInTriggerWorkflows(c, tenantId, 'form_submitted', out.lead_id);
+          await enrollLeadInTriggerWorkflows(c, tenantId, 'new_lead', out.lead_id);
+        }
+        return out;
+      });
+      kickPushOutbox();
+      return reply.code(201).send(result);
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
   // Public payment page. Payment tokens are unique across all agencies.
   app.get('/pay/:token', async (req, reply) => {
     const { token } = req.params as { token: string };
@@ -3293,6 +3337,40 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.options('/api/v1/receptionist/chat', async (req, reply) => {
     await receptionistTenantAndCors(req, reply);
     return reply.code(204).send();
+  });
+
+  // Embeddable receptionist chat widget. The agency pastes one script tag on its website.
+  // The browser sends the website Origin, so the server picks the agency from its allowlist.
+  app.get('/api/v1/receptionist/widget.js', async (_req, reply) => {
+    const js = `(function(){
+  if(window.__aqtivelyReceptionistWidget)return;
+  window.__aqtivelyReceptionistWidget=true;
+  var s=document.currentScript;
+  var base=s&&s.src?new URL(s.src).origin:location.origin;
+  var history=[];var busy=false;
+  var btn=document.createElement('button');
+  btn.type='button';btn.setAttribute('aria-label','Open chat');btn.textContent='Chat';
+  btn.style.cssText='position:fixed;right:20px;bottom:20px;z-index:2147483000;border:0;border-radius:999px;padding:12px 18px;background:#1f4fd1;color:#fff;font:700 14px system-ui,sans-serif;cursor:pointer;box-shadow:0 10px 30px rgba(15,30,61,.3)';
+  var box=document.createElement('div');
+  box.style.cssText='position:fixed;right:20px;bottom:76px;z-index:2147483000;width:min(360px,calc(100vw - 32px));height:min(480px,calc(100vh - 110px));background:#fff;border:1px solid #d9e1ee;border-radius:16px;box-shadow:0 25px 60px rgba(15,30,61,.28);display:none;flex-direction:column;overflow:hidden;font:14px system-ui,sans-serif;color:#13203a';
+  var head=document.createElement('div');head.textContent='Chat with us';head.style.cssText='padding:12px 14px;background:#1f4fd1;color:#fff;font-weight:700';
+  var log=document.createElement('div');log.style.cssText='flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px;background:#f7f9fc';
+  var form=document.createElement('form');form.style.cssText='display:flex;gap:6px;padding:10px;border-top:1px solid #e4e9f2';
+  var input=document.createElement('input');input.type='text';input.maxLength=2000;input.placeholder='Type your question';input.setAttribute('aria-label','Your question');input.style.cssText='flex:1;min-width:0;padding:9px 10px;border:1px solid #d4dbe8;border-radius:9px;font:14px system-ui,sans-serif';
+  var send=document.createElement('button');send.type='submit';send.textContent='Send';send.style.cssText='border:0;border-radius:9px;padding:9px 12px;background:#1f4fd1;color:#fff;font-weight:700;cursor:pointer';
+  form.appendChild(input);form.appendChild(send);box.appendChild(head);box.appendChild(log);box.appendChild(form);
+  document.body.appendChild(btn);document.body.appendChild(box);
+  function bubble(text,who){var d=document.createElement('div');d.textContent=text;d.style.cssText='max-width:85%;padding:9px 11px;border-radius:12px;line-height:1.4;white-space:pre-wrap;'+(who==='user'?'align-self:flex-end;background:#1f4fd1;color:#fff':'align-self:flex-start;background:#fff;border:1px solid #dbe3ef;color:#13203a');log.appendChild(d);log.scrollTop=log.scrollHeight;}
+  btn.addEventListener('click',function(){box.style.display=box.style.display==='flex'?'none':'flex';if(box.style.display==='flex'){if(!log.childNodes.length)bubble('Hi! How can we help you today?','bot');input.focus();}});
+  form.addEventListener('submit',function(e){e.preventDefault();var q=input.value.trim();if(!q||busy)return;busy=true;send.disabled=true;input.value='';bubble(q,'user');history.push({role:'user',content:q});
+    fetch(base+'/api/v1/receptionist/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q,history:history.slice(-8)})})
+      .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j}})}) 
+      .then(function(res){var a=res.ok&&res.j.answer?res.j.answer:(res.j&&res.j.message)||'Sorry, chat is not available right now.';bubble(a,'bot');history.push({role:'assistant',content:a});})
+      .catch(function(){bubble('Connection error. Please try again.','bot');})
+      .finally(function(){busy=false;send.disabled=false;input.focus();});
+  });
+})();`;
+    return reply.header('Cache-Control', 'no-store').type('application/javascript; charset=utf-8').send(js);
   });
 
   app.post('/api/v1/receptionist/chat', async (req, reply) => {
@@ -3572,6 +3650,86 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
       return await withTenant(tenantIdOf(req), (c) => deleteLandingPage(c, tenantIdOf(req), id));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/forms', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = growthFormSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const form = await withTenant(tenantIdOf(req), (c) => createGrowthForm(c, tenantIdOf(req), parsed.data, user.id));
+      return reply.code(201).send({ form });
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.patch('/api/growth/forms/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = growthFormUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const form = await withTenant(tenantIdOf(req), (c) => updateGrowthForm(c, tenantIdOf(req), id, parsed.data));
+      return { form };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.delete('/api/growth/forms/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(tenantIdOf(req), (c) => deleteGrowthForm(c, tenantIdOf(req), id));
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.post('/api/growth/products', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = growthProductSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const product = await withTenant(tenantIdOf(req), (c) => createProduct(c, tenantIdOf(req), parsed.data, user.id));
+      return reply.code(201).send({ product });
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.patch('/api/growth/products/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = growthProductUpdateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: validationMessage(parsed.error.issues) });
+    try {
+      const product = await withTenant(tenantIdOf(req), (c) => updateProduct(c, tenantIdOf(req), id, parsed.data));
+      return { product };
+    } catch (e) {
+      return growthError(reply, e);
+    }
+  });
+
+  app.delete('/api/growth/products/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(tenantIdOf(req), (c) => deleteProduct(c, tenantIdOf(req), id));
     } catch (e) {
       return growthError(reply, e);
     }

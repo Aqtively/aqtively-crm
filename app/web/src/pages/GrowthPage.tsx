@@ -2,6 +2,9 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   api,
   ApiError,
+  type GrowthForm,
+  type GrowthFormFieldType,
+  type GrowthFormPayload,
   type GrowthOverview,
   type GrowthSettings,
   type LandingPage,
@@ -9,6 +12,7 @@ import {
   type SocialPost,
   type Workflow,
   type WorkflowDraft,
+  type WorkflowStep,
 } from '../api';
 import { useI18n } from '../i18nContext';
 import { getAiModel } from '../aiModel';
@@ -16,8 +20,10 @@ import { Hint } from '../components/Hint';
 import { navigateTo } from '../router';
 import '../growth.css';
 
-type Tab = 'reviews' | 'social' | 'sites' | 'payments' | 'receptionist' | 'reports' | 'workflows' | 'connections';
-const TABS: Tab[] = ['reviews', 'social', 'sites', 'payments', 'receptionist', 'reports', 'workflows', 'connections'];
+type Tab = 'reviews' | 'social' | 'sites' | 'forms' | 'payments' | 'receptionist' | 'reports' | 'workflows' | 'connections';
+const TABS: Tab[] = ['reviews', 'social', 'sites', 'forms', 'payments', 'receptionist', 'reports', 'workflows', 'connections'];
+const WORKFLOW_TRIGGERS = ['new_lead', 'form_submitted', 'appointment_booked', 'policy_issued', 'payment_paid', 'review_received', 'no_contact'] as const;
+const WORKFLOW_STEP_TYPES = ['task', 'email', 'send_email', 'wait', 'review_request'] as const;
 
 function errText(e: unknown, fallback: string): string {
   if (e instanceof ApiError) return e.message || e.code || fallback;
@@ -553,6 +559,228 @@ function SitesTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: () 
   );
 }
 
+// ---------- Forms and surveys ----------
+const FORM_FIELD_TYPES: GrowthFormFieldType[] = ['text', 'email', 'phone', 'textarea', 'select', 'radio', 'checkbox', 'rating', 'hidden'];
+
+function emptyFormField(key = '', label = '', type: GrowthFormFieldType = 'text', required = false): GrowthFormPayload['fields'][number] {
+  return { key, label, type, required, placeholder: '', options: [], help: '' };
+}
+
+function emptyForm(): GrowthFormPayload {
+  return {
+    name: '', kind: 'form', slug: '', title: '', description: '',
+    submit_label: 'Submit', success_message: 'Thank you! We received your answer.',
+    redirect_url: null, consent_text: 'I agree to be contacted about my request.',
+    require_consent: true, published: false,
+    fields: [
+      emptyFormField('first_name', 'First name', 'text', true),
+      emptyFormField('last_name', 'Last name', 'text', true),
+      emptyFormField('email', 'Email', 'email', true),
+      emptyFormField('phone', 'Phone', 'phone', false),
+      emptyFormField('message', 'How can we help?', 'textarea', false),
+    ],
+  };
+}
+
+function formAnswerText(v: unknown): string {
+  if (Array.isArray(v)) return v.map(String).join(', ');
+  if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+  if (v === null || v === undefined) return '';
+  return String(v);
+}
+
+function FormsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: () => Promise<void>; isAdmin: boolean }) {
+  const { t } = useI18n();
+  const { notice, busy, setBusy, flash } = useAction();
+  const [form, setForm] = useState<GrowthFormPayload>(emptyForm());
+  const [editingId, setEditingId] = useState<string | null>(null);
+
+  const setF = (patch: Partial<GrowthFormPayload>) => setForm((p) => ({ ...p, ...patch }));
+  const setFieldAt = (i: number, patch: Partial<GrowthFormPayload['fields'][number]>) =>
+    setForm((p) => ({ ...p, fields: p.fields.map((f, idx) => (idx === i ? { ...f, ...patch } : f)) }));
+
+  function edit(f: GrowthForm) {
+    setEditingId(f.id);
+    setForm({
+      name: f.name, kind: f.kind, slug: f.slug, title: f.title, description: f.description,
+      submit_label: f.submit_label, success_message: f.success_message, redirect_url: f.redirect_url,
+      fields: f.fields.map((x) => ({ key: x.key, label: x.label, type: x.type, required: x.required, placeholder: x.placeholder, options: x.options, help: x.help })),
+      consent_text: f.consent_text, require_consent: f.require_consent, published: f.published,
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function reset() { setEditingId(null); setForm(emptyForm()); }
+
+  async function save() {
+    setBusy('save');
+    try {
+      const payload: GrowthFormPayload = { ...form, slug: form.slug.trim().toLowerCase(), redirect_url: form.redirect_url?.trim() || null };
+      if (editingId) await api.growthUpdateForm(editingId, payload);
+      else await api.growthCreateForm(payload);
+      flash(t('growth.saved'));
+      reset();
+      await reload();
+    } catch (e) { flash(errText(e, t('growth.error')), true); } finally { setBusy(null); }
+  }
+
+  async function act(key: string, fn: () => Promise<unknown>, okKey: string) {
+    setBusy(key);
+    try { await fn(); flash(t(okKey)); await reload(); }
+    catch (e) { flash(errText(e, t('growth.error')), true); }
+    finally { setBusy(null); }
+  }
+
+  return (
+    <div className="grow-grid">
+      <SetupNote tone="info" title={t('growth.forms.title')} items={[t('growth.forms.sub'), t('growth.forms.hint')]} />
+      {isAdmin ? (
+      <section className="panel panelpad">
+        <h3>{editingId ? t('growth.forms.editTitle') : t('growth.forms.newTitle')}</h3>
+        <div className="sub">{t('growth.forms.sub')}</div>
+        <Notice n={notice} />
+        <div className="grow-form-row">
+          <div className="field"><label htmlFor="gf-name">{t('growth.forms.name')}</label><input id="gf-name" value={form.name} onChange={(e) => setF({ name: e.target.value })} maxLength={120} /></div>
+          <div className="field"><label htmlFor="gf-kind">{t('growth.forms.kind')}</label><select id="gf-kind" value={form.kind} onChange={(e) => setF({ kind: e.target.value as 'form' | 'survey' })}><option value="form">{t('growth.forms.kind.form')}</option><option value="survey">{t('growth.forms.kind.survey')}</option></select></div>
+        </div>
+        <div className="grow-form-row">
+          <div className="field"><label htmlFor="gf-slug">{t('growth.forms.slug')}</label><input id="gf-slug" value={form.slug} onChange={(e) => setF({ slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-') })} placeholder="free-quote" maxLength={60} /></div>
+          <div className="field"><label htmlFor="gf-title">{t('growth.forms.titleLabel')}</label><input id="gf-title" value={form.title} onChange={(e) => setF({ title: e.target.value })} maxLength={160} /></div>
+        </div>
+        <div className="field"><label htmlFor="gf-desc">{t('growth.forms.description')}</label><textarea id="gf-desc" rows={2} value={form.description} onChange={(e) => setF({ description: e.target.value })} maxLength={2000} /></div>
+        <div className="grow-form-row">
+          <div className="field"><label htmlFor="gf-submit">{t('growth.forms.submitLabel')}</label><input id="gf-submit" value={form.submit_label} onChange={(e) => setF({ submit_label: e.target.value })} maxLength={60} /></div>
+          <div className="field"><label htmlFor="gf-success">{t('growth.forms.successMessage')}</label><input id="gf-success" value={form.success_message} onChange={(e) => setF({ success_message: e.target.value })} maxLength={500} /></div>
+        </div>
+        <div className="grow-form-row">
+          <div className="field"><label htmlFor="gf-redirect">{t('growth.forms.redirectUrl')}</label><input id="gf-redirect" value={form.redirect_url ?? ''} onChange={(e) => setF({ redirect_url: e.target.value })} placeholder="https://" maxLength={500} /></div>
+          <div className="field" style={{ display: 'flex', alignItems: 'flex-end', gap: 16, flexWrap: 'wrap' }}>
+            <label className="grow-checks" style={{ margin: 0 }}><input type="checkbox" checked={form.require_consent} onChange={(e) => setF({ require_consent: e.target.checked })} /> {t('growth.forms.requireConsent')}</label>
+            <label className="grow-checks" style={{ margin: 0 }}><input type="checkbox" checked={form.published} onChange={(e) => setF({ published: e.target.checked })} /> {t('growth.forms.published')}</label>
+          </div>
+        </div>
+        {form.require_consent && (
+          <div className="field"><label htmlFor="gf-consent">{t('growth.forms.consentText')}</label><input id="gf-consent" value={form.consent_text} onChange={(e) => setF({ consent_text: e.target.value })} maxLength={500} /></div>
+        )}
+
+        <div className="section-title">{t('growth.forms.fields')}</div>
+        <div className="grow-stack">
+          {form.fields.map((f, i) => (
+            <div className="grow-card" key={i}>
+              <div className="grow-form-row">
+                <div className="field"><label>{t('growth.forms.fieldLabel')}</label><input value={f.label ?? ''} onChange={(e) => setFieldAt(i, { label: e.target.value })} maxLength={120} /></div>
+                <div className="field"><label>{t('growth.forms.fieldKey')}</label><input value={f.key} onChange={(e) => setFieldAt(i, { key: e.target.value.replace(/[^a-zA-Z0-9_]/g, '_') })} maxLength={40} /></div>
+              </div>
+              <div className="grow-form-row">
+                <div className="field"><label>{t('growth.forms.fieldType')}</label><select value={f.type} onChange={(e) => setFieldAt(i, { type: e.target.value as GrowthFormFieldType })}>{FORM_FIELD_TYPES.map((ft) => <option key={ft} value={ft}>{t(`growth.forms.fieldType.${ft}`)}</option>)}</select></div>
+                <div className="field" style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 12 }}>
+                  <label className="grow-checks" style={{ margin: 0 }}><input type="checkbox" checked={Boolean(f.required)} onChange={(e) => setFieldAt(i, { required: e.target.checked })} /> {t('growth.forms.fieldRequired')}</label>
+                  <button type="button" className="btn sm" onClick={() => setF({ fields: form.fields.filter((_, idx) => idx !== i) })}>{t('growth.forms.removeField')}</button>
+                </div>
+              </div>
+              {(['select', 'radio', 'checkbox'] as GrowthFormFieldType[]).includes(f.type) && (
+                <div className="field"><label>{t('growth.forms.fieldOptions')}</label><input value={(f.options ?? []).join(', ')} onChange={(e) => setFieldAt(i, { options: e.target.value.split(',').map((o) => o.trim()).filter(Boolean) })} placeholder="Option one, Option two" /></div>
+              )}
+              {f.type === 'hidden' && (
+                <div className="field"><label>{t('growth.forms.fieldPlaceholder')}</label><input value={f.placeholder ?? ''} onChange={(e) => setFieldAt(i, { placeholder: e.target.value })} maxLength={160} /></div>
+              )}
+            </div>
+          ))}
+        </div>
+        <div className="grow-actions">
+          <button type="button" className="btn" onClick={() => setF({ fields: [...form.fields, emptyFormField(`field_${form.fields.length + 1}`, 'New question', 'text', false)] })} disabled={form.fields.length >= 30}>{t('growth.forms.addField')}</button>
+        </div>
+        <div className="grow-actions">
+          <button type="button" className="btn primary" onClick={() => void save()} disabled={busy === 'save' || !form.name.trim() || !form.slug || form.fields.length === 0}>
+            {busy === 'save' ? t('growth.saving') : editingId ? t('growth.saveChanges') : t('growth.create')}
+          </button>
+          {editingId && <button type="button" className="btn" onClick={reset}>{t('growth.cancel')}</button>}
+        </div>
+      </section>
+      ) : (
+        <div className="panel panelpad"><p className="helper" style={{ margin: 0 }}>{t('growth.adminOnly')}</p></div>
+      )}
+
+      <section className="panel panelpad">
+        <h3>{t('growth.forms.listTitle')}</h3>
+        <div className="sub">{t('growth.forms.listSub')}</div>
+        {data.forms.length === 0 ? (
+          <div className="grow-empty">{t('growth.forms.empty')}</div>
+        ) : (
+          <div className="grow-list">
+            {data.forms.map((f) => (
+              <div className="grow-card" key={f.id}>
+                <div className="grow-card-head">
+                  <div>
+                    <b>{f.name}</b>
+                    <div className="grow-meta">/{f.slug} · {t(`growth.forms.kind.${f.kind}`)}</div>
+                  </div>
+                  <span className={`grow-pill ${f.published ? 'ok' : 'warn'}`}>{f.published ? t('growth.sites.live') : t('growth.sites.draft')}</span>
+                </div>
+                {f.title && f.title !== f.name && <div className="grow-body">{f.title}</div>}
+                <div className="grow-meta">
+                  <span>{t('growth.forms.views')}: {f.views}</span>
+                  <span>{t('growth.forms.submissions')}: {f.submissions}</span>
+                  <span>{f.fields.length} {t('growth.forms.fields')}</span>
+                </div>
+                <div className="grow-actions">
+                  <a className="btn sm" href={`/f/${f.slug}`} target="_blank" rel="noreferrer">{t('growth.open')}</a>
+                  <button type="button" className="btn sm" onClick={async () => { const ok = await copyText(`${origin()}/f/${f.slug}`); flash(ok ? t('growth.copied') : `${origin()}/f/${f.slug}`, !ok); }}>{t('growth.copyLink')}</button>
+                  <button type="button" className="btn sm" onClick={async () => { const code = `<iframe src="${origin()}/f/${f.slug}" width="100%" height="720" style="border:0" title="${f.name.replace(/"/g, '')}"></iframe>`; const ok = await copyText(code); flash(ok ? t('growth.copied') : code, !ok); }}>{t('growth.forms.copyEmbed')}</button>
+                  {isAdmin && (
+                    <>
+                      <button type="button" className="btn sm" onClick={() => edit(f)}>{t('growth.edit')}</button>
+                      <button type="button" className="btn sm" disabled={busy === `pub-${f.id}`} onClick={() => void act(`pub-${f.id}`, () => api.growthUpdateForm(f.id, { published: !f.published }), f.published ? 'growth.sites.unpublished' : 'growth.sites.publishedMsg')}>
+                        {f.published ? t('growth.sites.unpublish') : t('growth.sites.publish')}
+                      </button>
+                      <button type="button" className="btn sm" disabled={busy === `del-${f.id}`} onClick={() => { if (window.confirm(t('growth.forms.confirmDelete'))) void act(`del-${f.id}`, () => api.growthDeleteForm(f.id), 'growth.deleted'); }}>
+                        {t('growth.delete')}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="panel panelpad">
+        <h3>{t('growth.forms.submissionsTitle')}</h3>
+        <div className="sub">{t('growth.forms.submissionsSub')}</div>
+        {data.formSubmissions.length === 0 ? (
+          <div className="grow-empty">{t('growth.forms.submissionsEmpty')}</div>
+        ) : (
+          <div className="grow-list">
+            {data.formSubmissions.map((s) => {
+              const def = data.forms.find((f) => f.id === s.form_id);
+              const entries = Object.entries(s.answers).filter(([, v]) => !(v === '' || v === false || (Array.isArray(v) && v.length === 0)));
+              return (
+                <div className="grow-card" key={s.id}>
+                  <div className="grow-card-head">
+                    <div>
+                      <b>{s.submitter_name || s.submitter_email || s.submitter_phone || t('growth.forms.anonymous')}</b>
+                      <div className="grow-meta">{s.form_name} · {fmtDate(s.created_at)}</div>
+                    </div>
+                    <span className={`grow-pill ${s.lead_id ? 'ok' : 'info'}`}>{s.lead_id ? t('growth.forms.lead') : t('growth.forms.anonymous')}</span>
+                  </div>
+                  {entries.length > 0 && (
+                    <div className="grow-meta" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
+                      {entries.map(([k, v]) => (
+                        <span key={k}><b>{def?.fields.find((f) => f.key === k)?.label ?? k}:</b> {formAnswerText(v)}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
 // ---------- Payments ----------
 function PaymentsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: () => Promise<void>; isAdmin: boolean }) {
   const { t } = useI18n();
@@ -560,18 +788,43 @@ function PaymentsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: 
   const [leadId, setLeadId] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [productId, setProductId] = useState('');
   const [desc, setDesc] = useState('');
   const [amount, setAmount] = useState('');
   const [checkout, setCheckout] = useState(true);
   const [settings, setSettings] = useState<GrowthSettings>(data.settings);
+  const [prodName, setProdName] = useState('');
+  const [prodDesc, setProdDesc] = useState('');
+  const [prodAmount, setProdAmount] = useState('');
+
+  function useProduct(id: string) {
+    setProductId(id);
+    const p = data.products.find((x) => x.id === id);
+    if (p) {
+      setDesc([p.name, p.description].filter(Boolean).join(' — ').slice(0, 300));
+      setAmount((p.amount_cents / 100).toFixed(2));
+    }
+  }
+
+  async function addProduct() {
+    const cents = Math.round(Number(prodAmount) * 100);
+    if (!prodName.trim() || !Number.isFinite(cents) || cents < 50) { flash(t('growth.products.badInput'), true); return; }
+    setBusy('product');
+    try {
+      await api.growthCreateProduct({ name: prodName.trim(), description: prodDesc.trim(), amount_cents: cents });
+      setProdName(''); setProdDesc(''); setProdAmount('');
+      flash(t('growth.products.created'));
+      await reload();
+    } catch (e) { flash(errText(e, t('growth.error')), true); } finally { setBusy(null); }
+  }
 
   async function create() {
-    const cents = Math.round(Number(amount) * 100);
-    if (!Number.isFinite(cents) || cents < 50) { flash(t('growth.payments.badAmount'), true); return; }
+    const cents = productId && !amount ? null : Math.round(Number(amount) * 100);
+    if (cents !== null && (!Number.isFinite(cents) || cents < 50)) { flash(t('growth.payments.badAmount'), true); return; }
     setBusy('create');
     try {
-      await api.growthCreatePayment({ lead_id: leadId || null, customer_name: name || null, customer_email: email || null, description: desc, amount_cents: cents, create_checkout: checkout && onlineReady });
-      setLeadId(''); setName(''); setEmail(''); setDesc(''); setAmount('');
+      await api.growthCreatePayment({ lead_id: leadId || null, product_id: productId || null, customer_name: name || null, customer_email: email || null, description: desc || null, amount_cents: cents, create_checkout: checkout && onlineReady });
+      setLeadId(''); setName(''); setEmail(''); setProductId(''); setDesc(''); setAmount('');
       flash(t('growth.payments.created'));
       await reload();
     } catch (e) { flash(errText(e, t('growth.error')), true); } finally { setBusy(null); }
@@ -624,6 +877,17 @@ function PaymentsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: 
               <div className="field"><label htmlFor="gp-email">{t('growth.reviews.email')}</label><input id="gp-email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} maxLength={320} /></div>
             </div>
           )}
+          {data.products.filter((p) => p.active).length > 0 && (
+            <div className="field">
+              <label htmlFor="gp-product">{t('growth.products.choose')}</label>
+              <select id="gp-product" value={productId} onChange={(e) => useProduct(e.target.value)}>
+                <option value="">{t('growth.products.none')}</option>
+                {data.products.filter((p) => p.active).map((p) => (
+                  <option key={p.id} value={p.id}>{p.name} — {money(p.amount_cents, p.currency)}</option>
+                ))}
+              </select>
+            </div>
+          )}
           <div className="field"><label htmlFor="gp-desc">{t('growth.payments.description')}</label><input id="gp-desc" value={desc} onChange={(e) => setDesc(e.target.value)} maxLength={300} placeholder={t('growth.payments.descPlaceholder')} /></div>
           <div className="grow-form-row">
             <div className="field"><label htmlFor="gp-amount">{t('growth.payments.amount')}</label><input id="gp-amount" type="number" min={0.5} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="150.00" /></div>
@@ -633,7 +897,7 @@ function PaymentsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: 
           </div>
           {!data.status.stripe_configured && <p className="helper">{t('growth.payments.stripeNotSet')}</p>}
           {data.status.stripe_configured && !settings.payments_enabled && <p className="helper">{t('growth.payments.needOnline')}</p>}
-          <button type="button" className="btn primary" onClick={() => void create()} disabled={busy === 'create' || !desc.trim() || !amount}>
+          <button type="button" className="btn primary" onClick={() => void create()} disabled={busy === 'create' || (!desc.trim() && !productId) || (!amount && !productId)}>
             {busy === 'create' ? t('growth.working') : t('growth.payments.create')}
           </button>
         </section>
@@ -652,6 +916,43 @@ function PaymentsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload: 
             </button>
           ) : (
             <p className="helper">{t('growth.adminOnly')}</p>
+          )}
+        </section>
+
+        <section className="panel panelpad">
+          <h3>{t('growth.products.title')}</h3>
+          <div className="sub">{t('growth.products.sub')}</div>
+          {isAdmin && (
+            <>
+              <div className="field"><label htmlFor="gpr-name">{t('growth.products.name')}</label><input id="gpr-name" value={prodName} onChange={(e) => setProdName(e.target.value)} maxLength={160} placeholder={t('growth.products.namePlaceholder')} /></div>
+              <div className="field"><label htmlFor="gpr-desc">{t('growth.products.description')}</label><input id="gpr-desc" value={prodDesc} onChange={(e) => setProdDesc(e.target.value)} maxLength={500} /></div>
+              <div className="grow-form-row">
+                <div className="field"><label htmlFor="gpr-amount">{t('growth.products.price')}</label><input id="gpr-amount" type="number" min={0.5} step="0.01" value={prodAmount} onChange={(e) => setProdAmount(e.target.value)} placeholder="150.00" /></div>
+                <div className="field" style={{ display: 'flex', alignItems: 'flex-end' }}>
+                  <button type="button" className="btn" onClick={() => void addProduct()} disabled={busy === 'product' || !prodName.trim() || !prodAmount}>{busy === 'product' ? t('growth.working') : t('growth.products.add')}</button>
+                </div>
+              </div>
+            </>
+          )}
+          {data.products.length > 0 && (
+            <div className="grow-list" style={{ marginTop: 12 }}>
+              {data.products.map((p) => (
+                <div className="grow-card" key={p.id}>
+                  <div className="grow-card-head">
+                    <div><b>{p.name}</b><div className="grow-meta">{money(p.amount_cents, p.currency)}{p.description ? ` · ${p.description}` : ''}</div></div>
+                    <span className={`grow-pill ${p.active ? 'ok' : 'warn'}`}>{p.active ? t('growth.products.active') : t('growth.products.inactive')}</span>
+                  </div>
+                  {isAdmin && (
+                    <div className="grow-actions">
+                      {p.active && <button type="button" className="btn sm" onClick={() => { setProductId(p.id); setDesc([p.name, p.description].filter(Boolean).join(' — ').slice(0, 300)); setAmount((p.amount_cents / 100).toFixed(2)); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>{t('growth.products.use')}</button>}
+                      <button type="button" className="btn sm" disabled={busy === `prod-${p.id}`} onClick={() => void act(`prod-${p.id}`, () => api.growthUpdateProduct(p.id, { active: !p.active }), 'growth.saved')}>
+                        {p.active ? t('growth.reports.turnOff') : t('growth.reports.turnOn')}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
           )}
         </section>
       </div>
@@ -795,6 +1096,17 @@ function ReceptionistTab({ data, reload, isAdmin }: { data: GrowthOverview; relo
           ) : (
             <div className="grow-msg">{t('growth.receptionist.turnOnFirst')}</div>
           )}
+        </section>
+
+        <section className="panel panelpad">
+          <h3>{t('growth.receptionist.widgetTitle')}</h3>
+          <div className="sub">{t('growth.receptionist.widgetSub')}</div>
+          <Notice n={notice} />
+          <div className="copyrow">
+            <input readOnly value={`<script src="${origin()}/api/v1/receptionist/widget.js" async></script>`} onFocus={(e) => e.currentTarget.select()} aria-label={t('growth.receptionist.widgetTitle')} />
+            <button type="button" className="btn sm primary" onClick={async () => { const code = `<script src="${origin()}/api/v1/receptionist/widget.js" async></script>`; const ok = await copyText(code); flash(ok ? t('growth.copied') : code, !ok); }}>{t('growth.receptionist.copyWidget')}</button>
+          </div>
+          <p className="helper">{t('growth.receptionist.widgetHint')}</p>
         </section>
       </div>
 
@@ -943,6 +1255,67 @@ function WorkflowsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload:
   const { notice, busy, setBusy, flash } = useAction();
   const [prompt, setPrompt] = useState('');
   const [draft, setDraft] = useState<WorkflowDraft | null>(null);
+  const [editingWorkflowId, setEditingWorkflowId] = useState<string | null>(null);
+  const [wfName, setWfName] = useState('');
+  const [wfTrigger, setWfTrigger] = useState<Workflow['trigger_type']>('new_lead');
+  const [wfSteps, setWfSteps] = useState<WorkflowStep[]>([]);
+  const [wfEnabled, setWfEnabled] = useState(false);
+
+  function resetBuilder() {
+    setEditingWorkflowId(null); setWfName(''); setWfTrigger('new_lead'); setWfSteps([]); setWfEnabled(false);
+  }
+
+  function editWorkflow(w: Workflow) {
+    setEditingWorkflowId(w.id);
+    setWfName(w.name);
+    setWfTrigger(w.trigger_type);
+    setWfSteps(w.steps.map((s) => ({ ...s })));
+    setWfEnabled(w.enabled);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function addManualStep(type: WorkflowStep['type']) {
+    const step: WorkflowStep = type === 'wait'
+      ? { type: 'wait', delay_days: 1 }
+      : type === 'task'
+        ? { type: 'task', title: 'Call {{first_name}}' }
+        : type === 'review_request'
+          ? { type: 'review_request' }
+          : { type, subject: type === 'send_email' ? 'Checking in' : 'Checking in', body: 'Hi {{first_name}}, I wanted to follow up on your request. When is a good time for a short call?' };
+    setWfSteps((p) => (p.length >= 10 ? p : [...p, step]));
+  }
+
+  function updateManualStep(i: number, patch: Partial<WorkflowStep>) {
+    setWfSteps((p) => p.map((s, idx) => (idx === i ? { ...s, ...patch } : s)));
+  }
+
+  function moveManualStep(i: number, dir: -1 | 1) {
+    setWfSteps((p) => {
+      const j = i + dir;
+      if (j < 0 || j >= p.length) return p;
+      const next = [...p];
+      [next[i], next[j]] = [next[j], next[i]];
+      return next;
+    });
+  }
+
+  async function saveManualWorkflow() {
+    if (!wfName.trim() || wfSteps.length === 0) return;
+    setBusy('manual');
+    try {
+      const payload = {
+        name: wfName.trim(),
+        trigger_type: wfTrigger,
+        steps: wfSteps as unknown as Record<string, unknown>[],
+        enabled: wfEnabled,
+      };
+      if (editingWorkflowId) await api.growthUpdateWorkflow(editingWorkflowId, payload);
+      else await api.growthCreateWorkflow(payload);
+      flash(t('growth.workflows.updated'));
+      resetBuilder();
+      await reload();
+    } catch (e) { flash(errText(e, t('growth.error')), true); } finally { setBusy(null); }
+  }
 
   async function generate() {
     setBusy('ai');
@@ -994,6 +1367,62 @@ function WorkflowsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload:
         items={[t('growth.setup.workflowsInfo1'), t('growth.setup.workflowsInfo2')]}
       />
       <div className="grow-stack">
+        {isAdmin && (
+        <section className="panel panelpad">
+          <h3>{t('growth.workflows.manualTitle')}</h3>
+          <div className="sub">{t('growth.workflows.manualSub')}</div>
+          <Notice n={notice} />
+          <div className="grow-form-row">
+            <div className="field"><label htmlFor="wf-name">{t('growth.workflows.name')}</label><input id="wf-name" value={wfName} onChange={(e) => setWfName(e.target.value)} maxLength={120} /></div>
+            <div className="field"><label htmlFor="wf-trigger">{t('growth.workflows.triggerLabel')}</label><select id="wf-trigger" value={wfTrigger} onChange={(e) => setWfTrigger(e.target.value as Workflow['trigger_type'])}>{WORKFLOW_TRIGGERS.map((tr) => <option key={tr} value={tr}>{t(`growth.workflows.trigger.${tr}`)}</option>)}</select></div>
+          </div>
+          {wfSteps.length === 0 && <div className="grow-empty">{t('growth.workflows.stepsEmpty')}</div>}
+          <div className="grow-stack">
+            {wfSteps.map((s, i) => (
+              <div className="grow-card" key={i}>
+                <div className="grow-card-head">
+                  <b>{i + 1}. {t(`growth.workflows.step.${s.type}`)}{s.delay_days ? ` · ${s.delay_days}d` : ''}</b>
+                  <div className="grow-actions" style={{ margin: 0 }}>
+                    <button type="button" className="btn sm" onClick={() => moveManualStep(i, -1)} disabled={i === 0} title={t('growth.workflows.moveUp')}>↑</button>
+                    <button type="button" className="btn sm" onClick={() => moveManualStep(i, 1)} disabled={i === wfSteps.length - 1} title={t('growth.workflows.moveDown')}>↓</button>
+                    <button type="button" className="btn sm" onClick={() => setWfSteps((p) => p.filter((_, idx) => idx !== i))}>{t('growth.workflows.removeStep')}</button>
+                  </div>
+                </div>
+                {s.type === 'wait' && (
+                  <div className="field"><label>{t('growth.workflows.stepDays')}</label><input type="number" min={1} max={30} value={s.delay_days ?? 1} onChange={(e) => updateManualStep(i, { delay_days: Math.max(1, Math.min(30, Number(e.target.value) || 1)) })} /></div>
+                )}
+                {s.type === 'task' && (
+                  <div className="field"><label>{t('growth.workflows.stepTitle')}</label><input value={s.title ?? ''} onChange={(e) => updateManualStep(i, { title: e.target.value })} maxLength={200} /></div>
+                )}
+                {(s.type === 'email' || s.type === 'send_email') && (
+                  <>
+                    <div className="field"><label>{t('growth.workflows.stepSubject')}</label><input value={s.subject ?? ''} onChange={(e) => updateManualStep(i, { subject: e.target.value })} maxLength={200} /></div>
+                    <div className="field"><label>{t('growth.workflows.stepBody')}</label><textarea rows={3} value={s.body ?? ''} onChange={(e) => updateManualStep(i, { body: e.target.value })} maxLength={2000} /></div>
+                    {s.type === 'send_email' && <p className="helper">{t('growth.workflows.sendEmailHint')}</p>}
+                  </>
+                )}
+                {s.type === 'review_request' && <p className="helper">{t('growth.workflows.reviewHint')}</p>}
+              </div>
+            ))}
+          </div>
+          <div className="grow-actions">
+            {WORKFLOW_STEP_TYPES.map((st) => (
+              <button key={st} type="button" className="btn sm" onClick={() => addManualStep(st)} disabled={wfSteps.length >= 10}>{t('growth.workflows.addStep')}: {t(`growth.workflows.step.${st}`)}</button>
+            ))}
+          </div>
+          <div className="grow-form-row" style={{ alignItems: 'flex-end' }}>
+            <div className="field" style={{ marginBottom: 0 }}>
+              <label className="grow-checks" style={{ margin: 0 }}><input type="checkbox" checked={wfEnabled} onChange={(e) => setWfEnabled(e.target.checked)} /> {t('growth.reports.on')}</label>
+            </div>
+            <div className="grow-actions" style={{ margin: 0 }}>
+              <button type="button" className="btn primary" onClick={() => void saveManualWorkflow()} disabled={busy === 'manual' || !wfName.trim() || wfSteps.length === 0}>
+                {busy === 'manual' ? t('growth.saving') : t('growth.workflows.saveWorkflow')}
+              </button>
+              {editingWorkflowId && <button type="button" className="btn" onClick={resetBuilder}>{t('growth.cancel')}</button>}
+            </div>
+          </div>
+        </section>
+        )}
         {isAdmin && (
         <section className="panel panelpad">
           <h3>{t('growth.workflows.buildTitle')} <Hint title={t('growth.hintTitle')} text={t('growth.workflows.hint')}><span className="hint-q" aria-hidden="true">?</span></Hint></h3>
@@ -1134,6 +1563,7 @@ function WorkflowsTab({ data, reload, isAdmin }: { data: GrowthOverview; reload:
                   <button type="button" className="btn sm primary" disabled={busy === `run-${w.id}`} onClick={() => void run(w)}>
                     {busy === `run-${w.id}` ? t('growth.working') : t('growth.workflows.runNow')}
                   </button>
+                  <button type="button" className="btn sm" onClick={() => editWorkflow(w)}>{t('growth.edit')}</button>
                   <button type="button" className="btn sm" disabled={busy === `tog-${w.id}`} onClick={() => void act(`tog-${w.id}`, () => api.growthUpdateWorkflow(w.id, { enabled: !w.enabled }), 'growth.saved')}>
                     {w.enabled ? t('growth.reports.turnOff') : t('growth.reports.turnOn')}
                   </button>
@@ -1319,13 +1749,14 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
         reviews: data.reviews.length,
         social: data.social.length,
         sites: data.pages.length,
+        forms: data.forms.length,
         payments: data.payments.length,
         receptionist: data.inquiries.length,
         reports: data.schedules.length,
         workflows: data.workflows.length,
         connections: 0,
       }
-    : { reviews: 0, social: 0, sites: 0, payments: 0, receptionist: 0, reports: 0, workflows: 0, connections: 0 };
+    : { reviews: 0, social: 0, sites: 0, forms: 0, payments: 0, receptionist: 0, reports: 0, workflows: 0, connections: 0 };
   const socialReady = data ? data.status.social_webhook_configured || data.status.social_worker_configured : false;
 
   return (
@@ -1412,6 +1843,7 @@ export function GrowthPage({ role, initialTab }: { role: string; initialTab?: st
           {tab === 'reviews' && <ReviewsTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'social' && <SocialTab data={data} reload={reload} />}
           {tab === 'sites' && <SitesTab data={data} reload={reload} isAdmin={isAdmin} />}
+          {tab === 'forms' && <FormsTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'payments' && <PaymentsTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'receptionist' && <ReceptionistTab data={data} reload={reload} isAdmin={isAdmin} />}
           {tab === 'reports' && <ReportsTab data={data} reload={reload} isAdmin={isAdmin} />}

@@ -39,25 +39,32 @@ export async function runMigrations(target: Client): Promise<string[]> {
     .sort();
 
   const applied: string[] = [];
-  for (const file of files) {
-    if (done.has(file)) continue;
-    const sql = fs.readFileSync(path.join(config.migrationsDir, file), 'utf8');
-    const tx = await target.transaction('write');
-    try {
-      await tx.executeMultiple(sql);
-      await tx.execute({ sql: 'insert into schema_migrations (name) values (?)', args: [file] });
-      await tx.commit();
-      applied.push(file);
-    } catch (err) {
+  // Table rebuilds (for example, widening a CHECK constraint) need foreign keys off.
+  // Turn enforcement back on after all pending migrations finish.
+  await target.execute('PRAGMA foreign_keys = OFF');
+  try {
+    for (const file of files) {
+      if (done.has(file)) continue;
+      const sql = fs.readFileSync(path.join(config.migrationsDir, file), 'utf8');
+      const tx = await target.transaction('write');
       try {
-        await tx.rollback();
-      } catch {
-        // ignore rollback errors
+        await tx.executeMultiple(sql);
+        await tx.execute({ sql: 'insert into schema_migrations (name) values (?)', args: [file] });
+        await tx.commit();
+        applied.push(file);
+      } catch (err) {
+        try {
+          await tx.rollback();
+        } catch {
+          // ignore rollback errors
+        }
+        throw new Error(`Migration ${file} failed: ${(err as Error).message}`);
+      } finally {
+        tx.close();
       }
-      throw new Error(`Migration ${file} failed: ${(err as Error).message}`);
-    } finally {
-      tx.close();
     }
+  } finally {
+    await target.execute('PRAGMA foreign_keys = ON');
   }
   return applied;
 }

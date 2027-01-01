@@ -2298,6 +2298,16 @@ export const api = {
   growthUpdateSite: (id: string, payload: Partial<LandingPagePayload>) =>
     request<{ page: LandingPage }>(`/api/growth/sites/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   growthDeleteSite: (id: string) => request<{ ok: true }>(`/api/growth/sites/${id}`, { method: 'DELETE' }),
+  growthCreateForm: (payload: GrowthFormPayload) =>
+    request<{ form: GrowthForm }>('/api/growth/forms', { method: 'POST', body: JSON.stringify(payload) }),
+  growthUpdateForm: (id: string, payload: Partial<GrowthFormPayload>) =>
+    request<{ form: GrowthForm }>(`/api/growth/forms/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  growthDeleteForm: (id: string) => request<{ ok: true }>(`/api/growth/forms/${id}`, { method: 'DELETE' }),
+  growthCreateProduct: (payload: GrowthProductPayload) =>
+    request<{ product: GrowthProduct }>('/api/growth/products', { method: 'POST', body: JSON.stringify(payload) }),
+  growthUpdateProduct: (id: string, payload: Partial<GrowthProductPayload>) =>
+    request<{ product: GrowthProduct }>(`/api/growth/products/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  growthDeleteProduct: (id: string) => request<{ ok: true }>(`/api/growth/products/${id}`, { method: 'DELETE' }),
   growthCreatePayment: (payload: PaymentPayload) =>
     request<{ payment: PaymentRequest }>('/api/growth/payments', { method: 'POST', body: JSON.stringify(payload) }),
   growthSyncPayment: (id: string) => request<{ payment: PaymentRequest }>(`/api/growth/payments/${id}/sync`, { method: 'POST' }),
@@ -2317,7 +2327,7 @@ export const api = {
     request<{ workflow: Workflow }>(`/api/growth/workflows/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   growthDeleteWorkflow: (id: string) => request<{ ok: true }>(`/api/growth/workflows/${id}`, { method: 'DELETE' }),
   growthRunWorkflow: (id: string) =>
-    request<{ summary: string; tasks: number; reviews: number; leads: number }>(`/api/growth/workflows/${id}/run`, { method: 'POST' }),
+    request<{ summary: string; tasks: number; reviews: number; emails?: number; leads: number }>(`/api/growth/workflows/${id}/run`, { method: 'POST' }),
   growthUpdateInquiry: (id: string, status: 'open' | 'done') =>
     request<{ ok: true }>(`/api/growth/inquiries/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
 };
@@ -2447,9 +2457,89 @@ export interface LandingPagePayload {
   published?: boolean;
 }
 
+export type GrowthFormFieldType = 'text' | 'email' | 'phone' | 'textarea' | 'select' | 'radio' | 'checkbox' | 'rating' | 'hidden';
+
+export interface GrowthFormField {
+  key: string;
+  label: string;
+  type: GrowthFormFieldType;
+  required: boolean;
+  placeholder: string;
+  options: string[];
+  help: string;
+}
+
+export interface GrowthForm {
+  id: string;
+  name: string;
+  kind: 'form' | 'survey';
+  slug: string;
+  title: string;
+  description: string;
+  submit_label: string;
+  success_message: string;
+  redirect_url: string | null;
+  fields: GrowthFormField[];
+  consent_text: string;
+  require_consent: boolean;
+  published: boolean;
+  views: number;
+  submissions: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GrowthFormPayload {
+  name: string;
+  kind: 'form' | 'survey';
+  slug: string;
+  title: string;
+  description: string;
+  submit_label: string;
+  success_message: string;
+  redirect_url: string | null;
+  fields: { key: string; label: string; type: GrowthFormFieldType; required?: boolean; placeholder?: string | null; options?: string[] | null; help?: string | null }[];
+  consent_text: string;
+  require_consent: boolean;
+  published: boolean;
+}
+
+export interface GrowthFormSubmission {
+  id: string;
+  form_id: string;
+  form_name: string;
+  form_kind: 'form' | 'survey';
+  lead_id: string | null;
+  answers: Record<string, unknown>;
+  submitter_name: string | null;
+  submitter_email: string | null;
+  submitter_phone: string | null;
+  created_at: string;
+}
+
+export interface GrowthProduct {
+  id: string;
+  name: string;
+  description: string;
+  amount_cents: number;
+  currency: string;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GrowthProductPayload {
+  name: string;
+  description?: string;
+  amount_cents: number;
+  currency?: string;
+  active?: boolean;
+}
+
 export interface PaymentRequest {
   id: string;
   lead_id: string | null;
+  product_id: string | null;
   customer_name: string;
   customer_email: string | null;
   description: string;
@@ -2465,10 +2555,11 @@ export interface PaymentRequest {
 
 export interface PaymentPayload {
   lead_id?: string | null;
+  product_id?: string | null;
   customer_name?: string | null;
   customer_email?: string | null;
-  description: string;
-  amount_cents: number;
+  description?: string | null;
+  amount_cents?: number | null;
   currency?: string;
   create_checkout?: boolean;
 }
@@ -2493,7 +2584,7 @@ export interface ReportSchedulePayload {
 }
 
 export interface WorkflowStep {
-  type: 'task' | 'email' | 'wait' | 'review_request';
+  type: 'task' | 'email' | 'wait' | 'send_email' | 'review_request';
   title?: string;
   subject?: string;
   body?: string;
@@ -2503,7 +2594,7 @@ export interface WorkflowStep {
 export interface Workflow {
   id: string;
   name: string;
-  trigger_type: 'new_lead' | 'appointment_booked' | 'policy_issued' | 'no_contact';
+  trigger_type: 'new_lead' | 'form_submitted' | 'appointment_booked' | 'policy_issued' | 'payment_paid' | 'review_received' | 'no_contact';
   prompt: string;
   steps: WorkflowStep[];
   enabled: boolean;
@@ -2532,6 +2623,9 @@ export interface GrowthOverview {
   reviews: ReviewRequest[];
   social: SocialPost[];
   pages: LandingPage[];
+  forms: GrowthForm[];
+  formSubmissions: GrowthFormSubmission[];
+  products: GrowthProduct[];
   payments: PaymentRequest[];
   inquiries: Record<string, unknown>[];
   schedules: ReportSchedule[];

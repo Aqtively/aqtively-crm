@@ -11,6 +11,7 @@ import { getBranding } from './branding.js';
 import { buildDigestData, digestText } from './automations.js';
 import { aiDraft, aiDraftJson } from './ai.js';
 import { searchKnowledge } from './knowledge.js';
+import { listFormSubmissions, listGrowthForms } from './growthForms.js';
 
 /**
  * Growth suite: reviews, social planner, landing pages, payments, AI receptionist,
@@ -26,7 +27,7 @@ const addDaysIso = (days: number, fromMs = Date.now()) => new Date(fromMs + Math
 export const SOCIAL_CHANNELS = ['facebook', 'instagram', 'linkedin', 'google_business', 'x', 'tiktok', 'youtube'] as const;
 export type SocialChannel = (typeof SOCIAL_CHANNELS)[number];
 
-export const WORKFLOW_TRIGGERS = ['new_lead', 'appointment_booked', 'policy_issued', 'no_contact'] as const;
+export const WORKFLOW_TRIGGERS = ['new_lead', 'form_submitted', 'appointment_booked', 'policy_issued', 'payment_paid', 'review_received', 'no_contact'] as const;
 export type WorkflowTrigger = (typeof WORKFLOW_TRIGGERS)[number];
 
 // ---------- settings ----------
@@ -337,14 +338,14 @@ async function senderMailbox(client: Db, tenantId: string): Promise<{ id: string
   return (res.rows[0] as { id: string; email_address: string } | undefined) ?? null;
 }
 
-async function queueAgencyEmail(client: Db, tenantId: string, recipient: string, subject: string, body: string): Promise<boolean> {
+async function queueAgencyEmail(client: Db, tenantId: string, recipient: string, subject: string, body: string, leadId: string | null = null): Promise<boolean> {
   const box = await senderMailbox(client, tenantId);
   if (!box) return false;
   const now = nowIso();
   await client.query(
-    `insert into email_jobs (id, tenant_id, kind, status, mailbox_id, recipient_email, recipient_name, subject, body, created_at, updated_at)
-     values ($1, $2, 'alert', 'queued', $3, $4, $5, $6, $7, $8, $8)`,
-    [uuid(), tenantId, box.id, recipient, null, subject, body, now],
+    `insert into email_jobs (id, tenant_id, kind, status, mailbox_id, recipient_email, recipient_name, subject, body, lead_id, created_at, updated_at)
+     values ($1, $2, 'alert', 'queued', $3, $4, $5, $6, $7, $8, $9, $9)`,
+    [uuid(), tenantId, box.id, recipient, null, subject, body, leadId, now],
   );
   return true;
 }
@@ -626,6 +627,7 @@ export async function submitReview(
     "update review_requests set rating = $1, feedback = $2, status = 'reviewed', responded_at = $3 where id = $4 and tenant_id = $5",
     [input.rating, input.feedback?.trim() || null, nowIso(), row.id, tenantId],
   );
+  if (row.lead_id) await enrollLeadInTriggerWorkflows(client, tenantId, 'review_received', String(row.lead_id)).catch(() => 0);
   const settings = await getGrowthSettings(client, tenantId);
   return { ok: true, links: { google: settings.google_review_url, facebook: settings.facebook_review_url } };
 }
@@ -1244,6 +1246,7 @@ export async function submitLandingPage(
     },
   );
   await client.query('update landing_pages set submissions = submissions + 1 where id = $1 and tenant_id = $2', [page.id, tenantId]);
+  await enrollLeadInTriggerWorkflows(client, tenantId, 'new_lead', created.leadId).catch(() => 0);
   return { ok: true, lead_id: created.leadId, thank_you: String(page.thank_you || 'Thank you! We will contact you soon.') };
 }
 
@@ -1306,11 +1309,98 @@ else{m.className='msg err';m.textContent=(res.j&&res.j.message)||'Please check t
 </body></html>`;
 }
 
-// ---------- payments ----------
+// ---------- products and payments ----------
+
+export interface GrowthProduct {
+  id: string;
+  name: string;
+  description: string;
+  amount_cents: number;
+  currency: string;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapProduct(r: Record<string, any>): GrowthProduct {
+  return {
+    id: String(r.id),
+    name: String(r.name ?? ''),
+    description: String(r.description ?? ''),
+    amount_cents: Number(r.amount_cents ?? 0),
+    currency: String(r.currency ?? 'usd'),
+    active: Boolean(r.active),
+    created_at: String(r.created_at),
+    updated_at: String(r.updated_at ?? r.created_at),
+  };
+}
+
+export const growthProductSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  description: z.string().trim().max(500).optional().default(''),
+  amount_cents: z.coerce.number().int().min(50).max(10_000_000),
+  currency: z.string().trim().min(3).max(3).regex(/^[a-zA-Z]{3}$/).optional().default('usd'),
+  active: z.boolean().optional().default(true),
+});
+
+export const growthProductUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(160).optional(),
+  description: z.string().trim().max(500).optional(),
+  amount_cents: z.coerce.number().int().min(50).max(10_000_000).optional(),
+  currency: z.string().trim().min(3).max(3).regex(/^[a-zA-Z]{3}$/).optional(),
+  active: z.boolean().optional(),
+});
+
+export async function listProducts(client: Db, tenantId: string): Promise<GrowthProduct[]> {
+  const res = await client.query('select * from growth_products where tenant_id = $1 order by active desc, created_at desc limit 200', [tenantId]);
+  return res.rows.map(mapProduct);
+}
+
+export async function createProduct(
+  client: Db,
+  tenantId: string,
+  input: z.infer<typeof growthProductSchema>,
+  userId: string | null,
+): Promise<GrowthProduct> {
+  const id = uuid();
+  const now = nowIso();
+  await client.query(
+    `insert into growth_products (id, tenant_id, name, description, amount_cents, currency, active, created_by, created_at, updated_at)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)`,
+    [id, tenantId, input.name, input.description ?? '', input.amount_cents, (input.currency || 'usd').toLowerCase(), input.active === false ? 0 : 1, userId, now],
+  );
+  const row = await client.query('select * from growth_products where id = $1 and tenant_id = $2', [id, tenantId]);
+  return mapProduct(row.rows[0]);
+}
+
+export async function updateProduct(
+  client: Db,
+  tenantId: string,
+  id: string,
+  input: z.infer<typeof growthProductUpdateSchema>,
+): Promise<GrowthProduct> {
+  const cur = await client.query('select * from growth_products where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
+  if (!cur.rows[0]) throw new DomainError('not_found', 404, 'Product not found.');
+  const p = mapProduct(cur.rows[0]);
+  await client.query(
+    'update growth_products set name = $3, description = $4, amount_cents = $5, currency = $6, active = $7, updated_at = $8 where id = $1 and tenant_id = $2',
+    [id, tenantId, input.name ?? p.name, input.description ?? p.description, input.amount_cents ?? p.amount_cents,
+      (input.currency ?? p.currency).toLowerCase(), (input.active ?? p.active) ? 1 : 0, nowIso()],
+  );
+  const next = await client.query('select * from growth_products where id = $1 and tenant_id = $2', [id, tenantId]);
+  return mapProduct(next.rows[0]);
+}
+
+export async function deleteProduct(client: Db, tenantId: string, id: string): Promise<{ ok: true }> {
+  const res = await client.query('update growth_products set active = 0, updated_at = $1 where id = $2 and tenant_id = $3', [nowIso(), id, tenantId]);
+  if (res.rowCount === 0) throw new DomainError('not_found', 404, 'Product not found.');
+  return { ok: true };
+}
 
 export interface PaymentRequest {
   id: string;
   lead_id: string | null;
+  product_id: string | null;
   customer_name: string;
   customer_email: string | null;
   description: string;
@@ -1328,6 +1418,7 @@ function mapPayment(r: Record<string, any>): PaymentRequest {
   return {
     id: String(r.id),
     lead_id: (r.lead_id as string | null) ?? null,
+    product_id: (r.product_id as string | null) ?? null,
     customer_name: String(r.customer_name ?? ''),
     customer_email: (r.customer_email as string | null) ?? null,
     description: String(r.description ?? ''),
@@ -1349,12 +1440,15 @@ export async function listPayments(client: Db, tenantId: string): Promise<Paymen
 
 export const paymentCreateSchema = z.object({
   lead_id: z.string().trim().max(64).optional().nullable(),
+  product_id: z.string().trim().max(64).optional().nullable(),
   customer_name: z.string().trim().max(160).optional().nullable(),
   customer_email: z.string().trim().max(320).optional().nullable(),
-  description: z.string().trim().min(1).max(300),
-  amount_cents: z.coerce.number().int().min(50).max(10_000_000),
+  description: z.string().trim().max(300).optional().nullable(),
+  amount_cents: z.coerce.number().int().min(50).max(10_000_000).optional().nullable(),
   currency: z.string().trim().min(3).max(3).optional(),
   create_checkout: z.boolean().optional(),
+}).refine((v) => Boolean(v.product_id) || (Boolean(v.description && v.description.trim()) && typeof v.amount_cents === 'number'), {
+  message: 'Choose a product or enter a description and an amount.',
 });
 
 /** Network call only. Run this outside a database transaction so a slow Stripe reply cannot lock writes. */
@@ -1444,7 +1538,22 @@ export async function createPaymentRequest(
     if (!isEmail(email)) throw new DomainError('invalid_email', 422, 'Add a valid customer email.');
     emailNorm = normalizeEmail(email);
   }
-  const currency = /^[a-z]{3}$/.test(input.currency ?? 'usd') ? (input.currency ?? 'usd').toLowerCase() : 'usd';
+  let description = String(input.description ?? '').trim();
+  let amountCents = input.amount_cents ?? null;
+  let currency = /^[a-z]{3}$/i.test(input.currency ?? 'usd') ? (input.currency ?? 'usd').toLowerCase() : 'usd';
+  const productId = input.product_id?.trim() || null;
+  if (productId) {
+    const prod = await client.query('select * from growth_products where id = $1 and tenant_id = $2 and active = 1 limit 1', [productId, tenantId]);
+    if (!prod.rows[0]) throw new DomainError('product_not_found', 404, 'Product not found or not active.');
+    const p = mapProduct(prod.rows[0]);
+    if (!description) description = [p.name, p.description].filter(Boolean).join(' — ').slice(0, 300);
+    if (amountCents === null) amountCents = p.amount_cents;
+    if (!input.currency) currency = p.currency;
+  }
+  if (!description) throw new DomainError('description_required', 422, 'Add a payment description.');
+  if (amountCents === null || !Number.isFinite(amountCents) || amountCents < 50) {
+    throw new DomainError('amount_required', 422, 'Add a valid amount.');
+  }
   if (input.create_checkout) {
     const cfg = await getGrowthProviderConfig(client, tenantId);
     if (!cfg.stripeKey) throw new DomainError('stripe_not_configured', 409, 'Add your Stripe secret key in Growth settings to take card payments online.');
@@ -1454,14 +1563,14 @@ export async function createPaymentRequest(
   const id = uuid();
   const token = crypto.randomBytes(18).toString('hex');
   await client.query(
-    `insert into payment_requests (id, tenant_id, lead_id, customer_name, customer_email, description, amount_cents, currency, token, created_by, created_at, updated_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)`,
-    [id, tenantId, leadId, name, emailNorm, input.description, input.amount_cents, currency, token, userId, nowIso()],
+    `insert into payment_requests (id, tenant_id, lead_id, product_id, customer_name, customer_email, description, amount_cents, currency, token, created_by, created_at, updated_at)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)`,
+    [id, tenantId, leadId, productId, name, emailNorm, description, amountCents, currency, token, userId, nowIso()],
   );
   await client.query(
     `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
      values ($1, 'user', $2, 'growth.payment_requested', 'payment_request', $3, $4, $5)`,
-    [tenantId, userId, id, JSON.stringify({ amount_cents: input.amount_cents, currency, lead_id: leadId }), ip ?? null],
+    [tenantId, userId, id, JSON.stringify({ amount_cents: amountCents, currency, lead_id: leadId, product_id: productId }), ip ?? null],
   );
   const row = await client.query('select * from payment_requests where id = $1 and tenant_id = $2', [id, tenantId]);
   return mapPayment(row.rows[0]);
@@ -1504,6 +1613,7 @@ export async function applyStripePaid(client: Db, tenantId: string, id: string):
       "update payment_requests set status = 'paid', paid_at = $1, updated_at = $1 where id = $2 and tenant_id = $3",
       [nowIso(), id, tenantId],
     );
+    if (row.lead_id) await enrollLeadInTriggerWorkflows(client, tenantId, 'payment_paid', String(row.lead_id)).catch(() => 0);
   }
   const next = await client.query('select * from payment_requests where id = $1 and tenant_id = $2', [id, tenantId]);
   return mapPayment(next.rows[0]);
@@ -1512,10 +1622,14 @@ export async function applyStripePaid(client: Db, tenantId: string, id: string):
 export async function markPaymentPaid(client: Db, tenantId: string, id: string, userId: string | null, ip?: string | null): Promise<PaymentRequest> {
   const cur = await client.query('select * from payment_requests where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
   if (!cur.rows[0]) throw new DomainError('not_found', 404, 'Payment request not found.');
+  const wasPaid = cur.rows[0].status === 'paid';
   await client.query(
     "update payment_requests set status = 'paid', paid_at = coalesce(paid_at, $1), updated_at = $1 where id = $2 and tenant_id = $3",
     [nowIso(), id, tenantId],
   );
+  if (!wasPaid && cur.rows[0].lead_id) {
+    await enrollLeadInTriggerWorkflows(client, tenantId, 'payment_paid', String(cur.rows[0].lead_id)).catch(() => 0);
+  }
   await client.query(
     `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, ip)
      values ($1, 'user', $2, 'growth.payment_marked_paid', 'payment_request', $3, $4)`,
@@ -1771,7 +1885,7 @@ export async function runDueReportSchedules(client: Db, tenantId: string): Promi
 // ---------- AI workflows ----------
 
 export interface WorkflowStep {
-  type: 'task' | 'email' | 'wait' | 'review_request';
+  type: 'task' | 'email' | 'wait' | 'send_email' | 'review_request';
   title?: string;
   subject?: string;
   body?: string;
@@ -1796,7 +1910,7 @@ function sanitizeSteps(raw: unknown): WorkflowStep[] {
     if (!item || typeof item !== 'object') continue;
     const o = item as Record<string, unknown>;
     const type = String(o.type ?? '');
-    if (!['task', 'email', 'wait', 'review_request'].includes(type)) continue;
+    if (!['task', 'email', 'wait', 'send_email', 'review_request'].includes(type)) continue;
     const step: WorkflowStep = { type: type as WorkflowStep['type'] };
     if (typeof o.title === 'string') step.title = o.title.slice(0, 200);
     if (typeof o.subject === 'string') step.subject = o.subject.slice(0, 200);
@@ -1860,8 +1974,8 @@ export async function draftWorkflow(
   const cfg = await providerConfigForTenant(tenantId);
   const { obj, model } = await tenantAiDraftJson(
     cfg,
-    'You build simple follow-up workflows for a life-insurance CRM. Choose one trigger: new_lead, appointment_booked, policy_issued, no_contact. ' +
-      'Choose 2 to 6 steps in order from these types only: "wait" (delay_days 1-30), "task" (title for the agent), "email" (subject and body draft for the agent to review; it does not send email), "review_request" (create a review request; use it only when trigger_type is policy_issued). ' +
+    'You build simple follow-up workflows for a life-insurance CRM. Choose one trigger: new_lead, form_submitted, appointment_booked, policy_issued, payment_paid, review_received, no_contact. ' +
+      'Choose 2 to 6 steps in order from these types only: "wait" (delay_days 1-30), "task" (title for the agent), "email" (subject and body draft for the agent to review; it does not send email), "send_email" (sends a real email from the agency mailbox when the workflow is enabled), "review_request" (create a review request; use it only when trigger_type is policy_issued). ' +
       'Never invent rates, carrier facts, or guaranteed outcomes. Return ONLY JSON in this shape: ' +
       '{"name":"short name","trigger_type":"new_lead","summary":"one sentence","steps":[{"type":"wait","delay_days":1},{"type":"task","title":"Call the new lead"}]}',
     `Owner request: ${input.prompt}`,
@@ -1966,6 +2080,7 @@ function fillLeadTokens(text: string, lead: WorkflowLead): string {
 interface WorkflowAdvanceResult {
   tasks: number;
   reviews: number;
+  emails: number;
   waiting: boolean;
   done: boolean;
 }
@@ -1981,7 +2096,7 @@ async function advanceWorkflowEnrollment(
   enrollmentId: string,
   userId: string | null,
 ): Promise<WorkflowAdvanceResult> {
-  const out: WorkflowAdvanceResult = { tasks: 0, reviews: 0, waiting: false, done: false };
+  const out: WorkflowAdvanceResult = { tasks: 0, reviews: 0, emails: 0, waiting: false, done: false };
   const enrRes = await client.query('select * from workflow_enrollments where id = $1 and tenant_id = $2 limit 1', [enrollmentId, tenantId]);
   const enr = enrRes.rows[0];
   if (!enr || enr.status !== 'active') return out;
@@ -2011,7 +2126,40 @@ async function advanceWorkflowEnrollment(
       out.waiting = true;
       return out;
     }
-    if (step.type === 'task' || step.type === 'email') {
+    if (step.type === 'send_email') {
+      const key = `${w.id}:${index}`;
+      const subject = fillLeadTokens(step.subject || w.name, lead).slice(0, 200);
+      const body = fillLeadTokens(step.body || '', lead);
+      const box = await senderMailbox(client, tenantId);
+      const canSend = Boolean(lead.email) && Boolean(box) && Boolean(subject.trim()) && Boolean(body.trim());
+      if (canSend && lead.email) {
+        const recipient = normalizeEmail(String(lead.email)) ?? String(lead.email).trim().toLowerCase();
+        const dup = await client.query(
+          "select id from email_jobs where tenant_id = $1 and lead_id = $2 and recipient_email = $3 and subject = $4 and status in ('queued','claimed','sent') limit 1",
+          [tenantId, lead.id, recipient, subject],
+        );
+        if (!dup.rows[0]) {
+          const queued = await queueAgencyEmail(client, tenantId, recipient, subject, body, lead.id);
+          if (queued) out.emails += 1;
+        }
+      } else {
+        // No mailbox, no lead email, or empty content: leave a task so the agent can send it by hand.
+        const dup = await client.query(
+          "select id from lead_tasks where tenant_id = $1 and lead_id = $2 and source = 'workflow' and automation_key = $3 limit 1",
+          [tenantId, lead.id, key],
+        );
+        if (!dup.rows[0]) {
+          const title = `Send email: ${step.subject || w.name}`.slice(0, 200);
+          const now = nowIso();
+          await client.query(
+            `insert into lead_tasks (id, tenant_id, lead_id, title, notes, due_at, status, source, automation_key, created_at, updated_at)
+             values ($1, $2, $3, $4, $5, $6, 'open', 'workflow', $7, $8, $8)`,
+            [uuid(), tenantId, lead.id, title, step.body ? fillLeadTokens(step.body, lead) : null, now, key, now],
+          );
+          out.tasks += 1;
+        }
+      }
+    } else if (step.type === 'task' || step.type === 'email') {
       const key = `${w.id}:${index}`;
       // Older tasks used the workflow id alone as the key. Check it too for the first step to avoid duplicates after upgrade.
       const legacyKey = index === 0 ? w.id : null;
@@ -2063,6 +2211,43 @@ async function advanceWorkflowEnrollment(
   return out;
 }
 
+/** Enroll one lead in every enabled workflow for an event. Used by forms, landing pages and direct triggers. */
+export async function enrollLeadInTriggerWorkflows(
+  client: Db,
+  tenantId: string,
+  triggerType: WorkflowTrigger,
+  leadId: string,
+  userId: string | null = null,
+): Promise<number> {
+  const res = await client.query(
+    "select * from workflows where tenant_id = $1 and trigger_type = $2 and enabled = 1 order by created_at asc limit 20",
+    [tenantId, triggerType],
+  );
+  let enrolled = 0;
+  const now = nowIso();
+  for (const row of res.rows) {
+    try {
+      const w = mapWorkflow(row);
+      const existing = await client.query(
+        'select id from workflow_enrollments where tenant_id = $1 and workflow_id = $2 and lead_id = $3 limit 1',
+        [tenantId, w.id, leadId],
+      );
+      if (existing.rows[0]) continue;
+      const enrollmentId = uuid();
+      await client.query(
+        `insert into workflow_enrollments (id, tenant_id, workflow_id, lead_id, status, next_step_index, next_run_at, steps_json, created_at, updated_at)
+         values ($1, $2, $3, $4, 'active', 0, $5, $6, $5, $5)`,
+        [enrollmentId, tenantId, w.id, leadId, now, JSON.stringify(w.steps)],
+      );
+      await advanceWorkflowEnrollment(client, tenantId, enrollmentId, userId);
+      enrolled += 1;
+    } catch {
+      // A workflow error must not block the lead or the form submission.
+    }
+  }
+  return enrolled;
+}
+
 export async function listWorkflowEnrollments(client: Db, tenantId: string): Promise<Record<string, unknown>[]> {
   const res = await client.query(
     `select e.id, e.workflow_id, e.lead_id, e.status, e.next_step_index, e.next_run_at, e.last_error,
@@ -2098,7 +2283,7 @@ export async function runWorkflowNow(
   tenantId: string,
   id: string,
   userId: string | null = null,
-): Promise<{ summary: string; tasks: number; reviews: number; leads: number; enrolled: number; waiting: number }> {
+): Promise<{ summary: string; tasks: number; reviews: number; emails: number; leads: number; enrolled: number; waiting: number }> {
   const cur = await client.query('select * from workflows where id = $1 and tenant_id = $2 limit 1', [id, tenantId]);
   const row = cur.rows[0];
   if (!row) throw new DomainError('not_found', 404, 'Workflow not found.');
@@ -2110,6 +2295,39 @@ export async function runWorkflowNow(
     const res = await client.query(
       `select l.id, p.first_name, p.last_name, p.email from leads l join persons p on p.id = l.person_id
         where l.tenant_id = $1 and l.deleted_at is null and l.status not in ('lost') and l.first_seen_at >= $2
+        order by l.first_seen_at desc limit 25`,
+      [tenantId, cutoff],
+    );
+    leads = res.rows;
+  } else if (w.trigger_type === 'form_submitted') {
+    const res = await client.query(
+      `select distinct l.id, p.first_name, p.last_name, p.email
+         from growth_form_submissions s
+         join leads l on l.id = s.lead_id and l.tenant_id = s.tenant_id
+         join persons p on p.id = l.person_id
+        where s.tenant_id = $1 and s.created_at >= $2 and l.deleted_at is null
+        order by l.first_seen_at desc limit 25`,
+      [tenantId, cutoff],
+    );
+    leads = res.rows;
+  } else if (w.trigger_type === 'payment_paid') {
+    const res = await client.query(
+      `select distinct l.id, p.first_name, p.last_name, p.email
+         from payment_requests pr
+         join leads l on l.id = pr.lead_id and l.tenant_id = pr.tenant_id
+         join persons p on p.id = l.person_id
+        where pr.tenant_id = $1 and pr.status = 'paid' and pr.paid_at >= $2 and l.deleted_at is null
+        order by l.first_seen_at desc limit 25`,
+      [tenantId, cutoff],
+    );
+    leads = res.rows;
+  } else if (w.trigger_type === 'review_received') {
+    const res = await client.query(
+      `select distinct l.id, p.first_name, p.last_name, p.email
+         from review_requests r
+         join leads l on l.id = r.lead_id and l.tenant_id = r.tenant_id
+         join persons p on p.id = l.person_id
+        where r.tenant_id = $1 and r.status = 'reviewed' and r.responded_at >= $2 and l.deleted_at is null
         order by l.first_seen_at desc limit 25`,
       [tenantId, cutoff],
     );
@@ -2141,6 +2359,7 @@ export async function runWorkflowNow(
   }
   let tasks = 0;
   let reviews = 0;
+  let emails = 0;
   let enrolled = 0;
   let waiting = 0;
   for (const lead of leads) {
@@ -2156,19 +2375,20 @@ export async function runWorkflowNow(
     const stepOut = await advanceWorkflowEnrollment(client, tenantId, enrollmentId, userId);
     tasks += stepOut.tasks;
     reviews += stepOut.reviews;
+    emails += stepOut.emails;
     if (stepOut.waiting) waiting += 1;
   }
   const summary = leads.length === 0
     ? 'No matching leads right now.'
     : enrolled === 0
       ? `Checked ${leads.length} lead(s): they are already in this workflow.`
-      : `Started ${enrolled} lead(s): created ${tasks} task(s) and ${reviews} review request(s) now${waiting > 0 ? `; ${waiting} lead(s) wait for the next step` : ''}.`;
+      : `Started ${enrolled} lead(s): created ${tasks} task(s), ${emails} email(s) and ${reviews} review request(s) now${waiting > 0 ? `; ${waiting} lead(s) wait for the next step` : ''}.`;
   await client.query(
     'insert into workflow_runs (id, tenant_id, workflow_id, status, summary, created_at) values ($1, $2, $3, $4, $5, $6)',
     [uuid(), tenantId, w.id, leads.length === 0 ? 'skipped' : 'done', summary, now],
   );
   await client.query('update workflows set last_run_at = $1, updated_at = $1 where id = $2 and tenant_id = $3', [now, w.id, tenantId]);
-  return { summary, tasks, reviews, leads: leads.length, enrolled, waiting };
+  return { summary, tasks, reviews, emails, leads: leads.length, enrolled, waiting };
 }
 
 /** Timer hook: continue active workflow enrollments whose next step is due. */
@@ -2370,6 +2590,9 @@ export async function getGrowthOverview(client: Db, tenantId: string) {
   const reviews = await listReviews(client, tenantId);
   const social = await listSocialPosts(client, tenantId);
   const pages = await listLandingPages(client, tenantId);
+  const forms = await listGrowthForms(client, tenantId);
+  const formSubmissions = await listFormSubmissions(client, tenantId);
+  const products = await listProducts(client, tenantId);
   const payments = await listPayments(client, tenantId);
   const inquiries = await listInquiries(client, tenantId);
   const schedules = await listReportSchedules(client, tenantId);
@@ -2389,6 +2612,9 @@ export async function getGrowthOverview(client: Db, tenantId: string) {
     reviews,
     social,
     pages,
+    forms,
+    formSubmissions,
+    products,
     payments,
     inquiries,
     schedules,
