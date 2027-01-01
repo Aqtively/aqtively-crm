@@ -273,6 +273,8 @@ function buildWaCandidates(rows, rawConfig, now) {
       event_date: r.effective_date,
       source_url: '',
       evidence_text: '',
+      phone: r.phone || null,
+      email: null,
     };
 
     if (config.include_new_license && ageDays <= config.new_license_days) {
@@ -387,6 +389,8 @@ function buildOrCandidates(rows, rawConfig, now) {
       event_date: r.effective_date,
       source_url: '',
       evidence_text: '',
+      phone: r.phone || null,
+      email: null,
     };
 
     if (config.include_new_license && ageDays <= config.new_license_days) {
@@ -447,6 +451,7 @@ export function decodeVaRow(headerIndex, cols) {
     zip: get('FIVE DIGIT ZIP CODE').slice(0, 10),
     expiration_date: parseLooseDate(get('EXPIRATION DATE')),
     original_date: parseLooseDate(get('CERTIFICATION DATE')),
+    email: get('EMAILADDRESS') || null,
   };
 }
 
@@ -507,6 +512,8 @@ function buildVaCandidates(rows, rawConfig, now) {
       event_date: r.original_date,
       source_url: '',
       evidence_text: '',
+      phone: null,
+      email: r.email || null,
     };
 
     if (config.include_new_license && ageDays <= config.new_license_days) {
@@ -590,7 +597,7 @@ export function decodeTxRow(headerIndex, cols) {
     state: biz.state || mail.state || 'TX',
     zip: biz.zip || mail.zip,
     expiration_date: parseLooseDate(get('license expiration date')),
-    phone: get('phone number') || null,
+    phone: get('business phone') || get('phone number') || null,
   };
 }
 
@@ -606,20 +613,23 @@ function buildTxCandidates(rows, rawConfig, now) {
   let headerIndex = new Map();
   let scanned = 0;
   const found = [];
-  if (!config.include_new_license) {
-    for (const cols of list) if (!isHeaderRow(cols, 'license type')) scanned += 1;
-    return { scanned, candidates: [] };
-  }
+  // Every license id in the file, for the whole state. The CRM stores this list as
+  // the baseline, so a city or ZIP added later does not make old licenses look new.
+  const seenIds = new Set();
   for (const cols of list) {
     if (isHeaderRow(cols, 'license type')) {
       headerIndex = new Map(cols.map((h, i) => [String(h ?? '').trim().toLowerCase(), i]));
       continue;
     }
     scanned += 1;
-    if (!hasArea || headerIndex.size === 0) continue;
+    if (headerIndex.size === 0) continue;
     const r = decodeTxRow(headerIndex, cols);
     if (!r) continue;
     if (r.state && r.state !== 'TX') continue;
+    const externalId = `${r.license_type}:${r.license_number}`.slice(0, 64);
+    seenIds.add(externalId);
+    if (!config.include_new_license) continue;
+    if (!hasArea) continue;
     if (config.active_only) {
       if (!r.expiration_date || r.expiration_date < today) continue;
     }
@@ -630,7 +640,7 @@ function buildTxCandidates(rows, rawConfig, now) {
     found.push({
       type: 'license_new',
       first_seen: true,
-      external_id: `${r.license_type}:${r.license_number}`.slice(0, 64),
+      external_id: externalId,
       business_name: r.business_name,
       dba: null,
       person_name: r.licensee_name && r.licensee_name !== r.business_name ? r.licensee_name : null,
@@ -652,11 +662,13 @@ function buildTxCandidates(rows, rawConfig, now) {
       evidence_text:
         `Texas TDLR ${r.license_type || 'contractor'} license ${r.license_number} (${r.business_name}) was first seen in the TDLR file on ${today}. ` +
         `TDLR does not publish an original issue date. Principal: ${r.licensee_name || 'not listed'}.`,
+      phone: r.phone || null,
+      email: null,
       scores: { key_person: 40, buy_sell: 30 },
     });
   }
   found.sort((a, b) => Number(String(b.license_number).replace(/\D/g, '')) - Number(String(a.license_number).replace(/\D/g, '')));
-  return { scanned, candidates: found.slice(0, FIRST_SEEN_CAP) };
+  return { scanned, candidates: found.slice(0, FIRST_SEEN_CAP), seen_ids: Array.from(seenIds) };
 }
 
 // ---------- Ohio OCILB (first seen, generated roster) ----------
@@ -747,6 +759,8 @@ export function decodeOhRow(headerIndex, cols) {
     zip: get('company zip').slice(0, 10),
     effective_date: parseLooseDate(get('effective date')),
     expiration_date: parseLooseDate(get('expiration date')),
+    phone: get('company phone') || null,
+    email: get('company email') || null,
   };
 }
 
@@ -762,20 +776,22 @@ function buildOhCandidates(rows, rawConfig, now) {
   let headerIndex = new Map();
   let scanned = 0;
   const found = [];
-  if (!config.include_new_license) {
-    for (const cols of list) if (!isHeaderRow(cols, 'formattedcredential')) scanned += 1;
-    return { scanned, candidates: [] };
-  }
+  // Every license id in the roster, for the whole state. Stored as the baseline.
+  const seenIds = new Set();
   for (const cols of list) {
     if (isHeaderRow(cols, 'formattedcredential')) {
       headerIndex = new Map(cols.map((h, i) => [String(h ?? '').trim().toLowerCase(), i]));
       continue;
     }
     scanned += 1;
-    if (!hasArea || headerIndex.size === 0) continue;
+    if (headerIndex.size === 0) continue;
     const r = decodeOhRow(headerIndex, cols);
     if (!r) continue;
     if (r.state && r.state !== 'OH') continue;
+    const externalId = r.license_number.slice(0, 64);
+    seenIds.add(externalId);
+    if (!config.include_new_license) continue;
+    if (!hasArea) continue;
     if (config.active_only && !r.status.startsWith('ACTIVE')) continue;
     if (config.active_only && r.expiration_date && r.expiration_date < today) continue;
     const zip5 = r.zip.slice(0, 5);
@@ -785,7 +801,7 @@ function buildOhCandidates(rows, rawConfig, now) {
     found.push({
       type: 'license_new',
       first_seen: true,
-      external_id: r.license_number.slice(0, 64),
+      external_id: externalId,
       business_name: r.business_name,
       dba: null,
       person_name: r.licensee_name,
@@ -808,11 +824,13 @@ function buildOhCandidates(rows, rawConfig, now) {
         `Ohio OCILB ${r.license_type || 'contractor'} license ${r.license_number} (${r.status}) was first seen in the Ohio eLicense roster on ${today}. ` +
         `Ohio lists the license term start (${r.effective_date || 'not listed'}), not the original issue date. ` +
         `Business: ${r.business_name}. Principal: ${r.licensee_name || 'not listed'}.`,
+      phone: r.phone || null,
+      email: r.email || null,
       scores: { key_person: 40, buy_sell: 30 },
     });
   }
   found.sort((a, b) => Number(String(b.license_number).replace(/\D/g, '')) - Number(String(a.license_number).replace(/\D/g, '')));
-  return { scanned, candidates: found.slice(0, FIRST_SEEN_CAP) };
+  return { scanned, candidates: found.slice(0, FIRST_SEEN_CAP), seen_ids: Array.from(seenIds) };
 }
 
 // ---------- California CSLB ----------
@@ -903,6 +921,8 @@ function buildCaCandidates(rows, rawConfig, now) {
       event_date: r.issue_date,
       source_url: '',
       evidence_text: '',
+      phone: r.phone || null,
+      email: null,
     };
 
     if (config.include_new_license && ageDays <= config.new_license_days) {
@@ -993,6 +1013,8 @@ export function buildCandidates(rows, rawConfig, now = new Date(), sourceKey = '
       event_date: r.original_date,
       source_url: '',
       evidence_text: '',
+      phone: null,
+      email: null,
     };
 
     if (config.include_new_license && ageDays <= config.new_license_days) {
@@ -1044,10 +1066,13 @@ export async function runJob(job, fetchImpl = fetch, now = new Date()) {
       rows = rows.length === 0 ? parsed : rows.concat(parsed);
     }
   }
-  const { scanned, candidates } = buildCandidates(rows, job.config, now, job.source_key);
+  const built = buildCandidates(rows, job.config, now, job.source_key);
+  const { scanned, candidates } = built;
   const sourceUrl = job.dataset_url;
   for (const c of candidates) c.source_url = sourceUrl;
-  return { status: 'done', rows_scanned: scanned, candidates };
+  const result = { status: 'done', rows_scanned: scanned, candidates };
+  if (Array.isArray(built.seen_ids)) result.seen_ids = built.seen_ids;
+  return result;
 }
 
 async function api(path, body) {

@@ -1085,6 +1085,10 @@ export const signalEventStatusSchema = z.object({
   status: z.enum(['new', 'dismissed']),
 });
 
+export const signalEventBulkDismissSchema = z.object({
+  event_ids: z.array(z.string().trim().min(1).max(64)).min(1).max(500),
+});
+
 export const signalWorkerClaimSchema = z.object({
   worker_id: z.string().trim().min(1).max(120).optional(),
   tenant_id: z.string().trim().regex(/^[0-9a-fA-F-]{36}$/).optional(),
@@ -1103,6 +1107,8 @@ const signalCandidateSchema = z.object({
   city: optionalText(80),
   state: optionalText(2),
   zip: optionalText(20),
+  phone: optionalText(40),
+  email: optionalText(200),
   county_code: optionalText(10),
   license_number: optionalText(64),
   original_date: optionalText(20),
@@ -1121,6 +1127,7 @@ export const signalWorkerCompleteSchema = z.object({
   error: optionalText(500),
   rows_scanned: z.number().int().min(0).max(10_000_000).optional(),
   candidates: z.array(signalCandidateSchema).max(500).optional(),
+  seen_ids: z.array(z.string().trim().min(1).max(64)).max(100000).optional(),
   worker_id: optionalText(120),
   tenant_id: z.string().trim().regex(/^[0-9a-fA-F-]{36}$/).optional(),
 });

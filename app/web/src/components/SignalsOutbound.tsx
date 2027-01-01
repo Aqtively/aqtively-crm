@@ -214,12 +214,16 @@ function SourceCard({
 
 function EventRow({
   event,
+  selected,
+  onToggle,
   onOpenBusiness,
   onAddBusiness,
   onDismiss,
   busy,
 }: {
   event: SignalEvent;
+  selected: boolean;
+  onToggle: (id: string) => void;
   onOpenBusiness?: (id: string) => void;
   onAddBusiness: (event: SignalEvent) => void;
   onDismiss: (event: SignalEvent, status: 'new' | 'dismissed') => void;
@@ -228,10 +232,20 @@ function EventRow({
   const { t } = useI18n();
   const loc = [event.address_line1, event.city, event.state, event.zip].filter(Boolean).join(', ');
   const license = (event.details.license_number as string | undefined) ?? null;
+  const phone = event.phone || (event.details.phone as string | undefined) || null;
+  const email = event.email || (event.details.email as string | undefined) || null;
   return (
-    <div className="panel sig-event">
+    <div className={`panel sig-event${selected ? ' selected' : ''}`}>
       <div className="sig-event-top">
-        <div>
+        <label className="sig-pick">
+          <input
+            type="checkbox"
+            checked={selected}
+            onChange={() => onToggle(event.id)}
+            aria-label={event.business_name}
+          />
+        </label>
+        <div className="sig-event-main">
           <span className="sig-type">{t(`sig.event.${event.type}`)}</span>
           <h3>{event.business_name}</h3>
           <p className="muted">{loc || t('sig.noAddress')}</p>
@@ -242,6 +256,12 @@ function EventRow({
       <div className="sig-event-meta">
         {license && <span>{t('sig.license', { n: license })}</span>}
         {event.person_name && <span>{t('sig.person', { name: event.person_name })}</span>}
+        {phone && (
+          <a href={`tel:${phone.replace(/[^\d+]/g, '')}`} title={t('sig.contactFromFile')}>{phone}</a>
+        )}
+        {email && (
+          <a href={`mailto:${email}`} title={t('sig.contactFromFile')}>{email}</a>
+        )}
         <span>{t('sig.found', { when: fmtWhen(event.found_at) })}</span>
       </div>
       <div className="sig-event-actions">
@@ -274,12 +294,16 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
   const [addBusy, setAddBusy] = useState<string | null>(null);
   const [addStateKey, setAddStateKey] = useState('');
   const [addingState, setAddingState] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkMsg, setBulkMsg] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const r = await api.signalsOverview();
       setData(r);
+      setSelected(new Set());
       setError(false);
     } catch {
       setError(true);
@@ -347,10 +371,58 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
             }
           : prev,
       );
+      setSelected((prev) => {
+        const next = new Set(prev);
+        next.delete(event.id);
+        return next;
+      });
     } catch {
       setActionError(t('sig.dismissError'));
     } finally {
       setDismissBusy(null);
+    }
+  }
+
+  function toggleSelect(id: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function bulkDismiss() {
+    if (selected.size === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setActionError('');
+    setBulkMsg('');
+    try {
+      const r = await api.bulkDismissSignalEvents([...selected]);
+      const done = new Set(r.updated);
+      setData((prev) => {
+        if (!prev) return prev;
+        const removed = prev.events.filter((e) => done.has(e.id));
+        return {
+          ...prev,
+          events: prev.events.filter((e) => !done.has(e.id)),
+          counts: {
+            ...prev.counts,
+            new: Math.max(0, prev.counts.new - removed.filter((e) => e.status === 'new').length),
+            dismissed: prev.counts.dismissed + r.updated.length,
+          },
+        };
+      });
+      setSelected(new Set());
+      setBulkMsg(
+        r.updated.length > 0
+          ? t('sig.bulkDismissDone', { n: r.updated.length })
+          : t('sig.bulkDismissNoChange'),
+      );
+    } catch {
+      setBulkMsg(t('sig.bulkDismissError'));
+    } finally {
+      setBulkBusy(false);
     }
   }
 
@@ -416,9 +488,35 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
         </div>
       )}
 
-      <h2 className="sig-h2">
-        {t('sig.feed')} <span className="sig-count">{t('sig.feedCount', { n: data.counts.new })}</span>
-      </h2>
+      <div className="sig-feed-head">
+        <h2 className="sig-h2">
+          {t('sig.feed')} <span className="sig-count">{t('sig.feedCount', { n: data.counts.new })}</span>
+        </h2>
+        {data.events.length > 0 && (
+          <div className="sig-feed-tools">
+            <label className="sig-check">
+              <input
+                type="checkbox"
+                checked={data.events.every((e) => selected.has(e.id))}
+                onChange={(e) => setSelected(e.target.checked ? new Set(data.events.map((ev) => ev.id)) : new Set())}
+              />
+              <span>{t('sig.selectAll')}</span>
+            </label>
+            {selected.size > 0 && (
+              <>
+                <span className="muted">{t('sig.selectedCount', { n: selected.size })}</span>
+                <button type="button" className="btn sm" disabled={bulkBusy} onClick={() => void bulkDismiss()}>
+                  {bulkBusy ? t('sig.bulkDismissing') : t('sig.bulkDismiss')}
+                </button>
+                <button type="button" className="btn sm" onClick={() => setSelected(new Set())}>
+                  {t('sig.clearSelection')}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+      {bulkMsg && <div className="dialnotice" role="status">{bulkMsg}</div>}
       {data.events.length === 0 ? (
         <div className="panel panelpad">
           <EmptyState icon="building" title={t('sig.noSignalsTitle')} body={t('sig.noSignals')} />
@@ -429,10 +527,12 @@ export function SignalsOutbound({ onOpenBusiness }: { onOpenBusiness?: (id: stri
             <EventRow
               key={e.id}
               event={e}
+              selected={selected.has(e.id)}
+              onToggle={toggleSelect}
               onOpenBusiness={onOpenBusiness}
               onAddBusiness={(ev) => void addToBusiness(ev)}
               onDismiss={(ev) => void dismiss(ev)}
-              busy={dismissBusy === e.id || addBusy === e.id}
+              busy={dismissBusy === e.id || addBusy === e.id || bulkBusy}
             />
           ))}
         </div>

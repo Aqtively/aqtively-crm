@@ -39,14 +39,14 @@ import {
   assessmentSchema, businessAssessmentIntakeSchema,
   businessMatchSchema, businessMatchCarrierSchema, businessMatchRequirementUpdateSchema, businessMatchRequirementCreateSchema,
   businessDocumentSchema, businessCoachSchema,
-  signalSourceUpdateSchema, signalSourceAddSchema, signalEventStatusSchema, signalWorkerClaimSchema, signalWorkerCompleteSchema,
+  signalSourceUpdateSchema, signalSourceAddSchema, signalEventStatusSchema, signalEventBulkDismissSchema, signalWorkerClaimSchema, signalWorkerCompleteSchema,
 } from './schemas.js';
 import { addBusinessDocument, deleteBusinessDocument, getBusinessDocumentData } from './businessDocuments.js';
 import { getBusinessCaseFile } from './businessCaseFile.js';
 import { saveAssessment } from './businessAssessment.js';
 import {
-  addSignalEventToBusiness, addSignalSource, claimSignalRun, completeSignalRun, getSignalsOverview, removeSignalSource,
-  requestSignalRun, signalWorkerAuthorized, updateSignalEventStatus, updateSignalSource,
+  addSignalEventToBusiness, addSignalSource, bulkDismissSignalEvents, claimSignalRun, completeSignalRun, getSignalsOverview,
+  removeSignalSource, requestSignalRun, signalWorkerAuthorized, updateSignalEventStatus, updateSignalSource,
 } from './signals.js';
 import {
   addBusinessMatchRequirement, chooseBusinessMatchCarrier, deleteBusinessMatch, saveBusinessMatch, updateBusinessMatchRequirement,
@@ -1164,6 +1164,16 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
+  app.post('/api/signals/events/bulk-dismiss', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = signalEventBulkDismissSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    return withTenant(tenantIdOf(req), (c) =>
+      bulkDismissSignalEvents(c, tenantIdOf(req), parsed.data.event_ids, user.id, req.ip ?? null),
+    );
+  });
+
   app.patch('/api/signals/events/:id', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
@@ -1229,7 +1239,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
-  app.post('/api/signals/worker/runs/:id/complete', async (req, reply) => {
+  app.post('/api/signals/worker/runs/:id/complete', { bodyLimit: 5 * 1024 * 1024 }, async (req, reply) => {
     if (!signalGate(req, reply)) return;
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });

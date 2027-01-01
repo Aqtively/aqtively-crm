@@ -1458,6 +1458,8 @@ export interface SignalEvent {
   city: string | null;
   state: string | null;
   zip: string | null;
+  phone: string | null;
+  email: string | null;
   event_date: string | null;
   found_at: string;
   source_url: string;
@@ -2065,6 +2067,11 @@ export const api = {
     request<{ event: SignalEvent }>(`/api/signals/events/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
+    }),
+  bulkDismissSignalEvents: (eventIds: string[]) =>
+    request<{ updated: string[]; unchanged: string[]; not_found: string[] }>('/api/signals/events/bulk-dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ event_ids: eventIds }),
     }),
   addSignalEventToBusiness: (id: string) =>
     request<{ event: SignalEvent; business_id: string; created: boolean }>(`/api/signals/events/${id}/add-business`, {

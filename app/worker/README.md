@@ -82,9 +82,17 @@ node worker/signal_worker.mjs
   in the signal feed, and a user clicks **Add to Business Protection** on the signals they want.
   The owner can turn on **Create Business Protection records automatically** in the source settings.
 - The source does not turn on without at least one city or ZIP code. Nothing is sent to leads.
-- Texas (TDLR) and Ohio (OCILB) files have no original license date. The first run for one of
-  these sources stores a baseline and sends no signals. Later runs send only licenses not seen
-  before. Ohio builds its current roster from the eLicense form on each run.
+- Texas (TDLR) and Ohio (OCILB) files have no original license date. The worker sends every
+  license id in the state file with each run. The first run stores the full baseline and sends
+  no signals. Later runs send only licenses not seen before. A city or ZIP code added later
+  does not make old licenses look new. Ohio builds its current roster from the eLicense form on
+  each run.
+- Contact enrichment uses only the public file. When a state file has a phone or email (VA, WA,
+  OR, TX, OH, CA), the signal shows it. Adding the signal to a business fills empty phone and
+  email fields on the business record and the licensee person. Existing values are never
+  overwritten. FL and VA have no phone; FL has no email.
+- The signals feed on the Business Protection screen has checkboxes and **Dismiss selected**, so
+  many signals can be dismissed at once.
 
 ### Weekly run with GitHub Actions (free)
 

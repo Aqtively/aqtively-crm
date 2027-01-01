@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Db } from './db.js';
 import { DomainError } from './errors.js';
+import { normalizeEmail, normalizePhone, isEmail } from './normalize.js';
 
 /**
  * Signals & Outbound (Business Protection, phase 0).
@@ -281,6 +282,8 @@ export interface SignalEvent {
   city: string | null;
   state: string | null;
   zip: string | null;
+  phone: string | null;
+  email: string | null;
   event_date: string | null;
   found_at: string;
   source_url: string;
@@ -360,6 +363,7 @@ function publicRun(row: Record<string, any>): SignalRun {
 
 function publicEvent(row: Record<string, any>): SignalEvent {
   const scoresRaw = safeParse(row.scores);
+  const details = safeParse(row.details);
   const scores: Record<string, number> = {};
   for (const [k, v] of Object.entries(scoresRaw)) {
     const n = Number(v);
@@ -377,11 +381,13 @@ function publicEvent(row: Record<string, any>): SignalEvent {
     city: row.city ? String(row.city) : null,
     state: row.state ? String(row.state) : null,
     zip: row.zip ? String(row.zip) : null,
+    phone: cleanText(details.phone, 40),
+    email: cleanText(details.email, 200),
     event_date: row.event_date ? String(row.event_date) : null,
     found_at: String(row.found_at),
     source_url: String(row.source_url),
     evidence_text: String(row.evidence_text ?? ''),
-    details: safeParse(row.details),
+    details,
     scores,
     score: Number(row.score ?? 0),
     status: String(row.status),
@@ -598,6 +604,8 @@ export interface SignalCandidateInput {
   city?: string | null;
   state?: string | null;
   zip?: string | null;
+  phone?: string | null;
+  email?: string | null;
   county_code?: string | null;
   license_number?: string | null;
   original_date?: string | null;
@@ -616,6 +624,8 @@ export interface SignalRunCompleteInput {
   error?: string | null;
   rows_scanned?: number;
   candidates?: SignalCandidateInput[];
+  /** All license ids in the public file for first-seen sources. Stored as the baseline. */
+  seen_ids?: string[];
   worker_id?: string | null;
 }
 
@@ -647,6 +657,8 @@ interface SignalPayload {
   city: string | null;
   state: string | null;
   zip: string | null;
+  phone: string | null;
+  email: string | null;
   county_code: string | null;
   license_number: string | null;
   original_date: string | null;
@@ -715,25 +727,77 @@ async function createBusinessFromSignal(client: Db, tenantId: string, sourceKey:
   await client.query(
     `insert into businesses (id, tenant_id, name, dba, entity_type, industry, website, phone, email, address_line1, city, state, zip,
        years_open, employees, annual_revenue, net_profit, total_debt, business_value, valuation_source, buy_sell_status, stage, language, lead_id, notes)
-     values ($1, $2, $3, $4, null, $5, null, null, null, $6, $7, $8, $9, null, null, null, null, null, null, null, 'none', 'lead', 'en', null, $10)`,
+     values ($1, $2, $3, $4, null, $5, null, $6, $7, $8, $9, $10, $11, null, null, null, null, null, null, null, 'none', 'lead', 'en', null, $12)`,
     [
       businessId, tenantId, businessName, dbaValue,
       payload.occupation_code ? `Construction / trades (${meta.tag} ${payload.occupation_code})` : `Construction / trades (${meta.tag})`,
-      payload.address_line1, payload.city, payload.state ?? defOf(sourceKey)?.state ?? 'FL', payload.zip, notes,
+      payload.phone, payload.email, payload.address_line1, payload.city, payload.state ?? defOf(sourceKey)?.state ?? 'FL', payload.zip, notes,
     ],
   );
   if (payload.person_name) {
     await client.query(
       `insert into business_people (id, tenant_id, business_id, person_id, name, role, ownership_pct, is_key_person, phone, email, notes)
-       values ($1, $2, $3, null, $4, $5, null, 1, null, null, $6)`,
+       values ($1, $2, $3, null, $4, $5, null, 1, $6, $7, $8)`,
       [
         uuid(), tenantId, businessId, payload.person_name,
         payload.dba ? 'Qualifying agent (licensee)' : 'Licensee',
-        `From DBPR license record ${licenseLabel}.`,
+        payload.phone, payload.email,
+        `From public license record ${licenseLabel}.`,
       ],
     );
   }
   return businessId;
+}
+
+function cleanPhone(v: unknown): string | null {
+  return normalizePhone(cleanText(v, 40));
+}
+
+function cleanEmail(v: unknown): string | null {
+  const e = normalizeEmail(cleanText(v, 200));
+  return e && isEmail(e) ? e : null;
+}
+
+/**
+ * Contact enrichment from the public record. Fills empty phone and email fields on the
+ * business record and its licensee person. Existing values are never overwritten.
+ */
+async function enrichBusinessContact(
+  client: Db,
+  tenantId: string,
+  businessId: string,
+  payload: { phone: string | null; email: string | null; person_name: string | null; source_url: string },
+): Promise<void> {
+  if (!payload.phone && !payload.email) return;
+  const bizRes = await client.query('select phone, email from businesses where id = $1 and tenant_id = $2 limit 1', [businessId, tenantId]);
+  const biz = bizRes.rows[0];
+  if (!biz) return;
+  const addPhone = !biz.phone ? payload.phone : null;
+  const addEmail = !biz.email ? payload.email : null;
+  if (addPhone || addEmail) {
+    await client.query(
+      `update businesses
+          set phone = coalesce(phone, $3), email = coalesce(email, $4),
+              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        where id = $1 and tenant_id = $2`,
+      [businessId, tenantId, payload.phone, payload.email],
+    );
+    await client.query(
+      `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+       values ($1, 'system', null, 'business.signal_contact_enriched', 'business', $2, $3, null)`,
+      [tenantId, businessId, JSON.stringify({ phone: addPhone, email: addEmail, source_url: payload.source_url })],
+    );
+  }
+  if (payload.person_name) {
+    await client.query(
+      `update business_people
+          set phone = coalesce(phone, $3), email = coalesce(email, $4),
+              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        where tenant_id = $1 and business_id = $2 and lower(trim(name)) = lower(trim($5))
+          and ((phone is null and $3 is not null) or (email is null and $4 is not null))`,
+      [tenantId, businessId, payload.phone, payload.email, payload.person_name],
+    );
+  }
 }
 
 export async function completeSignalRun(
@@ -775,6 +839,47 @@ export async function completeSignalRun(
   let businessesCreated = 0;
   let matched = 0;
 
+  // Snapshot of raw ids before this run. First-seen sources compare against it.
+  const seenBefore = new Set<string>();
+  {
+    const rawRes = await client.query(
+      'select external_id from signal_raw where tenant_id = $1 and source_key = $2',
+      [tenantId, sourceKey],
+    );
+    for (const row of rawRes.rows) seenBefore.add(String(row.external_id));
+  }
+  const seenIds = Array.from(
+    new Set(
+      (Array.isArray(input.seen_ids) ? input.seen_ids : [])
+        .map((v) => cleanText(v, 64))
+        .filter((v): v is string => Boolean(v)),
+    ),
+  ).slice(0, 100000);
+  if (seenIds.length > 0) {
+    // Store every id in the public file first. A city or ZIP added later will not
+    // make old licenses look new, because they are already in the baseline.
+    const chunkSize = 100;
+    for (let i = 0; i < seenIds.length; i += chunkSize) {
+      const chunk = seenIds.slice(i, i + chunkSize);
+      const values: unknown[] = [];
+      const tuples: string[] = [];
+      for (const ext of chunk) {
+        const base = values.length;
+        values.push(
+          uuid(), tenantId, sourceKey, ext, '{}',
+          crypto.createHash('sha256').update(ext).digest('hex'), now,
+        );
+        tuples.push(`($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 7})`);
+      }
+      await client.query(
+        `insert into signal_raw (id, tenant_id, source_key, external_id, payload_json, payload_hash, first_seen_at, last_seen_at)
+         values ${tuples.join(', ')}
+         on conflict (tenant_id, source_key, external_id) do update set last_seen_at = excluded.last_seen_at`,
+        values,
+      );
+    }
+  }
+
   for (const c of candidates) {
     if (!c || typeof c !== 'object') continue;
     const externalId = cleanText(c.external_id, 64);
@@ -795,6 +900,8 @@ export async function completeSignalRun(
       city: cleanText(c.city, 80),
       state: cleanText(c.state, 2),
       zip: cleanText(c.zip, 20),
+      phone: cleanPhone(c.phone),
+      email: cleanEmail(c.email),
       county_code: cleanText(c.county_code, 10),
       license_number: cleanText(c.license_number, 64),
       original_date: cleanText(c.original_date, 20),
@@ -810,14 +917,7 @@ export async function completeSignalRun(
     // when they carry better details, such as a higher score or an older tenure date.
     const dedupeKey = `${sourceKey}:biz:${normName(businessName)}:${stateCode}`;
     const isFirstSeen = Boolean(c.first_seen);
-    let rawExists = false;
-    if (isFirstSeen) {
-      const rawCheck = await client.query(
-        'select 1 from signal_raw where tenant_id = $1 and source_key = $2 and external_id = $3 limit 1',
-        [tenantId, sourceKey, externalId],
-      );
-      rawExists = Boolean(rawCheck.rows[0]);
-    }
+    const rawExists = isFirstSeen ? seenBefore.has(externalId) : false;
     const payloadJson = JSON.stringify(payload);
     const hash = crypto.createHash('sha256').update(payloadJson).digest('hex');
     await client.query(
@@ -880,6 +980,9 @@ export async function completeSignalRun(
           ],
         );
       }
+      if (existing.business_id) {
+        await enrichBusinessContact(client, tenantId, String(existing.business_id), payload);
+      }
       continue;
     }
     matched += 1;
@@ -890,6 +993,7 @@ export async function completeSignalRun(
       businessId = await createBusinessFromSignal(client, tenantId, sourceKey, payload);
       businessesCreated += 1;
     }
+    if (businessId) await enrichBusinessContact(client, tenantId, businessId, payload);
 
     const eventId = uuid();
     await client.query(
@@ -1002,11 +1106,20 @@ export async function addSignalEventToBusiness(
   const cur = curRes.rows[0];
   if (!cur) throw new DomainError('not_found', 404, 'Signal not found.');
   const existingBizId = cur.business_id ? String(cur.business_id) : null;
+  const d = safeParse(cur.details);
+  const curContact = {
+    phone: cleanPhone(d.phone),
+    email: cleanEmail(d.email),
+    person_name: cleanText(d.person_name, 200) ?? (cur.person_name ? String(cur.person_name) : null),
+    source_url: String(cur.source_url ?? ''),
+  };
   if (existingBizId) {
     const biz = await client.query('select id from businesses where id = $1 and tenant_id = $2 limit 1', [existingBizId, tenantId]);
-    if (biz.rows[0]) return { event: publicEvent(cur), business_id: existingBizId, created: false };
+    if (biz.rows[0]) {
+      await enrichBusinessContact(client, tenantId, existingBizId, curContact);
+      return { event: publicEvent(cur), business_id: existingBizId, created: false };
+    }
   }
-  const d = safeParse(cur.details);
   const payload: SignalPayload = {
     external_id: cleanText(d.external_id, 64) ?? String(cur.id),
     type: String(cur.type),
@@ -1019,6 +1132,8 @@ export async function addSignalEventToBusiness(
     city: cleanText(d.city, 80) ?? (cur.city ? String(cur.city) : null),
     state: cleanText(d.state, 2) ?? (cur.state ? String(cur.state) : null),
     zip: cleanText(d.zip, 20) ?? (cur.zip ? String(cur.zip) : null),
+    phone: curContact.phone,
+    email: curContact.email,
     county_code: cleanText(d.county_code, 10),
     license_number: cleanText(d.license_number, 64),
     original_date: cleanText(d.original_date, 20),
@@ -1034,6 +1149,7 @@ export async function addSignalEventToBusiness(
     businessId = await createBusinessFromSignal(client, tenantId, String(cur.source_key), payload);
     created = true;
   }
+  await enrichBusinessContact(client, tenantId, businessId, payload);
   const now = nowIso();
   await client.query(
     'update signal_events set business_id = $3, updated_at = $4 where id = $1 and tenant_id = $2',
@@ -1046,4 +1162,56 @@ export async function addSignalEventToBusiness(
   );
   const out = await client.query('select * from signal_events where id = $1 and tenant_id = $2 limit 1', [eventId, tenantId]);
   return { event: publicEvent(out.rows[0]), business_id: businessId, created };
+}
+
+export interface BulkSignalDismissResult {
+  updated: string[];
+  unchanged: string[];
+  not_found: string[];
+}
+
+/** Dismiss many signals at once. Keeps the rows and marks them dismissed. */
+export async function bulkDismissSignalEvents(
+  client: Db,
+  tenantId: string,
+  eventIds: string[],
+  userId: string | null,
+  ip?: string | null,
+): Promise<BulkSignalDismissResult> {
+  const ids = Array.from(new Set(eventIds));
+  const updated: string[] = [];
+  const unchanged: string[] = [];
+  const not_found: string[] = [];
+  if (ids.length === 0) return { updated, unchanged, not_found };
+  const valid = ids.filter((id) => UUID_RE.test(id));
+  for (const id of ids) if (!UUID_RE.test(id)) not_found.push(id);
+  if (valid.length === 0) return { updated, unchanged, not_found };
+  const placeholders = valid.map((_, idx) => `$${idx + 2}`).join(', ');
+  const res = await client.query(
+    `select id, status from signal_events where tenant_id = $1 and id in (${placeholders})`,
+    [tenantId, ...valid],
+  );
+  const found = new Map(res.rows.map((r) => [String(r.id), String(r.status)]));
+  const now = nowIso();
+  for (const id of valid) {
+    if (!found.has(id)) {
+      not_found.push(id);
+      continue;
+    }
+    if (found.get(id) === 'dismissed') {
+      unchanged.push(id);
+      continue;
+    }
+    await client.query(
+      `update signal_events set status = 'dismissed', dismissed_at = $3, updated_at = $3 where id = $1 and tenant_id = $2`,
+      [id, tenantId, now],
+    );
+    await client.query(
+      `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+       values ($1, 'user', $2, 'signal_event.status', 'signal_event', $3, $4, $5)`,
+      [tenantId, userId, id, JSON.stringify({ status: 'dismissed', bulk: true }), ip ?? null],
+    );
+    updated.push(id);
+  }
+  return { updated, unchanged, not_found };
 }

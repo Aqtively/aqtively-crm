@@ -269,7 +269,7 @@ describe('Virginia DPOR candidate detection', () => {
   const vaRow = (over: Partial<Record<number, string>> = {}): string[] => {
     const r = new Array(20).fill('');
     r[0] = '27'; r[1] = '05'; r[2] = '082040'; r[4] = 'CORNERSTONE BUILDERS LLC'; r[5] = '10 MAIN ST';
-    r[8] = 'RICHMOND'; r[9] = 'VA'; r[10] = '23219'; r[11] = '0000'; r[15] = '12/31/2028'; r[16] = '12/20/2026'; r[17] = 'A'; r[18] = 'CBC';
+    r[8] = 'RICHMOND'; r[9] = 'VA'; r[10] = '23219'; r[11] = '0000'; r[15] = '12/31/2028'; r[16] = '12/20/2026'; r[17] = 'A'; r[18] = 'CBC'; r[19] = 'office@cornerstone.test';
     for (const [i, v] of Object.entries(over)) r[Number(i)] = v as string;
     return r;
   };
@@ -296,6 +296,7 @@ describe('Virginia DPOR candidate detection', () => {
       zip: '23219',
       occupation_code: 'A',
       original_date: '2026-12-20',
+      email: 'office@cornerstone.test',
     });
     expect(fresh.evidence_text).toContain('Virginia DPOR contractor license 082040');
     const old = candidates.find((c) => c.license_number === '000028')!;
@@ -340,6 +341,18 @@ describe('Texas TDLR candidate detection', () => {
     expect(candidates[0].evidence_text).toContain('first seen in the TDLR file on 2027-01-01');
     expect(worker.buildCandidates(rows, { ...config, include_new_license: false }, NOW, 'tx_tdlr_construction').candidates).toEqual([]);
   });
+
+  it('returns every Texas license id for the baseline, including cities not in the filter yet', () => {
+    const rows = [
+      header,
+      txRow({ 1: '500', 16: '7135622862' }),
+      txRow({ 1: '501', 9: 'DALLAS ELECTRIC LLC', 12: 'DALLAS TX 75201', 15: '75201' }),
+    ];
+    const built = worker.buildCandidates(rows, config, NOW, 'tx_tdlr_construction') as { candidates: Record<string, any>[]; seen_ids?: string[] };
+    expect(built.candidates).toHaveLength(1);
+    expect(built.candidates[0].phone).toBe('7135622862');
+    expect(built.seen_ids?.sort()).toEqual(['Electrical Contractor:500', 'Electrical Contractor:501']);
+  });
 });
 
 describe('Ohio OCILB candidate detection', () => {
@@ -377,6 +390,18 @@ describe('Ohio OCILB candidate detection', () => {
       event_date: '2027-01-01',
     });
     expect(candidates[0].evidence_text).toContain('first seen in the Ohio eLicense roster on 2027-01-01');
+  });
+
+  it('returns every Ohio license id for the baseline and keeps the company phone and email', () => {
+    const rows = [
+      header,
+      ohRow({ 15: '(330) 225-0207', 17: 'OFFICE@FABIANELECTRIC.TEST' }),
+      ohRow({ 0: 'PL.20001', 3: 'PL', 9: 'CLEVELAND PLUMBING LLC', 12: 'CLEVELAND', 14: '44113' }),
+    ];
+    const built = worker.buildCandidates(rows, config, NOW, 'oh_ocilb_construction') as { candidates: Record<string, any>[]; seen_ids?: string[] };
+    expect(built.candidates).toHaveLength(1);
+    expect(built.candidates[0]).toMatchObject({ phone: '(330) 225-0207', email: 'OFFICE@FABIANELECTRIC.TEST' });
+    expect(built.seen_ids?.sort()).toEqual(['EL.10577', 'PL.20001']);
   });
 });
 

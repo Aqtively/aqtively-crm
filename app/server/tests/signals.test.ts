@@ -655,12 +655,14 @@ describe('Signals & Outbound (Phase 0) API', () => {
           { ...base, external_id: 'ELECTRICAL CONTRACTOR:101' },
           { ...base, external_id: 'ELECTRICAL CONTRACTOR:102', business_name: 'DALLAS TWO LLC', license_number: '102', evidence_text: 'Texas TDLR Electrical Contractor license 102 was first seen on 2027-01-01.' },
         ],
+        // The worker sends every id in the file, including Houston, before Houston is added.
+        seen_ids: ['ELECTRICAL CONTRACTOR:101', 'ELECTRICAL CONTRACTOR:102', 'ELECTRICAL CONTRACTOR:104'],
         tenant_id: TENANT_A,
       },
     });
     expect(done1.statusCode, JSON.stringify(done1.json())).toBe(200);
     expect(done1.json()).toMatchObject({ signals_new: 0, businesses_created: 0 });
-    expect(Number((await db.query('select count(*) as n from signal_raw where tenant_id = $1', [TENANT_A])).rows[0].n)).toBe(2);
+    expect(Number((await db.query('select count(*) as n from signal_raw where tenant_id = $1', [TENANT_A])).rows[0].n)).toBe(3);
     expect(Number((await db.query('select count(*) as n from signal_events where tenant_id = $1', [TENANT_A])).rows[0].n)).toBe(0);
 
     // Second run: old ids are skipped, one new id is signalled.
@@ -679,6 +681,9 @@ describe('Signals & Outbound (Phase 0) API', () => {
           { ...base, external_id: 'ELECTRICAL CONTRACTOR:101' },
           { ...base, external_id: 'ELECTRICAL CONTRACTOR:102', business_name: 'DALLAS TWO LLC', license_number: '102' },
           { ...base, external_id: 'ELECTRICAL CONTRACTOR:103', business_name: 'DALLAS THREE LLC', license_number: '103', evidence_text: 'Texas TDLR Electrical Contractor license 103 was first seen on 2027-01-08.' },
+          // An old Houston license that was in the first baseline. It must not signal,
+          // even after Houston is added to the filter.
+          { ...base, external_id: 'ELECTRICAL CONTRACTOR:104', business_name: 'HOUSTON OLD LLC', city: 'HOUSTON', zip: '77031', license_number: '104', evidence_text: 'Texas TDLR Electrical Contractor license 104 was first seen on 2027-01-01.' },
         ],
         tenant_id: TENANT_A,
       },
@@ -689,6 +694,197 @@ describe('Signals & Outbound (Phase 0) API', () => {
     expect(events.rows).toHaveLength(1);
     expect(events.rows[0]).toMatchObject({ business_name: 'DALLAS THREE LLC', type: 'license_new', event_date: '2027-01-01' });
     expect(JSON.parse(String(events.rows[0].details))).toMatchObject({ license_number: '103' });
+
+    // Third run: the area filter now covers Houston. The old Houston license stays quiet.
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/tx_tdlr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { config: { cities: ['DALLAS', 'HOUSTON'] } },
+    });
+    await app.inject({ method: 'POST', url: '/api/signals/sources/tx_tdlr_construction/run', headers: { cookie: ownerCookie } });
+    const claim3 = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const done3 = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${claim3.json().job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done',
+        rows_scanned: 10,
+        candidates: [
+          { ...base, external_id: 'ELECTRICAL CONTRACTOR:104', business_name: 'HOUSTON OLD LLC', city: 'HOUSTON', zip: '77031', license_number: '104' },
+          { ...base, external_id: 'ELECTRICAL CONTRACTOR:105', business_name: 'HOUSTON NEW LLC', city: 'HOUSTON', zip: '77031', license_number: '105' },
+        ],
+        tenant_id: TENANT_A,
+      },
+    });
+    expect(done3.statusCode, JSON.stringify(done3.json())).toBe(200);
+    expect(done3.json()).toMatchObject({ signals_new: 1, businesses_created: 0 });
+    const after3 = await db.query('select business_name from signal_events where tenant_id = $1', [TENANT_A]);
+    expect(after3.rows.map((r) => String(r.business_name))).toEqual(expect.arrayContaining(['DALLAS THREE LLC', 'HOUSTON NEW LLC']));
+    expect(after3.rows).toHaveLength(2);
+  });
+
+  it('copies phone and email from the public record into the business and does not overwrite existing values', async () => {
+    await addSource('oh_ocilb_construction');
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/oh_ocilb_construction',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { cities: ['HINCKLEY'], auto_create_business: true } },
+    });
+    const claim = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const job = claim.json().job;
+    expect(job).toMatchObject({ source_key: 'oh_ocilb_construction' });
+    const ohCandidate = {
+      ...candidate({
+        first_seen: true,
+        external_id: 'EL.10577',
+        business_name: 'FABIAN ELECTRIC',
+        dba: null,
+        person_name: 'KAROLY FABIAN',
+        occupation_code: 'EL',
+        address_line1: '2140 BELLUS RD',
+        city: 'HINCKLEY',
+        state: 'OH',
+        zip: '44233',
+        license_number: 'EL.10577',
+        original_date: null,
+        effective_date: '2027-01-01',
+        event_date: '2027-01-01',
+      }),
+      phone: '330-225-0207',
+      email: 'office@fabianelectric.test',
+    };
+    // Baseline run stores seen ids only, including the whole state.
+    const baseRun = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: { status: 'done', rows_scanned: 2, candidates: [ohCandidate], seen_ids: ['EL.10577', 'PL.20001'], tenant_id: TENANT_A },
+    });
+    expect(baseRun.statusCode, JSON.stringify(baseRun.json())).toBe(200);
+    expect(baseRun.json().signals_new).toBe(0);
+    expect(Number((await db.query('select count(*) as n from signal_raw where tenant_id = $1', [TENANT_A])).rows[0].n)).toBe(2);
+
+    await app.inject({ method: 'POST', url: '/api/signals/sources/oh_ocilb_construction/run', headers: { cookie: ownerCookie } });
+    const claim2 = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const done2 = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${claim2.json().job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done',
+        rows_scanned: 2,
+        candidates: [{ ...ohCandidate, external_id: 'EL.10600', business_name: 'NEW OHIO ELECTRIC LLC', license_number: 'EL.10600' }],
+        seen_ids: ['EL.10577', 'PL.20001', 'EL.10600'],
+        tenant_id: TENANT_A,
+      },
+    });
+    expect(done2.statusCode, JSON.stringify(done2.json())).toBe(200);
+    expect(done2.json()).toMatchObject({ signals_new: 1, businesses_created: 1 });
+
+    const biz = await db.query("select id, phone, email from businesses where tenant_id = $1 and name = 'NEW OHIO ELECTRIC LLC'", [TENANT_A]);
+    expect(biz.rows[0]).toMatchObject({ phone: '+13302250207', email: 'office@fabianelectric.test' });
+    const person = await db.query(
+      'select phone, email from business_people where tenant_id = $1 and business_id = $2 and name = $3',
+      [TENANT_A, biz.rows[0].id, 'KAROLY FABIAN'],
+    );
+    expect(person.rows[0]).toMatchObject({ phone: '+13302250207', email: 'office@fabianelectric.test' });
+
+    // A signal for an existing business fills only empty fields.
+    await db.query("update businesses set phone = '+10000000000', email = null where id = $1", [biz.rows[0].id]);
+    await app.inject({ method: 'POST', url: '/api/signals/sources/oh_ocilb_construction/run', headers: { cookie: ownerCookie } });
+    const claim3 = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const done3 = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${claim3.json().job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done',
+        rows_scanned: 2,
+        candidates: [{ ...ohCandidate, external_id: 'EL.10601', business_name: 'NEW OHIO ELECTRIC LLC', license_number: 'EL.10601' }],
+        seen_ids: ['EL.10577', 'PL.20001', 'EL.10600', 'EL.10601'],
+        tenant_id: TENANT_A,
+      },
+    });
+    expect(done3.statusCode, JSON.stringify(done3.json())).toBe(200);
+    // Same business, better license row: the stored signal updates and the record is enriched.
+    expect(done3.json().signals_new).toBe(0);
+    // The pre-existing business record keeps its own phone and only gets the missing email.
+    const kept = await db.query("select phone, email from businesses where tenant_id = $1 and name = 'NEW OHIO ELECTRIC LLC'", [TENANT_A]);
+    expect(kept.rows[0]).toMatchObject({ phone: '+10000000000', email: 'office@fabianelectric.test' });
+
+    const overview = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: ownerCookie } });
+    const ev = overview.json().events.find((e: { business_name: string }) => e.business_name === 'NEW OHIO ELECTRIC LLC');
+    expect(ev).toMatchObject({ phone: '+13302250207', email: 'office@fabianelectric.test' });
+  });
+
+  it('dismisses many signals at once from the business screen and keeps other tenants separate', async () => {
+    await addSource();
+    await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/fl_dbpr_construction',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { cities: ['TAMPA'] } },
+    });
+    const claim = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { worker_id: 'w', tenant_id: TENANT_A },
+    });
+    const done = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${claim.json().job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done',
+        candidates: [
+          candidate(),
+          longTenure,
+          candidate({ external_id: 'CBC099002', business_name: 'THIRD TAMPA BUILDERS LLC', license_number: 'CBC099002' }),
+        ],
+        tenant_id: TENANT_A,
+      },
+    });
+    expect(done.statusCode, JSON.stringify(done.json())).toBe(200);
+    const ids = (await db.query("select id, business_name from signal_events where tenant_id = $1 order by business_name", [TENANT_A])).rows;
+    expect(ids).toHaveLength(3);
+    const id1 = String(ids[0].id);
+    const id2 = String(ids[1].id);
+
+    expect(
+      (await app.inject({ method: 'POST', url: '/api/signals/events/bulk-dismiss', payload: { event_ids: [id1] } })).statusCode,
+    ).toBe(401);
+    expect(
+      (await app.inject({ method: 'POST', url: '/api/signals/events/bulk-dismiss', headers: { cookie: ownerCookie }, payload: { event_ids: [] } })).statusCode,
+    ).toBe(422);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/signals/events/bulk-dismiss',
+      headers: { cookie: ownerCookie },
+      payload: { event_ids: [id1, id2, 'missing-id'] },
+    });
+    expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
+    expect(res.json().updated).toEqual(expect.arrayContaining([id1, id2]));
+    expect(res.json().not_found).toEqual(expect.arrayContaining(['missing-id']));
+    const rows = await db.query('select id, status from signal_events where tenant_id = $1 and id in ($2, $3)', [TENANT_A, id1, id2]);
+    expect(rows.rows.every((r) => String(r.status) === 'dismissed')).toBe(true);
+    const other = await db.query('select status from signal_events where tenant_id = $1 and id = $2', [TENANT_A, String(ids[2].id)]);
+    expect(String(other.rows[0].status)).toBe('new');
+
+    const again = await app.inject({ method: 'POST', url: '/api/signals/events/bulk-dismiss', headers: { cookie: ownerCookie }, payload: { event_ids: [id1] } });
+    expect(again.statusCode).toBe(200);
+    expect(again.json().unchanged).toContain(id1);
+    const audit = await db.query("select count(*) as n from audit_events where tenant_id = $1 and action = 'signal_event.status'", [TENANT_A]);
+    expect(Number(audit.rows[0].n)).toBe(2);
   });
 
   it('creates records automatically only when the owner turns auto-create on, up to the cap', async () => {
