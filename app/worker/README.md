@@ -174,8 +174,10 @@ Media Studio dropdown with each job. When a job has no engine, `VOICE_ENGINE` is
 - `chatterbox` (default) — `pip install chatterbox-tts torch torchaudio`. Clones
   from the sample.
 - `kokoro` — `pip install kokoro soundfile numpy`. Uses the preset voice
-  `KOKORO_VOICE` (default `af_heart`). Set `KOKORO_LANG_CODE` to `a` (English US),
-  `b` (English UK) or `e` (Spanish). No cloning; the sample is kept for reference.
+  `KOKORO_VOICE` (default `af_heart`) for Media Studio jobs. Quick speech jobs from
+  AI Coach send the voice id with the job, for example `af_heart`, `bf_emma` or
+  `ef_dora` for Spanish. `KOKORO_LANG_CODE` is the fallback when the voice id has no
+  language prefix. No cloning; the sample is kept for reference.
 - `piper` — install Piper and a voice model (.onnx). Set `PIPER_MODEL` to the model
   file (and `PIPER_BIN` if `piper` is not on PATH). Uses preset voices. No cloning.
 
@@ -221,6 +223,36 @@ python voice_worker.py
 
 You should see `voice worker voice-worker-1 -> https://crm.aqtively.com`.
 
+## AI Coach voice: open-source now, paid switch
+
+AI Coach read-aloud and the live voice call use the same voice source.
+
+- **Open-source (this computer):** Kokoro-82M preset voices. The CRM sends the voice id
+  (for example `af_heart`) with each quick speech job, so you can pick Heart, Bella,
+  Michael, Emma, George, Dora and others in AI Coach. You do not need a voice sample
+  for these voices. Set `WORKER_POLL_SECONDS=1` for faster live calls.
+- **Paid (ElevenLabs):** add `ELEVENLABS_API_KEY` in Render → Environment. Then pick
+  **Paid voice (ElevenLabs)** in AI Coach → Voice source. No worker is needed for this.
+- **Browser voice:** the natural voice of the browser. This is the fallback when
+  neither source is ready.
+
+Windows commands for the Kokoro worker (use Python 3.10 to 3.12):
+
+```bat
+cd app\worker
+py -3.12 -m venv .venv
+.venv\Scripts\activate
+pip install kokoro soundfile numpy
+set CRM_URL=https://crm.aqtively.com
+set CRM_WORKER_TOKEN=<same value as MEDIA_WORKER_TOKEN in Render>
+set VOICE_ENGINE=kokoro
+set WORKER_POLL_SECONDS=1
+python voice_worker.py
+```
+
+Keep this window open while you use AI Coach. After it starts, reload the AI Coach
+page. The Voice source menu then shows **Open-source voice (this computer)**.
+
 ## How a job flows
 
 1. In the CRM, open **Media Studio**. Upload a voice sample with the consent box
@@ -231,6 +263,8 @@ You should see `voice worker voice-worker-1 -> https://crm.aqtively.com`.
 3. Type a message in **Make speech**. The CRM queues a `speech` job.
 4. The worker makes a WAV file, sends it back, and the CRM shows an audio player in
    the job list.
+5. AI Coach read-aloud and live calls queue quick speech jobs in the same queue. They
+   do not appear in the Media Studio job list. Kokoro preset voices need no sample.
 
 If the worker stops in the middle of a job, the CRM puts the job back in the queue
 after 20 minutes (and marks it failed after 3 tries). Errors in a job appear in the

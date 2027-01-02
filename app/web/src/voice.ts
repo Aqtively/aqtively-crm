@@ -98,6 +98,39 @@ function rank(v: SpeechSynthesisVoice, lang: VoiceLang): number {
   return n;
 }
 
+export type VoiceSource = 'auto' | 'open_source' | 'paid' | 'browser';
+export interface VoiceSourcePref {
+  source: VoiceSource;
+  open_source?: string;
+  paid?: string;
+}
+
+const SOURCE_KEY = 'aqtively_voice_source_v1';
+
+/** Saved voice source for read-aloud and live calls: auto, open-source worker, paid or browser. */
+export function getVoiceSourcePref(): VoiceSourcePref {
+  try {
+    const raw = localStorage.getItem(SOURCE_KEY);
+    if (!raw) return { source: 'auto' };
+    const obj = JSON.parse(raw) as VoiceSourcePref;
+    const source = obj?.source;
+    if (source === 'open_source' || source === 'paid' || source === 'browser' || source === 'auto') {
+      return { ...obj, source };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { source: 'auto' };
+}
+
+export function storeVoiceSourcePref(pref: VoiceSourcePref): void {
+  try {
+    localStorage.setItem(SOURCE_KEY, JSON.stringify(pref));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function getStoredVoice(lang: VoiceLang): string {
   try {
     const raw = localStorage.getItem(KEY);

@@ -12,7 +12,7 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, signupSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, coachScenarioGenSchema, coachScenarioSaveSchema, coachLineSchema, coachPlanSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaVoiceImportSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, mediaAvatarSchema, mediaPhotoAvatarSchema, mediaProjectSchema, mediaProjectUpdateSchema, mediaScriptAssistSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
+import { loginSchema, signupSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, coachScenarioGenSchema, coachScenarioSaveSchema, coachLineSchema, coachPlanSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaVoiceImportSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, quickSpeechSchema, mediaAvatarSchema, mediaPhotoAvatarSchema, mediaProjectSchema, mediaProjectUpdateSchema, mediaScriptAssistSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
   dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema,
   contactUpdateSchema, leadEmailSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
@@ -79,6 +79,7 @@ import {
   failJob, getJob, getJobAudio, getMediaCatalog, importVoice, listJobs, listProjects, listVoices, mediaStatus, processCloudMediaJobs,
   updateProject, workerAuthorized,
 } from './media.js';
+import { createQuickSpeech, getQuickSpeech, speechStatus } from './speech.js';
 import { STAGES, PRODUCTS, US_STATES, CONSENT_CHANNELS, CONSENT_PURPOSES } from './constants.js';
 import { ingestVoiceEvent, listVoiceCalls, voiceAuthorized, voiceAvailability, voiceBook, voiceStatus } from './voice.js';
 import {
@@ -2053,6 +2054,39 @@ export async function buildApp(): Promise<FastifyInstance> {
   };
   app.get('/api/media/jobs/:id/media', sendJobMedia);
   app.get('/api/media/jobs/:id/audio', sendJobMedia);
+
+  // Quick speech for AI Coach read-aloud and the live voice call.
+  app.get('/api/speech/status', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return speechStatus();
+  });
+
+  app.post('/api/speech', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const parsed = quickSpeechSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(tenantIdOf(req), (c) => createQuickSpeech(c, tenantIdOf(req), parsed.data));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.get('/api/speech/:id', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    try {
+      return await withTenant(tenantIdOf(req), (c) => getQuickSpeech(c, tenantIdOf(req), id));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      throw e;
+    }
+  });
 
   // Worker endpoints: token auth (x-worker-token), no user login.
   app.post('/api/media/worker/claim', async (req, reply) => {

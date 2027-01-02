@@ -22,11 +22,21 @@ import {
   type KbDocument,
   type KbSource,
   type LiveSuggestion,
+  type QuickSpeechResult,
+  type SpeechStatus,
 } from '../api';
 import { useI18n } from '../i18nContext';
 import { reasonLabel } from '../components/CarrierMatchApp';
 import { getAiModel, setAiModel } from '../aiModel';
-import { getStoredVoice, listVoices, pickVoice as pickHumanVoice, storeVoice } from '../voice';
+import {
+  getStoredVoice,
+  getVoiceSourcePref,
+  listVoices,
+  pickVoice as pickHumanVoice,
+  storeVoice,
+  storeVoiceSourcePref,
+  type VoiceSource,
+} from '../voice';
 import { ModelSelect } from '../ModelSelect';
 import { Icon } from '../components/Icon';
 import { Hint } from '../components/Hint';
@@ -2308,6 +2318,12 @@ export function CoachPage({
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [voiceName, setVoiceName] = useState('');
   const [showBasicVoices, setShowBasicVoices] = useState(false);
+  const [speechStatus, setSpeechStatus] = useState<SpeechStatus | null>(null);
+  const [voiceSource, setVoiceSource] = useState<VoiceSource>(() => getVoiceSourcePref().source);
+  const [serverVoiceChoice, setServerVoiceChoice] = useState<{ open_source?: string; paid?: string }>(() => {
+    const pref = getVoiceSourcePref();
+    return { open_source: pref.open_source, paid: pref.paid };
+  });
   const [rate, setRate] = useState(1);
   const [listening, setListening] = useState(false);
   const [micMessage, setMicMessage] = useState<string | null>(null);
@@ -2339,6 +2355,8 @@ export function CoachPage({
   const liveSilenceRef = useRef<number | null>(null);
   const liveRetryRef = useRef<number | null>(null);
   const liveSpeakGuardRef = useRef<number | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const speechAbortRef = useRef(0);
 
   // Score a pasted transcript
   const [transcript, setTranscript] = useState('');
@@ -2350,6 +2368,7 @@ export function CoachPage({
   useEffect(() => {
     api.aiStatus().then(setStatus).catch(() => setStatus(EMPTY_STATUS));
     api.coachScenarios().then((r) => setPresets(r.scenarios)).catch(() => setPresets([]));
+    api.speechStatus().then(setSpeechStatus).catch(() => setSpeechStatus(null));
   }, []);
 
   // The saved voice choice is shared by read-aloud and the live call, and follows the UI language.
@@ -2375,7 +2394,7 @@ export function CoachPage({
       if (liveRetryRef.current) window.clearTimeout(liveRetryRef.current);
       if (liveSpeakGuardRef.current) window.clearTimeout(liveSpeakGuardRef.current);
       recognitionRef.current?.stop();
-      window.speechSynthesis.cancel();
+      stopAudio();
     };
   }, []);
 
@@ -2411,7 +2430,53 @@ export function CoachPage({
     return pickHumanVoice(voices, lang === 'es' ? 'es' : 'en', voiceName);
   }
 
-  function say(text: string, onDone?: () => void) {
+  /** Stop the browser voice and any server audio that is playing or loading. */
+  function stopAudio() {
+    speechAbortRef.current += 1;
+    if (audioRef.current) {
+      try { audioRef.current.pause(); } catch { /* ignore */ }
+      audioRef.current.src = '';
+      audioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+  }
+
+  /** Which voice source will speak now: the open-source worker, paid voices or the browser. */
+  function activeSource(): 'open_source' | 'paid' | 'browser' {
+    const open = speechStatus?.open_source.available ?? false;
+    const paid = speechStatus?.paid.available ?? false;
+    if (voiceSource === 'browser') return 'browser';
+    if (voiceSource === 'open_source') return open ? 'open_source' : 'browser';
+    if (voiceSource === 'paid') return paid ? 'paid' : 'browser';
+    return open ? 'open_source' : paid ? 'paid' : 'browser';
+  }
+
+  function serverVoicesFor(src: 'open_source' | 'paid') {
+    const code = lang === 'es' ? 'es' : 'en';
+    return (speechStatus?.voices ?? []).filter((v) => v.provider === src && (v.lang === code || v.lang === 'multi'));
+  }
+
+  function selectedServerVoiceId(src: 'open_source' | 'paid'): string {
+    const list = serverVoicesFor(src);
+    const saved = serverVoiceChoice[src];
+    if (saved && list.some((v) => v.id === saved)) return saved;
+    return list[0]?.id ?? '';
+  }
+
+  function chooseSource(next: VoiceSource) {
+    setVoiceSource(next);
+    const pref = getVoiceSourcePref();
+    storeVoiceSourcePref({ ...pref, source: next });
+  }
+
+  function chooseServerVoice(src: 'open_source' | 'paid', id: string) {
+    const next = { ...serverVoiceChoice, [src]: id };
+    setServerVoiceChoice(next);
+    const pref = getVoiceSourcePref();
+    storeVoiceSourcePref({ ...pref, ...next, source: voiceSource });
+  }
+
+  function browserSay(text: string, onDone?: () => void) {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       onDone?.();
       return;
@@ -2444,10 +2509,73 @@ export function CoachPage({
     }
   }
 
+  function say(text: string, onDone?: () => void) {
+    const src = activeSource();
+    if (src === 'browser') {
+      stopAudio();
+      browserSay(text, onDone);
+      return;
+    }
+    stopAudio();
+    const token = speechAbortRef.current;
+    const voice = selectedServerVoiceId(src) || null;
+    const language = lang === 'es' ? 'es' : 'en';
+    void (async () => {
+      let res: QuickSpeechResult;
+      try {
+        res = await api.speak({ text, provider: src, voice, language });
+      } catch {
+        res = { status: 'failed' };
+      }
+      if (res.status === 'queued' && res.job_id) {
+        const jobId = res.job_id;
+        const deadline = Date.now() + 40000;
+        while (token === speechAbortRef.current && res.status === 'queued' && Date.now() < deadline) {
+          await new Promise((r) => window.setTimeout(r, 650));
+          if (token !== speechAbortRef.current) break;
+          try {
+            res = await api.speechJob(jobId);
+          } catch {
+            res = { status: 'failed' };
+          }
+        }
+      }
+      if (token !== speechAbortRef.current) return;
+      if (res.status === 'done' && res.audio_base64 && res.audio_mime) {
+        const a = new Audio(`data:${res.audio_mime};base64,${res.audio_base64}`);
+        a.playbackRate = Math.min(1.3, Math.max(0.7, rate));
+        audioRef.current = a;
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (audioRef.current === a) audioRef.current = null;
+          if (token === speechAbortRef.current) onDone?.();
+        };
+        const fallback = () => {
+          if (done) return;
+          done = true;
+          if (audioRef.current === a) audioRef.current = null;
+          if (token === speechAbortRef.current) browserSay(text, onDone);
+        };
+        a.onended = finish;
+        a.onerror = fallback;
+        try {
+          await a.play();
+        } catch {
+          fallback();
+        }
+        return;
+      }
+      // The voice service failed or timed out. Use the browser voice so the call continues.
+      if (token === speechAbortRef.current) browserSay(text, onDone);
+    })();
+  }
+
   function toggleSpeak() {
     setSpeak((prev) => {
       const next = !prev;
-      if (!next && typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+      if (!next) stopAudio();
       return next;
     });
   }
@@ -2476,7 +2604,7 @@ export function CoachPage({
     setHintError(false);
     setMicMessage(null);
     stopListening();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+    stopAudio();
   }
 
   function liveSupported(): boolean {
@@ -2511,7 +2639,7 @@ export function CoachPage({
     setInterim('');
     cancelLiveListen();
     clearLiveTimers();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+    stopAudio();
     if (wasLive && score && turnsRef.current.length >= 2) void getFeedback();
   }
 
@@ -2636,7 +2764,7 @@ export function CoachPage({
   function interruptLive() {
     if (!liveRef.current) return;
     liveSpeechSeqRef.current += 1;
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+    stopAudio();
     clearLiveTimers();
     setLivePhase('listening');
     startLiveListenAfter(150);
@@ -2941,6 +3069,13 @@ export function CoachPage({
     return <div className="panel"><div className="state-box">{t('common.loading')}</div></div>;
   }
 
+  const speakingSource = activeSource();
+  const speakingServer: 'open_source' | 'paid' | null = speakingSource === 'browser' ? null : speakingSource;
+  const browserVoiceList = listVoices(voices, lang === 'es' ? 'es' : 'en', showBasicVoices);
+  const hasHiddenBrowserVoices =
+    listVoices(voices, lang === 'es' ? 'es' : 'en', false).length <
+    listVoices(voices, lang === 'es' ? 'es' : 'en', true).length;
+
   return (
     <div className="aistudio coachpage">
       <div className="aihero">
@@ -3110,33 +3245,73 @@ export function CoachPage({
 
                 {(speak || liveOn) && (
                   <div className="coach-callbar">
-                    <label htmlFor="coach-voice">
-                      {t('coach.voice')}
+                    <label htmlFor="coach-voice-source">
+                      {t('coach.voiceSource')}
                       <select
-                        id="coach-voice"
-                        value={voiceName}
-                        onChange={(e) => {
-                          setVoiceName(e.target.value);
-                          storeVoice(lang === 'es' ? 'es' : 'en', e.target.value);
-                        }}
+                        id="coach-voice-source"
+                        value={voiceSource}
+                        onChange={(e) => chooseSource(e.target.value as VoiceSource)}
                       >
-                        <option value="">{t('coach.voiceDefault')}</option>
-                        {listVoices(voices, lang === 'es' ? 'es' : 'en', showBasicVoices).map((v) => (
-                          <option key={`${v.name}-${v.lang}`} value={v.name}>{v.label}</option>
-                        ))}
+                        <option value="auto">{t('coach.voiceSource.auto')}</option>
+                        <option value="open_source" disabled={!speechStatus?.open_source.available}>
+                          {t('coach.voiceSource.open_source')}
+                        </option>
+                        <option value="paid" disabled={!speechStatus?.paid.available}>
+                          {t('coach.voiceSource.paid')}
+                        </option>
+                        <option value="browser">{t('coach.voiceSource.browser')}</option>
                       </select>
                     </label>
-                    {listVoices(voices, lang === 'es' ? 'es' : 'en', false).length < listVoices(voices, lang === 'es' ? 'es' : 'en', true).length && (
-                      <label className="coach-voice-all">
-                        <input
-                          type="checkbox"
-                          checked={showBasicVoices}
-                          onChange={(e) => setShowBasicVoices(e.target.checked)}
-                        />
-                        {t('coach.voiceShowAll')}
+                    {speakingServer ? (
+                      <label htmlFor="coach-voice">
+                        {t('coach.voice')}
+                        <select
+                          id="coach-voice"
+                          value={selectedServerVoiceId(speakingServer)}
+                          onChange={(e) => chooseServerVoice(speakingServer, e.target.value)}
+                        >
+                          {serverVoicesFor(speakingServer).map((v) => (
+                            <option key={v.id} value={v.id}>{v.name} · {v.note}</option>
+                          ))}
+                        </select>
                       </label>
+                    ) : (
+                      <>
+                        <label htmlFor="coach-voice">
+                          {t('coach.voice')}
+                          <select
+                            id="coach-voice"
+                            value={voiceName}
+                            onChange={(e) => {
+                              setVoiceName(e.target.value);
+                              storeVoice(lang === 'es' ? 'es' : 'en', e.target.value);
+                            }}
+                          >
+                            <option value="">{t('coach.voiceDefault')}</option>
+                            {browserVoiceList.map((v) => (
+                              <option key={`${v.name}-${v.lang}`} value={v.name}>{v.label}</option>
+                            ))}
+                          </select>
+                        </label>
+                        {hasHiddenBrowserVoices && (
+                          <label className="coach-voice-all">
+                            <input
+                              type="checkbox"
+                              checked={showBasicVoices}
+                              onChange={(e) => setShowBasicVoices(e.target.checked)}
+                            />
+                            {t('coach.voiceShowAll')}
+                          </label>
+                        )}
+                        <span className="helper coach-voice-hint">
+                          {voiceSource === 'open_source'
+                            ? t('coach.voiceOpenUnavailable')
+                            : voiceSource === 'paid'
+                              ? t('coach.voicePaidUnavailable')
+                              : t('coach.voiceHint')}
+                        </span>
+                      </>
                     )}
-                    <span className="helper coach-voice-hint">{t('coach.voiceHint')}</span>
                     <label htmlFor="coach-rate">
                       {t('coach.rate')}
                       <input

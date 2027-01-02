@@ -968,6 +968,29 @@ export interface MediaStatus {
   eleven_models?: string[];
 }
 
+export interface SpeechVoiceOption {
+  id: string;
+  provider: 'open_source' | 'paid';
+  engine: string;
+  voice: string;
+  name: string;
+  lang: 'en' | 'es' | 'multi';
+  gender: string | null;
+  note: string;
+}
+export interface SpeechStatus {
+  open_source: { available: boolean; engine: string; setup: string };
+  paid: { available: boolean; engine: string; setup: string };
+  voices: SpeechVoiceOption[];
+}
+export interface QuickSpeechResult {
+  status: 'queued' | 'done' | 'failed';
+  job_id?: string;
+  audio_mime?: string;
+  audio_base64?: string;
+  error?: string;
+}
+
 export interface MediaCatalogVoice {
   id: string;
   name: string;
@@ -2396,6 +2419,10 @@ export const api = {
     }),
   deleteMediaProject: (id: string) => request<{ ok: boolean }>(`/api/media/projects/${id}`, { method: 'DELETE' }),
   mediaJobMediaUrl: (id: string) => `/api/media/jobs/${id}/media`,
+  speechStatus: () => request<SpeechStatus>('/api/speech/status'),
+  speak: (payload: { text: string; provider?: 'auto' | 'open_source' | 'paid' | null; voice?: string | null; language?: 'en' | 'es' | null }) =>
+    request<QuickSpeechResult>('/api/speech', { method: 'POST', body: JSON.stringify(payload) }),
+  speechJob: (id: string) => request<QuickSpeechResult>(`/api/speech/${id}`),
   voiceStatus: () => request<VoiceStatus>('/api/voice/status'),
   voiceCalls: () => request<{ calls: VoiceCallItem[] }>('/api/voice/calls'),
   dialerStatus: () => request<DialerStatus>('/api/dialer/status'),

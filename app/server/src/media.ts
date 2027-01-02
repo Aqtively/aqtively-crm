@@ -46,11 +46,11 @@ function env(name: string): string {
   return (process.env[name] ?? '').trim();
 }
 
-function workerToken(): string {
+export function workerToken(): string {
   return env('MEDIA_WORKER_TOKEN');
 }
 
-function elevenKey(): string {
+export function elevenKey(): string {
   return env('ELEVENLABS_API_KEY');
 }
 
@@ -336,7 +336,7 @@ function cleanVoiceSettings(settings?: MediaVoiceSettings | null) {
   };
 }
 
-async function elevenSpeech(
+export async function elevenSpeech(
   voiceId: string,
   text: string,
   opts: { model?: string | null; voice_settings?: MediaVoiceSettings | null } = {},
@@ -358,7 +358,7 @@ async function elevenSpeech(
   return { buffer, mime: 'audio/mpeg' };
 }
 
-async function fetchElevenVoices(): Promise<{ id: string; name: string; language: string | null; gender: string | null; preview_url: string | null }[]> {
+export async function fetchElevenVoices(): Promise<{ id: string; name: string; language: string | null; gender: string | null; preview_url: string | null }[]> {
   const key = elevenKey();
   if (!key) return [];
   const data = await jsonRequest<{ voices?: Record<string, any>[] }>(`${ELEVEN_BASE}/v2/voices?page_size=100`, {
@@ -950,7 +950,8 @@ export async function listJobs(client: Db, tenantId: string) {
   await processHeyGenJobs(client, tenantId);
   const res = await client.query(
     `select ${JOB_COLS} from media_jobs j left join media_voices v on v.id = j.voice_id
-      where j.tenant_id = $1 order by j.created_at desc limit 50`,
+      where j.tenant_id = $1 and (j.input_json is null or j.input_json not like '%"purpose":"quick_speech"%')
+      order by j.created_at desc limit 50`,
     [tenantId],
   );
   return res.rows.map(publicJob);

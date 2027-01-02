@@ -535,6 +535,14 @@ export const mediaWorkerCompleteSchema = z.object({
 
 export const mediaWorkerFailSchema = z.object({ error: z.string().trim().min(1).max(500) });
 
+export const quickSpeechSchema = z.object({
+  text: z.string().trim().min(1).max(1500),
+  provider: z.enum(['auto', 'open_source', 'paid']).optional().nullable(),
+  voice: z.string().trim().max(200).optional().nullable(),
+  language: z.enum(['en', 'es']).optional().nullable(),
+});
+export type QuickSpeechInput = z.infer<typeof quickSpeechSchema>;
+
 export const mediaAvatarSchema = z.object({
   voice_id: z.string().trim().min(1).max(64),
   text: z.string().trim().min(1).max(5000),

@@ -166,22 +166,34 @@ def avatar_engine_for(job: dict) -> str:
     return str(job_input(job).get("engine") or "").strip()
 
 
-def load_engine(engine: str):
+def kokoro_lang_code(voice: str) -> str:
+    """Kokoro voice ids start with the language: a = US English, b = UK English, e = Spanish."""
+    first = (voice or "").strip()[:1].lower()
+    return first if first in ("a", "b", "e", "f", "h", "i", "j", "p", "z") else KOKORO_LANG_CODE
+
+
+def load_kokoro(lang_code: str):
+    key = f"kokoro:{lang_code}"
+    if key in _engine:
+        return _engine[key]
+    from kokoro import KPipeline  # type: ignore
+
+    log("loading Kokoro-82M (lang code", lang_code, ")")
+    model = KPipeline(lang_code=lang_code)
+    _engine[key] = model
+    return model
+
+
+def load_engine(engine: str, preset_voice: str = ""):
     """Load a TTS model once per engine and keep it in memory."""
     if engine in ("piper", "qwen3-tts"):
         # These engines run through a command, so there is no model to load here.
         return engine
+    if engine == "kokoro":
+        return load_kokoro(kokoro_lang_code(preset_voice or KOKORO_VOICE))
     if engine in _engine:
         return _engine[engine]
     import torch  # imported here so --help style checks do not need the packages
-
-    if engine == "kokoro":
-        from kokoro import KPipeline  # type: ignore
-
-        log("loading Kokoro-82M (lang code", KOKORO_LANG_CODE, ")")
-        model = KPipeline(lang_code=KOKORO_LANG_CODE)
-        _engine[engine] = model
-        return model
 
     device = DEVICE
     if device == "cuda" and not torch.cuda.is_available():
@@ -218,7 +230,7 @@ def save_sample(voice: dict) -> Path:
     return target
 
 
-def generate_speech(text: str, reference: Path, engine: str) -> Path:
+def generate_speech(text: str, reference: Path | None, engine: str, preset_voice: str = "") -> Path:
     out_dir = DATA_DIR / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"{uuid.uuid4().hex}.wav"
@@ -228,9 +240,10 @@ def generate_speech(text: str, reference: Path, engine: str) -> Path:
         import numpy as np  # type: ignore
         import soundfile as sf  # type: ignore
 
-        pipeline = load_engine("kokoro")
+        voice = preset_voice or KOKORO_VOICE
+        pipeline = load_kokoro(kokoro_lang_code(voice))
         chunks = []
-        for _gs, _ps, audio in pipeline(text, voice=KOKORO_VOICE):
+        for _gs, _ps, audio in pipeline(text, voice=voice):
             chunks.append(audio.reshape(-1).cpu().numpy() if hasattr(audio, "cpu") else np.asarray(audio).reshape(-1))
         if not chunks:
             raise RuntimeError("Kokoro returned no audio")
@@ -269,7 +282,7 @@ def generate_speech(text: str, reference: Path, engine: str) -> Path:
 
     import torchaudio as ta  # type: ignore
 
-    if not reference.exists():
+    if reference is None or not reference.exists():
         raise RuntimeError("voice sample is missing on the worker machine")
     model = load_engine(engine)
     kwargs: dict = {"audio_prompt_path": str(reference)}
@@ -366,8 +379,13 @@ def handle(job: dict) -> None:
         text = (job.get("text") or "").strip()
         if not text:
             raise RuntimeError("speech job has no text")
-        reference = save_sample(voice)
-        out = generate_speech(text, reference, engine)
+        # Preset engines (Kokoro, Piper) need no voice sample. A quick speech job for the
+        # AI Coach live call sends the preset voice name in the job input.
+        reference = save_sample(voice) if voice.get("sample_audio") else None
+        preset_voice = str(job_input(job).get("voice") or "").strip()
+        if engine not in ("kokoro", "piper") and reference is None:
+            raise RuntimeError("speech job has no voice sample")
+        out = generate_speech(text, reference, engine, preset_voice)
         audio_b64 = base64.b64encode(out.read_bytes()).decode("ascii")
         complete_job(job_id, {"output_mime": "audio/wav", "output_audio": audio_b64})
         log("speech ready:", out.name)

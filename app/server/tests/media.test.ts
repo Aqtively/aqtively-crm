@@ -458,3 +458,73 @@ describe('Media Studio: job queue, provider router and self-hosted voice worker'
     expect(empty.json().projects).toHaveLength(0);
   });
 });
+
+describe('quick speech for AI Coach (open-source worker and paid switch)', () => {
+  it('uses Kokoro voices through the local worker and ElevenLabs when paid is on', async () => {
+    // Nothing set: both sources are off and speech requests are rejected.
+    expect((await app.inject({ method: 'GET', url: '/api/speech/status' })).statusCode).toBe(401);
+    const off = await app.inject({ method: 'GET', url: '/api/speech/status', headers: { cookie } });
+    expect(off.statusCode).toBe(200);
+    expect(off.json().open_source.available).toBe(false);
+    expect(off.json().paid.available).toBe(false);
+    expect(off.json().voices.some((v: { id: string }) => v.id === 'kokoro:af_heart')).toBe(true);
+    const none = await app.inject({
+      method: 'POST',
+      url: '/api/speech',
+      headers: { cookie },
+      payload: { text: 'Hello there', provider: 'open_source' },
+    });
+    expect(none.statusCode).toBe(503);
+
+    // Open-source worker: queue the text, the worker claims it and returns WAV audio.
+    process.env.MEDIA_WORKER_TOKEN = WORKER_TOKEN;
+    const on = await app.inject({ method: 'GET', url: '/api/speech/status', headers: { cookie } });
+    expect(on.json().open_source.available).toBe(true);
+    const queued = await app.inject({
+      method: 'POST',
+      url: '/api/speech',
+      headers: { cookie },
+      payload: { text: 'Hello Maria, this is Walter.', provider: 'open_source', voice: 'kokoro:af_heart', language: 'en' },
+    });
+    expect(queued.statusCode).toBe(200);
+    expect(queued.json().status).toBe('queued');
+    const jobId = queued.json().job_id as string;
+
+    const claimed = await claim();
+    expect(claimed.json().job).toMatchObject({ id: jobId, kind: 'speech', voice: null, text: 'Hello Maria, this is Walter.' });
+    expect(claimed.json().job.input).toMatchObject({ purpose: 'quick_speech', engine: 'kokoro', voice: 'af_heart', language: 'en' });
+    // Quick speech jobs stay out of the Media Studio job list.
+    const studio = await app.inject({ method: 'GET', url: '/api/media/jobs', headers: { cookie } });
+    expect(studio.json().jobs.some((j: { id: string }) => j.id === jobId)).toBe(false);
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/media/worker/jobs/${jobId}/complete`,
+      headers: { 'x-worker-token': WORKER_TOKEN },
+      payload: { output_mime: 'audio/wav', output_audio: OUTPUT_B64 },
+    });
+    const done = await app.inject({ method: 'GET', url: `/api/speech/${jobId}`, headers: { cookie } });
+    expect(done.json()).toMatchObject({ status: 'done', audio_mime: 'audio/wav', audio_base64: OUTPUT_B64 });
+
+    // Paid switch: ElevenLabs answers at once.
+    process.env.ELEVENLABS_API_KEY = 'test-eleven-key';
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        calls.push(String(url));
+        return new Response(new Uint8Array(OUTPUT_BYTES), { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+      }),
+    );
+    const paid = await app.inject({
+      method: 'POST',
+      url: '/api/speech',
+      headers: { cookie },
+      payload: { text: 'Hello from paid.', provider: 'paid', voice: 'elevenlabs:voice-123', language: 'en' },
+    });
+    expect(paid.statusCode).toBe(200);
+    expect(paid.json()).toMatchObject({ status: 'done', audio_mime: 'audio/mpeg', audio_base64: OUTPUT_B64 });
+    expect(calls[0]).toContain('/v1/text-to-speech/voice-123');
+    vi.unstubAllGlobals();
+  });
+});
