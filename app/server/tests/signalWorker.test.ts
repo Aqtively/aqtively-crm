@@ -692,6 +692,23 @@ describe('GDELT business news candidate detection', () => {
     expect(funding).toMatchObject({ business_name: 'Delta HVAC', news_kind: 'funding', scores: { buy_sell: 55, key_person: 50 } });
   });
 
+  it('keeps one candidate when many outlets publish the same headline for the same business', () => {
+    const articles = [
+      { url: 'https://a.test/acme', title: 'Acme Builders names Jane Doe as CEO', seendate: '20261230T120000Z', domain: 'a.test' },
+      { url: 'https://b.test/acme', title: 'Acme Builders names Jane Doe as CEO', seendate: '20261230T130000Z', domain: 'b.test' },
+      { url: 'https://c.test/acme', title: 'Acme Builders  names   Jane Doe as CEO!', seendate: '20261230T110000Z', domain: 'c.test' },
+      { url: 'https://d.test/acme-funding', title: 'Acme Builders raises $5 million in growth funding', seendate: '20261230T120000Z', domain: 'd.test' },
+      { url: 'https://e.test/beta', title: 'Beta Roofing names Jane Doe as CEO', seendate: '20261230T120000Z', domain: 'e.test' },
+    ];
+    const built = worker.buildNewsCandidates(articles, config, NOW);
+    expect(built.scanned).toBe(5);
+    expect(built.candidates.map((c) => c.source_url)).toEqual([
+      'https://a.test/acme',
+      'https://d.test/acme-funding',
+      'https://e.test/beta',
+    ]);
+  });
+
   it('skips unrelated, old and missing-field news rows', () => {
     const rows = [
       { url: 'https://news.test/a', title: 'Tampa weather stays warm this week', seendate: '20261230T120000Z' },

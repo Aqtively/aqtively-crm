@@ -1484,10 +1484,29 @@ export function parseGkgArticles(text, rawConfig) {
   return { scanned: articles.length, articles };
 }
 
+function newsDedupeKey(businessName, headline) {
+  const norm = (v) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return `${norm(businessName)}|${norm(headline)}`;
+}
+
 export function buildNewsCandidates(articles, rawConfig, now = new Date()) {
   const list = Array.isArray(articles) ? articles : [];
-  const candidates = list.map((a) => decodeNewsArticle(a, rawConfig, now)).filter(Boolean);
-  candidates.sort((a, b) => (a.event_date < b.event_date ? 1 : a.event_date > b.event_date ? -1 : 0));
+  const built = [];
+  for (const a of list) {
+    const c = decodeNewsArticle(a, rawConfig, now);
+    if (c) built.push({ candidate: c, headline: a.title });
+  }
+  built.sort((x, y) =>
+    x.candidate.event_date < y.candidate.event_date ? 1 : x.candidate.event_date > y.candidate.event_date ? -1 : 0,
+  );
+  const seen = new Set();
+  const candidates = [];
+  for (const { candidate, headline } of built) {
+    const key = newsDedupeKey(candidate.business_name, headline);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push(candidate);
+  }
   return { scanned: list.length, candidates: candidates.slice(0, MAX_CANDIDATES) };
 }
 
