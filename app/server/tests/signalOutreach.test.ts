@@ -277,4 +277,28 @@ describe('signal outreach sequences', () => {
     const secondJob = await db.query("select status from email_jobs where tenant_id = $1 and recipient_email = 'bounce@example.com'", [TENANT_A]);
     expect(secondJob.rows[0].status).toBe('canceled');
   });
+
+  it('stops an active sequence on reply without suppressing the address', async () => {
+    const mailboxId = await setupEmail();
+    const signal = await createSignal('reply@example.com');
+    const ok = await approve(signal.id, mailboxId, { recipient_email: 'reply@example.com' });
+    expect(ok.statusCode, JSON.stringify(ok.json())).toBe(201);
+    const outreachId = ok.json().outreach.id as string;
+
+    const reply = await app.inject({
+      method: 'POST', url: '/api/email/events', headers: { 'x-email-token': EMAIL_TOKEN },
+      payload: { email: 'reply@example.com', type: 'reply', detail: 'Interested, call me' },
+    });
+    expect(reply.statusCode, JSON.stringify(reply.json())).toBe(200);
+    expect(reply.json()).toMatchObject({ ok: true, email: 'reply@example.com', reason: 'reply' });
+
+    const row = await db.query('select status from signal_outreach where id = $1', [outreachId]);
+    expect(row.rows[0].status).toBe('canceled');
+    const steps = await db.query('select status from signal_outreach_steps where outreach_id = $1', [outreachId]);
+    expect(steps.rows.every((s) => s.status === 'canceled')).toBe(true);
+    const jobs = await db.query("select status from email_jobs where tenant_id = $1 and recipient_email = 'reply@example.com'", [TENANT_A]);
+    expect(jobs.rows[0].status).toBe('canceled');
+    const sup = await db.query("select 1 from suppression_list where tenant_id = $1 and kind = 'email' and value_normalized = 'reply@example.com'", [TENANT_A]);
+    expect(sup.rows).toHaveLength(0);
+  });
 });

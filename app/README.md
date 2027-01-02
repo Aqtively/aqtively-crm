@@ -290,6 +290,24 @@ not change any server data.
 - **Send log and controls:** each send row shows the lead, channel, trigger, scheduled time, status, JDI campaign id, text status and error. A started JDI campaign can be paused, resumed or stopped; stopping also cancels a queued text job. JDI API 2.3 has no outbound SMS endpoint, so texts use the CRM Twilio text queue, not JDI.
 - **Endpoints:** `GET /api/jdi/status`; `PATCH /api/jdi/settings` (owner/admin); `POST /api/jdi/audio/upload`; `POST /api/jdi/audio/tts`; `POST /api/jdi/send`; `POST /api/jdi/sends/:id/action` (`pause`, `resume`, `stop`). Migration: `024_jdi_ringless_sms.sql` (`jdi_settings`, `jdi_sends`).
 
+## Phase 26: Signals & Outbound phase 1
+
+- **SBA 7(a) and 504 loan source:** add **United States — SBA 7(a) and 504 loans** from the
+  **Add data source** picker. It is off by default. It reads the current public quarterly FOIA
+  files listed in the SBA open-data metadata, streams the rows, and keeps new loan approvals in
+  your cities or ZIP codes. The default window is 120 days. You can set a minimum and maximum
+  loan amount. Scores: loan protection 80, buy-sell 60. Signals store the borrower, address,
+  loan amount, program, approval date, lender and NAICS code. The file has no phone or email.
+- **Reply stop:** `POST /api/email/events` with `type: "reply"` stops active outreach sequences
+  for that address and cancels queued email. A reply does not add the address to the suppression
+  list. Send this event from your mailbox reply rule or an ESP webhook.
+- **Mailbox rotation:** the outreach dialog starts each new sequence from the sender mailbox
+  with the most room left today. Follow-up steps keep the first sender.
+- **Endpoints and code:** `GET/POST /api/signals/*` (SBA source key `sba_7a_504_loans`),
+  `POST /api/email/events` (`type: "reply"`). Worker code is `app/worker/signal_worker.mjs`
+  (`resolveSbaUrls`, `decodeSbaRow`, `runJob`); server code is `app/server/src/signals.ts` and
+  `app/server/src/email.ts`.
+
 ## Quick start (this workspace)
 
 Needs Node.js 20+ (tested on Node 24). The database is libSQL (SQLite): a local file for development, Turso for the cloud. No database server is needed.

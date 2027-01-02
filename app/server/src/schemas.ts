@@ -473,7 +473,7 @@ export const emailWorkerCompleteSchema = z.object({
 export type EmailWorkerCompleteInput = z.infer<typeof emailWorkerCompleteSchema>;
 export const emailEventSchema = z.object({
   email: z.string().trim().min(3).max(320),
-  type: z.enum(['bounce', 'complaint', 'unsubscribe']),
+  type: z.enum(['bounce', 'complaint', 'unsubscribe', 'reply']),
   detail: optionalText(500),
 });
 export type EmailEventInput = z.infer<typeof emailEventSchema>;
@@ -1069,6 +1069,8 @@ export const signalSourceConfigSchema = z.object({
   active_only: z.boolean().optional(),
   auto_create_business: z.boolean().optional(),
   max_businesses_per_run: z.number().int().min(1).max(200).optional(),
+  loan_min_amount: z.number().int().min(0).max(100_000_000).optional(),
+  loan_max_amount: z.number().int().min(0).max(100_000_000).optional(),
 }).strict();
 
 export const signalSourceUpdateSchema = z.object({
@@ -1107,7 +1109,7 @@ export const signalWorkerClaimSchema = z.object({
 });
 
 const signalCandidateSchema = z.object({
-  type: z.enum(['license_new', 'license_long_tenure']),
+  type: z.enum(['license_new', 'license_long_tenure', 'sba_loan']),
   first_seen: z.boolean().optional(),
   external_id: z.string().trim().min(1).max(64),
   business_name: z.string().trim().min(1).max(200),
@@ -1128,6 +1130,10 @@ const signalCandidateSchema = z.object({
   expiration_date: optionalText(20),
   primary_status: optionalText(4),
   secondary_status: optionalText(4),
+  loan_amount: z.number().nonnegative().max(1_000_000_000).optional().nullable(),
+  loan_program: optionalText(20),
+  lender_name: optionalText(200),
+  naics_code: optionalText(20),
   source_url: z.string().trim().min(1).max(500),
   evidence_text: z.string().trim().max(1000),
   event_date: optionalText(20),

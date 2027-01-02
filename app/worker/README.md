@@ -93,6 +93,13 @@ node worker/signal_worker.mjs
   overwritten. FL and VA have no phone; FL has no email.
 - The signals feed on the Business Protection screen has checkboxes and **Dismiss selected**, so
   many signals can be dismissed at once.
+- **SBA 7(a) and 504 loans** is a national source. It reads the current quarterly FOIA CSV files
+  from `data.sba.gov`, streams rows, and keeps new loan approvals in the chosen cities or ZIP
+  codes. Default window is 120 days. You can set a minimum or maximum loan amount. Scores are
+  80 for loan protection and 60 for buy-sell. The file has no phone or email.
+- Email replies stop active signal sequences. Send `POST /api/email/events` with the email token
+  and `{ "email": "buyer@example.com", "type": "reply", "detail": "..." }`. A reply cancels
+  queued email and stops the sequence, but it does not add the address to the suppression list.
 
 ### Weekly run with GitHub Actions (free)
 

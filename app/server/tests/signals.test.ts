@@ -115,16 +115,24 @@ describe('Signals & Outbound (Phase 0) API', () => {
     expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
     const body = res.json();
     expect(body.sources).toEqual([]);
-    expect(body.catalog).toHaveLength(7);
+    expect(body.catalog).toHaveLength(8);
     expect(body.catalog.map((c: { key: string }) => c.key).sort()).toEqual([
       'ca_cslb_construction',
       'fl_dbpr_construction',
       'oh_ocilb_construction',
       'or_ccb_construction',
+      'sba_7a_504_loans',
       'tx_tdlr_construction',
       'va_dpor_construction',
       'wa_lni_construction',
     ]);
+    expect(body.catalog.find((c: { key: string }) => c.key === 'sba_7a_504_loans')).toMatchObject({
+      state: 'US',
+      state_name: 'United States',
+      kind: 'sba',
+      cadence: 'quarterly',
+      dataset_url: 'https://data.sba.gov/dataset/7a-504-foia',
+    });
     expect(body.catalog.find((c: { key: string }) => c.key === 'wa_lni_construction')).toMatchObject({
       state: 'WA',
       state_name: 'Washington',
@@ -178,6 +186,8 @@ describe('Signals & Outbound (Phase 0) API', () => {
         min_years_open: 15,
         auto_create_business: false,
         max_businesses_per_run: 50,
+        loan_min_amount: 0,
+        loan_max_amount: 0,
       },
     });
     const after = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: agentCookie } });
@@ -940,5 +950,70 @@ describe('Signals & Outbound (Phase 0) API', () => {
     const src = overview.json().sources[0];
     expect(src.last_status).toBe('failed');
     expect(src.last_error).toBe('Download failed with HTTP 503');
+  });
+
+  it('adds the SBA loan source, claims its quarterly job, and stores loan details and scores', async () => {
+    const added = await addSource('sba_7a_504_loans');
+    expect(added).toMatchObject({
+      key: 'sba_7a_504_loans',
+      kind: 'sba',
+      state: 'US',
+      cadence: 'quarterly',
+      enabled: false,
+      config: { new_license_days: 120, loan_min_amount: 0, loan_max_amount: 0 },
+    });
+    const on = await app.inject({
+      method: 'PATCH',
+      url: '/api/signals/sources/sba_7a_504_loans',
+      headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { cities: ['TAMPA'], loan_min_amount: 100000, loan_max_amount: 2000000 } },
+    });
+    expect(on.statusCode, JSON.stringify(on.json())).toBe(200);
+    expect(on.json().source.config).toMatchObject({ loan_min_amount: 100000, loan_max_amount: 2000000 });
+
+    const claim = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { tenant_id: TENANT_A },
+    });
+    const job = claim.json().job;
+    expect(job).toMatchObject({ source_key: 'sba_7a_504_loans', config: { cities: ['TAMPA'], new_license_days: 120 } });
+    const done = await app.inject({
+      method: 'POST',
+      url: `/api/signals/worker/runs/${job.run_id}/complete`,
+      headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done',
+        rows_scanned: 100,
+        tenant_id: TENANT_A,
+        candidates: [{
+          type: 'sba_loan',
+          external_id: 'sba:7(a):0026378:2026-12-15:450000',
+          business_name: 'BAY AREA BUILDERS LLC',
+          address_line1: '1 MAIN ST',
+          city: 'TAMPA',
+          state: 'FL',
+          zip: '33602',
+          event_date: '2026-12-15',
+          loan_amount: 450000,
+          loan_program: '7(a)',
+          lender_name: 'Example Bank',
+          naics_code: '236115',
+          source_url: 'https://data.sba.gov/7a.csv',
+          evidence_text: 'SBA 7(a) loan of $450,000 approved 2026-12-15. Borrower: BAY AREA BUILDERS LLC.',
+          scores: { loan_protection: 80, buy_sell: 60 },
+        }],
+      },
+    });
+    expect(done.statusCode, JSON.stringify(done.json())).toBe(200);
+    expect(done.json()).toMatchObject({ signals_new: 1, businesses_created: 0 });
+    const overview = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: ownerCookie } });
+    const event = overview.json().events[0];
+    expect(event).toMatchObject({
+      source_key: 'sba_7a_504_loans',
+      type: 'sba_loan',
+      business_name: 'BAY AREA BUILDERS LLC',
+      score: 80,
+      scores: { loan_protection: 80, buy_sell: 60 },
+      details: { loan_amount: 450000, loan_program: '7(a)', lender_name: 'Example Bank' },
+    });
   });
 });

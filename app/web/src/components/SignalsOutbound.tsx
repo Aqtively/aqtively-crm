@@ -62,7 +62,10 @@ function SourceCard({
   const [minYears, setMinYears] = useState(String(source.config.min_years_open));
   const [autoCreate, setAutoCreate] = useState(source.config.auto_create_business);
   const [maxRecords, setMaxRecords] = useState(String(source.config.max_businesses_per_run));
+  const [loanMin, setLoanMin] = useState(String(source.config.loan_min_amount ?? 0));
+  const [loanMax, setLoanMax] = useState(String(source.config.loan_max_amount ?? 0));
   const [busy, setBusy] = useState<string | null>(null);
+  const isLoan = source.kind === 'sba';
 
   useEffect(() => {
     setCities(listText(source.config.cities));
@@ -74,6 +77,8 @@ function SourceCard({
     setMinYears(String(source.config.min_years_open));
     setAutoCreate(source.config.auto_create_business);
     setMaxRecords(String(source.config.max_businesses_per_run));
+    setLoanMin(String(source.config.loan_min_amount ?? 0));
+    setLoanMax(String(source.config.loan_max_amount ?? 0));
   }, [source.updated_at]);
 
   async function save(nextEnabled?: boolean) {
@@ -90,6 +95,8 @@ function SourceCard({
         min_years_open: Number(minYears),
         auto_create_business: autoCreate,
         max_businesses_per_run: Number(maxRecords),
+        loan_min_amount: Number(loanMin),
+        loan_max_amount: Number(loanMax),
       };
       const payload: { enabled?: boolean; config: Partial<SignalSourceConfig> } = { config };
       if (nextEnabled !== undefined) payload.enabled = nextEnabled;
@@ -146,7 +153,7 @@ function SourceCard({
       </div>
 
       <div className="sig-meta">
-        <span>{t('sig.cadenceWeekly')}</span>
+        <span>{source.cadence === 'quarterly' ? t('sig.cadenceQuarterly') : t('sig.cadenceWeekly')}</span>
         <span>{t('sig.lastRun', { when: source.last_run_at ? fmtWhen(source.last_run_at) : t('sig.never') })}</span>
         <span>{t('sig.statusLine', { status: statusLabel })}</span>
       </div>
@@ -182,30 +189,47 @@ function SourceCard({
           <span>{t('sig.zips')}</span>
           <input value={zips} onChange={(e) => setZips(e.target.value)} placeholder={t('sig.zipsPh')} />
         </label>
+        {!isLoan && (
+          <label className="sig-field">
+            <span>{t('sig.occupations')}</span>
+            <input value={occupations} onChange={(e) => setOccupations(e.target.value)} placeholder={t('sig.occupationsPh')} />
+          </label>
+        )}
         <label className="sig-field">
-          <span>{t('sig.occupations')}</span>
-          <input value={occupations} onChange={(e) => setOccupations(e.target.value)} placeholder={t('sig.occupationsPh')} />
-        </label>
-        <label className="sig-field">
-          <span>{t('sig.newLicenseDays')}</span>
+          <span>{isLoan ? t('sig.loanDays') : t('sig.newLicenseDays')}</span>
           <input type="number" min={1} max={365} value={newDays} onChange={(e) => setNewDays(e.target.value)} />
         </label>
-        <label className="sig-field">
-          <span>{t('sig.minYears')}</span>
-          <input type="number" min={1} max={80} value={minYears} onChange={(e) => setMinYears(e.target.value)} />
-        </label>
+        {isLoan ? (
+          <>
+            <label className="sig-field">
+              <span>{t('sig.loanMin')}</span>
+              <input type="number" min={0} max={100000000} value={loanMin} onChange={(e) => setLoanMin(e.target.value)} />
+            </label>
+            <label className="sig-field">
+              <span>{t('sig.loanMax')}</span>
+              <input type="number" min={0} max={100000000} value={loanMax} onChange={(e) => setLoanMax(e.target.value)} />
+            </label>
+          </>
+        ) : (
+          <label className="sig-field">
+            <span>{t('sig.minYears')}</span>
+            <input type="number" min={1} max={80} value={minYears} onChange={(e) => setMinYears(e.target.value)} />
+          </label>
+        )}
         <label className="sig-field">
           <span>{t('sig.maxBusinesses')}</span>
           <input type="number" min={1} max={200} value={maxRecords} onChange={(e) => setMaxRecords(e.target.value)} />
         </label>
         <label className="sig-check">
           <input type="checkbox" checked={includeNew} onChange={(e) => setIncludeNew(e.target.checked)} />
-          <span>{t('sig.newLicense')}</span>
+          <span>{isLoan ? t('sig.newLoans') : t('sig.newLicense')}</span>
         </label>
-        <label className="sig-check">
-          <input type="checkbox" checked={includeLong} onChange={(e) => setIncludeLong(e.target.checked)} />
-          <span>{t('sig.longTenure')}</span>
-        </label>
+        {!isLoan && (
+          <label className="sig-check">
+            <input type="checkbox" checked={includeLong} onChange={(e) => setIncludeLong(e.target.checked)} />
+            <span>{t('sig.longTenure')}</span>
+          </label>
+        )}
         <label className="sig-check">
           <input type="checkbox" checked={autoCreate} onChange={(e) => setAutoCreate(e.target.checked)} />
           <span>{t('sig.autoCreate')}</span>
@@ -269,8 +293,15 @@ function OutreachModal({
         if (cancel) return;
         setOverview(res);
         const list = res.mailboxes.filter((m) => m.role === 'sender');
-        const first = list.find((m) => !m.paused) ?? list[0];
-        setMailbox(first?.id ?? '');
+        // Mailbox rotation: start each sequence from the sender with the most room left today.
+        const progressBy = new Map(res.progress.map((p) => [p.mailbox_id, p]));
+        const room = (m: (typeof list)[number]) => {
+          if (m.paused) return -1;
+          const p = progressBy.get(m.id);
+          return p ? p.target_today - p.sent_today - p.queued_today : m.daily_limit;
+        };
+        const best = [...list].sort((a, b) => room(b) - room(a))[0] ?? list[0];
+        setMailbox(best?.id ?? '');
       })
       .catch(() => {
         if (!cancel) setLoadError(t('sig.outreach.loadError'));

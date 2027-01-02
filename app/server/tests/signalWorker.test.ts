@@ -6,6 +6,8 @@ interface WorkerModule {
   parseMdyDate: (value: string) => string | null;
   decodeDbprRow: (cols: string[]) => Record<string, any> | null;
   buildCandidates: (rows: string[][], config: Record<string, unknown>, now?: Date, sourceKey?: string) => { scanned: number; candidates: Record<string, any>[] };
+  buildSbaCandidates: (rows: string[][], config: Record<string, unknown>, now?: Date) => { scanned: number; candidates: Record<string, any>[] };
+  resolveSbaUrls: (fetchImpl?: typeof fetch) => Promise<string[]>;
   runJob: (
     job: { run_id: string; source_key: string; dataset_url: string; config: Record<string, unknown> },
     fetchImpl?: typeof fetch,
@@ -446,6 +448,67 @@ describe('California CSLB candidate detection', () => {
   });
 });
 
+describe('SBA 7(a) and 504 loan candidate detection', () => {
+  const header = ['AsOfDate', 'Program', 'LocationID', 'BorrName', 'BorrStreet', 'BorrCity', 'BorrState', 'BorrZip', 'BankName', 'GrossApproval', 'SBAGuaranteedApproval', 'ApprovalDate', 'ApprovalFY', 'LoanStatus', 'NaicsCode', 'NaicsDescription'];
+  const sbaRow = (over: Partial<Record<number, string>> = {}): string[] => {
+    const r = new Array(header.length).fill('');
+    r[0] = '2026-09-30'; r[1] = ' 7A'; r[2] = '0026378'; r[3] = 'BAY AREA BUILDERS LLC';
+    r[4] = '1 MAIN ST'; r[5] = 'TAMPA'; r[6] = 'FL'; r[7] = '33602'; r[8] = 'Example Bank';
+    r[9] = '450000.0'; r[10] = '337500.0'; r[11] = '2026-12-15'; r[12] = '2027'; r[13] = 'EXEMPT'; r[14] = '236115';
+    for (const [i, v] of Object.entries(over)) r[Number(i)] = v as string;
+    return r;
+  };
+  const config = { cities: ['TAMPA'], zips: [], include_new_license: true, new_license_days: 120, loan_min_amount: 0, loan_max_amount: 0 };
+
+  it('finds a new SBA loan in the target city with amount details and scores', () => {
+    const rows = [header, sbaRow()];
+    const { scanned, candidates } = worker.buildSbaCandidates(rows, config, NOW);
+    expect(scanned).toBe(1);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({
+      type: 'sba_loan',
+      business_name: 'BAY AREA BUILDERS LLC',
+      city: 'TAMPA',
+      state: 'FL',
+      loan_amount: 450000,
+      loan_program: '7(a)',
+      lender_name: 'Example Bank',
+      event_date: '2026-12-15',
+      scores: { loan_protection: 80, buy_sell: 60 },
+    });
+    expect(candidates[0].evidence_text).toContain('$450,000');
+    expect(candidates[0].evidence_text).toContain('2026-12-15');
+  });
+
+  it('skips out-of-area, old, paid, canceled and amount-band rows', () => {
+    const rows = [
+      header,
+      sbaRow({ 3: 'OUTSIDE AREA LLC', 5: 'MIAMI', 7: '33101' }),
+      sbaRow({ 3: 'OLD LOAN LLC', 11: '2026-01-01' }),
+      sbaRow({ 3: 'PAID LOAN LLC', 13: 'P I F' }),
+      sbaRow({ 3: 'CANCELED LOAN LLC', 13: 'CANCLED' }),
+      sbaRow({ 3: 'SMALL LOAN LLC', 9: '50000' }),
+      sbaRow({ 3: 'MID LOAN LLC', 9: '450000' }),
+      sbaRow({ 3: 'BIG LOAN LLC', 9: '9000000' }),
+    ];
+    expect(worker.buildSbaCandidates(rows, config, NOW).candidates.map((c) => c.business_name)).toEqual(['SMALL LOAN LLC', 'MID LOAN LLC', 'BIG LOAN LLC']);
+    expect(worker.buildSbaCandidates(rows, { ...config, loan_min_amount: 400000, loan_max_amount: 500000 }, NOW).candidates.map((c) => c.business_name)).toEqual(['MID LOAN LLC']);
+    expect(worker.buildSbaCandidates(rows, { ...config, cities: [], zips: [] }, NOW).candidates).toEqual([]);
+  });
+
+  it('resolves the current 7(a) and 504 files from SBA public metadata', async () => {
+    const meta = {
+      distribution: [
+        { data: { title: 'FOIA - 504 (FY2010-Present) as of September 30, 2026', format: 'csv', downloadURL: 'https://data.sba.gov/504.csv' } },
+        { data: { title: 'FOIA - 7(a) (FY2020-Present) as of September 30, 2026', format: 'csv', downloadURL: 'https://data.sba.gov/7a.csv' } },
+        { data: { title: 'FOIA - 7(a) (FY2010-FY2019)', format: 'csv', downloadURL: 'https://data.sba.gov/old.csv' } },
+      ],
+    };
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(meta), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await expect(worker.resolveSbaUrls(fetchMock as unknown as typeof fetch)).resolves.toEqual(['https://data.sba.gov/7a.csv', 'https://data.sba.gov/504.csv']);
+  });
+});
+
 describe('signal worker runJob', () => {
   it('downloads the public file and returns a done payload with the proof URL filled in', async () => {
     const csv = '"06","CBC","DOE, JANE","NEW BUILDERS LLC","","1 MAIN ST","","","TAMPA","FL","33601","52","0000001","C","A","12/15/2026","12/15/2026","08/31/2028","","","CBC099001",""\r\n';
@@ -469,6 +532,41 @@ describe('signal worker runJob', () => {
       business_name: 'NEW BUILDERS LLC',
       source_url: 'https://example.test/construction.csv',
     });
+  });
+
+  it('streams SBA CSV files and returns new loan candidates with proof URLs', async () => {
+    const meta = {
+      distribution: [
+        { data: { title: 'FOIA - 504 (FY2010-Present) as of September 30, 2026', format: 'csv', downloadURL: 'https://data.sba.gov/504.csv' } },
+        { data: { title: 'FOIA - 7(a) (FY2020-Present) as of September 30, 2026', format: 'csv', downloadURL: 'https://data.sba.gov/7a.csv' } },
+      ],
+    };
+    const header = 'AsOfDate,Program,LocationID,BorrName,BorrStreet,BorrCity,BorrState,BorrZip,BankName,GrossApproval,SBAGuaranteedApproval,ApprovalDate,ApprovalFY,LoanStatus,NaicsCode,NaicsDescription';
+    const csv7a = `${header}\r\n2026-09-30, 7A,0026378,"BAY, BUILDERS LLC",1 MAIN ST,TAMPA,FL,33602,Example Bank,450000.0,337500.0,2026-12-15,2027,EXEMPT,236115,Construction\r\n2026-09-30, 7A,0026379,OUTSIDE LLC,2 MAIN ST,MIAMI,FL,33101,Example Bank,100000.0,75000.0,2026-12-15,2027,EXEMPT,236115,Construction\r\n`;
+    const csv504 = `${header}\r\n2026-09-30, 504,0030001,BAY 504 LLC,3 MAIN ST,TAMPA,FL,33602,Example CDC,900000.0,900000.0,2026-11-01,2027,EXEMPT,236115,Construction\r\n`;
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes('api/1/metastore')) return new Response(JSON.stringify(meta), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (u.endsWith('/7a.csv')) return new Response(csv7a, { status: 200, headers: { 'Content-Type': 'text/csv' } });
+      if (u.endsWith('/504.csv')) return new Response(csv504, { status: 200, headers: { 'Content-Type': 'text/csv' } });
+      return new Response('no', { status: 404 });
+    });
+    const result = await worker.runJob(
+      {
+        run_id: 'r3',
+        source_key: 'sba_7a_504_loans',
+        dataset_url: 'https://data.sba.gov/dataset/7a-504-foia',
+        config: { cities: ['TAMPA'], include_new_license: true, new_license_days: 120 },
+      },
+      fetchMock as unknown as typeof fetch,
+      NOW,
+    );
+    expect(result.status).toBe('done');
+    expect(result.rows_scanned).toBe(3);
+    expect(result.candidates).toHaveLength(2);
+    expect(result.candidates.map((c) => c.business_name)).toEqual(['BAY, BUILDERS LLC', 'BAY 504 LLC']);
+    expect(result.candidates[0]).toMatchObject({ type: 'sba_loan', loan_amount: 450000, source_url: 'https://data.sba.gov/7a.csv' });
+    expect(result.candidates[1]).toMatchObject({ type: 'sba_loan', loan_program: '504', loan_amount: 900000, source_url: 'https://data.sba.gov/504.csv' });
   });
 
   it('throws when the download fails', async () => {

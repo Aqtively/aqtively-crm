@@ -81,7 +81,9 @@ interface StepRow {
 function fillTokens(text: string, outreach: OutreachRow): string {
   const reason = outreach.signal_type === 'license_long_tenure'
     ? 'The business has a long license history in the state public record'
-    : 'The license is new in the state public record';
+    : outreach.signal_type === 'sba_loan'
+      ? 'The business has a new SBA loan in the public record'
+      : 'The license is new in the state public record';
   return text
     .replace(/\{\s*business_name\s*\}/gi, outreach.business_name)
     .replace(/\{\s*person_name\s*\}/gi, outreach.recipient_name ?? outreach.business_name)

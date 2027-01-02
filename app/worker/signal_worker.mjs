@@ -2,12 +2,12 @@
 /**
  * Aqtively CRM — signal worker (Business Protection, Signals & Outbound).
  *
- * Phase 0: Florida DBPR construction license file.
+ * Phase 0/1: state contractor license files and SBA 7(a) / 504 loan files.
  * The worker polls the CRM for the next enabled, due source, downloads the public file,
- * finds new-license and long-tenure rows for the agency's cities or ZIP codes, and posts
- * candidate signals back. The CRM removes repeats, matches or creates business records,
- * and stores the proof link. The worker sends no messages and holds no secrets except
- * the worker token.
+ * finds new-license, long-tenure and new-loan rows for the agency's cities or ZIP codes,
+ * and posts candidate signals back. The CRM removes repeats, matches or creates business
+ * records, and stores the proof link. The worker sends no messages and holds no secrets
+ * except the worker token.
  *
  * Environment:
  *   CRM_URL                    e.g. https://crm.aqtively.com
@@ -39,7 +39,11 @@ export const DEFAULT_CONFIG = {
   active_only: true,
   auto_create_business: false,
   max_businesses_per_run: 50,
+  loan_min_amount: 0,
+  loan_max_amount: 0,
 };
+
+export const SBA_METADATA_URL = 'https://data.sba.gov/api/1/metastore/schemas/dataset/items/SBA-OHA-2016-08-001?show-reference-ids=false';
 
 function normalizeConfig(raw) {
   const input = raw && typeof raw === 'object' ? raw : {};
@@ -59,6 +63,8 @@ function normalizeConfig(raw) {
     active_only: input.active_only === undefined ? DEFAULT_CONFIG.active_only : Boolean(input.active_only),
     auto_create_business: input.auto_create_business === undefined ? DEFAULT_CONFIG.auto_create_business : Boolean(input.auto_create_business),
     max_businesses_per_run: num(input.max_businesses_per_run, DEFAULT_CONFIG.max_businesses_per_run),
+    loan_min_amount: num(input.loan_min_amount, DEFAULT_CONFIG.loan_min_amount),
+    loan_max_amount: num(input.loan_max_amount, DEFAULT_CONFIG.loan_max_amount),
   };
 }
 
@@ -951,11 +957,171 @@ function buildCaCandidates(rows, rawConfig, now) {
   return { scanned, candidates: [...fresh, ...longTenure].slice(0, MAX_CANDIDATES) };
 }
 
+function sbaHeaderMap(row) {
+  const map = new Map();
+  if (!Array.isArray(row)) return map;
+  for (let i = 0; i < row.length; i += 1) {
+    const key = String(row[i] ?? '').replace(/^\uFEFF/, '').trim().toLowerCase();
+    if (key && !map.has(key)) map.set(key, i);
+  }
+  return map;
+}
+
+/** Decode one SBA 7(a) or 504 FOIA row using the header map. */
+export function decodeSbaRow(headerMap, cols, rawConfig, now = new Date()) {
+  if (!Array.isArray(cols)) return null;
+  const config = normalizeConfig(rawConfig);
+  const get = (name) => {
+    const i = headerMap.get(name.toLowerCase());
+    return i === undefined ? '' : String(cols[i] ?? '').trim();
+  };
+  const borrower = get('BorrName');
+  const city = get('BorrCity').toUpperCase();
+  const zip5 = get('BorrZip').slice(0, 5);
+  if (!borrower || !get('BorrState')) return null;
+  const citySet = new Set(config.cities);
+  const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));
+  if (citySet.size === 0 && zipPrefixes.length === 0) return null;
+  const areaHit = citySet.has(city) || zipPrefixes.some((p) => zip5.startsWith(p));
+  if (!areaHit) return null;
+  if (!config.include_new_license) return null;
+  const approvalDate = parseLooseDate(get('ApprovalDate'));
+  if (!approvalDate) return null;
+  const ageDays = daysBetween(approvalDate, now);
+  if (ageDays === null || ageDays < 0 || ageDays > config.new_license_days) return null;
+  const status = get('LoanStatus').toUpperCase();
+  if (/^(P\s*I\s*F|CHG\s*OFF|CANCEL|CANCL)/.test(status)) return null;
+  const amount = Number(String(get('GrossApproval')).replace(/[$,]/g, ''));
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  if (config.loan_min_amount > 0 && amount < config.loan_min_amount) return null;
+  if (config.loan_max_amount > 0 && amount > config.loan_max_amount) return null;
+  const programRaw = get('Program').toUpperCase().replace(/\s+/g, '');
+  const program = programRaw === '504' ? '504' : '7(a)';
+  const locationId = get('LocationID');
+  const externalId = `sba:${program}:${locationId || borrower}:${approvalDate}:${Math.round(amount)}`.slice(0, 64);
+  const lender = get('BankName');
+  const naics = get('NaicsCode');
+  return {
+    type: 'sba_loan',
+    external_id: externalId,
+    business_name: borrower,
+    dba: null,
+    person_name: null,
+    address_line1: get('BorrStreet') || null,
+    city: get('BorrCity') || null,
+    state: get('BorrState').toUpperCase(),
+    zip: get('BorrZip') || null,
+    event_date: approvalDate,
+    original_date: null,
+    loan_amount: Math.round(amount),
+    loan_program: program,
+    lender_name: lender || null,
+    naics_code: naics || null,
+    source_url: '',
+    scores: { loan_protection: 80, buy_sell: 60 },
+    evidence_text:
+      `SBA ${program} loan of $${Math.round(amount).toLocaleString('en-US')} approved ${approvalDate}. ` +
+      `Borrower: ${borrower}. Lender: ${lender || 'not listed'}. ` +
+      `NAICS ${naics || 'not listed'}. Loan status: ${status || 'not listed'}.`,
+  };
+}
+
+/** Turn parsed SBA CSV rows (header first) into candidate signals. */
+export function buildSbaCandidates(rows, rawConfig, now = new Date()) {
+  const list = Array.isArray(rows) ? rows : [];
+  const headerRow = list.find((r) => Array.isArray(r) && sbaHeaderMap(r).has('borrname'));
+  if (!headerRow) return { scanned: 0, candidates: [] };
+  const map = sbaHeaderMap(headerRow);
+  const start = list.indexOf(headerRow) + 1;
+  const config = normalizeConfig(rawConfig);
+  const candidates = [];
+  let scanned = 0;
+  for (let i = start; i < list.length; i += 1) {
+    scanned += 1;
+    const c = decodeSbaRow(map, list[i], config, now);
+    if (c) candidates.push(c);
+  }
+  candidates.sort((a, b) => (a.event_date < b.event_date ? 1 : a.event_date > b.event_date ? -1 : 0));
+  const limited = candidates.slice(0, MAX_CANDIDATES);
+  return { scanned, candidates: limited, allMatched: candidates.length };
+}
+
+/** Find the current 7(a) FY2020-present and 504 FY2010-present CSV files from SBA metadata. */
+export async function resolveSbaUrls(fetchImpl = fetch) {
+  const res = await fetchImpl(SBA_METADATA_URL, {
+    headers: { accept: 'application/json', 'user-agent': 'AqtivelyCRM-SignalWorker/1.0' },
+    signal: AbortSignal.timeout(60000),
+  });
+  if (!res.ok) throw new Error(`SBA metadata download failed with HTTP ${res.status}`);
+  const meta = await res.json();
+  const dist = Array.isArray(meta?.distribution) ? meta.distribution : [];
+  const files = dist
+    .map((d) => d?.data)
+    .filter((d) => d && d.format === 'csv' && typeof d.downloadURL === 'string' && d.downloadURL.startsWith('https://data.sba.gov/'))
+    .map((d) => ({ title: String(d.title ?? ''), url: String(d.downloadURL) }));
+  const sevenA = files.find((f) => /FY2020-Present/i.test(f.title) && /7\(a\)/i.test(f.title));
+  const loan504 = files.find((f) => /FY2010-Present/i.test(f.title) && /\b504\b/.test(f.title));
+  if (!sevenA || !loan504) throw new Error('SBA loan files were not found in the public metadata.');
+  return [sevenA.url, loan504.url];
+}
+
+/** Read CSV rows from a fetch response body without loading the whole file into memory. */
+async function* streamCsvRows(body) {
+  if (!body || typeof body.getReader !== 'function') return;
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  const pushField = () => {
+    row.push(field);
+    field = '';
+  };
+  const hasRow = () => row.length > 1 || row[0] !== '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const s = decoder.decode(value, { stream: true });
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (s[i + 1] === '"') {
+            field += '"';
+            i += 1;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          field += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        pushField();
+      } else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && s[i + 1] === '\n') i += 1;
+        pushField();
+        if (hasRow()) yield row;
+        row = [];
+      } else {
+        field += ch;
+      }
+    }
+  }
+  field += decoder.decode();
+  if (field.length > 0 || row.length > 0) {
+    pushField();
+    if (hasRow()) yield row;
+  }
+}
+
 /**
  * Turn public rows into candidate signals for the agency's target area.
- * FL DBPR, WA L&I, OR CCB, VA DPOR, TX TDLR, OH OCILB and CA CSLB.
+ * SBA loans plus FL DBPR, WA L&I, OR CCB, VA DPOR, TX TDLR, OH OCILB and CA CSLB.
  */
 export function buildCandidates(rows, rawConfig, now = new Date(), sourceKey = 'fl_dbpr_construction') {
+  if (sourceKey === 'sba_7a_504_loans') return buildSbaCandidates(rows, rawConfig, now);
   if (sourceKey === 'wa_lni_construction') return buildWaCandidates(rows, rawConfig, now);
   if (sourceKey === 'or_ccb_construction') return buildOrCandidates(rows, rawConfig, now);
   if (sourceKey === 'va_dpor_construction') return buildVaCandidates(rows, rawConfig, now);
@@ -1049,6 +1215,38 @@ export function buildCandidates(rows, rawConfig, now = new Date(), sourceKey = '
 
 /** Download the public file(s), decode rows, and return the completion payload. */
 export async function runJob(job, fetchImpl = fetch, now = new Date()) {
+  if (job.source_key === 'sba_7a_504_loans') {
+    const urls = await resolveSbaUrls(fetchImpl);
+    const config = normalizeConfig(job.config);
+    let scanned = 0;
+    let matched = 0;
+    let candidates = [];
+    for (const url of urls) {
+      const res = await fetchImpl(url, {
+        headers: { accept: 'text/csv,*/*', 'user-agent': 'AqtivelyCRM-SignalWorker/1.0' },
+        signal: AbortSignal.timeout(240000),
+      });
+      if (!res.ok) throw new Error(`Download failed with HTTP ${res.status}`);
+      let headerMap = null;
+      for await (const cols of streamCsvRows(res.body)) {
+        if (!headerMap) {
+          headerMap = sbaHeaderMap(cols);
+          if (!headerMap.has('borrname')) throw new Error('SBA loan file header is missing BorrName.');
+          continue;
+        }
+        scanned += 1;
+        const c = decodeSbaRow(headerMap, cols, config, now);
+        if (c) {
+          matched += 1;
+          c.source_url = url;
+          candidates.push(c);
+        }
+      }
+    }
+    candidates.sort((a, b) => (a.event_date < b.event_date ? 1 : a.event_date > b.event_date ? -1 : 0));
+    candidates = candidates.slice(0, MAX_CANDIDATES);
+    return { status: 'done', rows_scanned: scanned, candidates, rows_matched: matched };
+  }
   let rows = [];
   if (job.source_key === 'oh_ocilb_construction') {
     const text = await fetchOhioRoster(fetchImpl);

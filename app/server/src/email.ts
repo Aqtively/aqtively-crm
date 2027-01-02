@@ -762,6 +762,21 @@ export async function unsubscribeByToken(client: Db, tenantId: string, token: st
 export async function recordEmailEvent(client: Db, tenantId: string, input: EmailEventInput) {
   const emailNorm = normalizeEmail(input.email);
   if (!emailNorm || !isEmail(emailNorm)) throw new DomainError('invalid_email', 422, 'Email is not valid.');
+  const now = new Date().toISOString();
+  if (input.type === 'reply') {
+    // A reply stops active sequences and queued email, but it is not an opt-out.
+    const canceled = await client.query(
+      "update email_jobs set status = 'canceled', error = 'Recipient replied', updated_at = $3 where tenant_id = $1 and kind = 'blast' and recipient_email = $2 and status = 'queued'",
+      [tenantId, emailNorm, now],
+    );
+    const stopped = await cancelSignalOutreachForEmail(client, tenantId, emailNorm, 'Recipient replied', now);
+    await client.query(
+      `insert into audit_events (tenant_id, actor_type, action, entity_type, entity_id, after, ip)
+       values ($1, 'system', 'email.reply', 'email', $2, $3, null)`,
+      [tenantId, emailNorm, JSON.stringify({ detail: input.detail ?? null, canceled: canceled.rowCount ?? 0, sequences_stopped: stopped })],
+    );
+    return { ok: true, email: emailNorm, reason: 'reply' };
+  }
   const reason = input.type === 'bounce' ? 'bounce' : input.type === 'complaint' ? 'complaint' : 'unsubscribe';
   await client.query(
     `insert into suppression_list (id, tenant_id, kind, value_normalized, reason)
@@ -769,7 +784,6 @@ export async function recordEmailEvent(client: Db, tenantId: string, input: Emai
      on conflict (tenant_id, kind, value_normalized) do nothing`,
     [uuid(), tenantId, emailNorm, reason],
   );
-  const now = new Date().toISOString();
   const canceled = await client.query(
     "update email_jobs set status = 'canceled', error = $3, updated_at = $4 where tenant_id = $1 and kind = 'blast' and recipient_email = $2 and status = 'queued'",
     [tenantId, emailNorm, `Suppressed: ${reason}`, now],

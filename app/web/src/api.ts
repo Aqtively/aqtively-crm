@@ -1424,12 +1424,15 @@ export interface SignalSourceConfig {
   active_only: boolean;
   auto_create_business: boolean;
   max_businesses_per_run: number;
+  loan_min_amount: number;
+  loan_max_amount: number;
 }
 
 export interface SignalSource {
   key: string;
   state: string;
   state_name: string;
+  kind: 'license' | 'sba';
   label: string;
   description: string;
   cadence: string;
@@ -1521,6 +1524,7 @@ export interface SignalSourceCatalogItem {
   key: string;
   state: string;
   state_name: string;
+  kind: 'license' | 'sba';
   label: string;
   description: string;
   cadence: string;

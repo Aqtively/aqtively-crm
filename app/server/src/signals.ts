@@ -26,21 +26,38 @@ export interface SignalSourceDef {
   key: string;
   state: string;
   state_name: string;
+  kind: 'license' | 'sba';
   label: string;
   description: string;
-  cadence: 'weekly';
+  cadence: 'weekly' | 'quarterly';
   interval_days: number;
   dataset_url: string;
   /** Extra public files that belong to the same source (for example Virginia Class A, B and C). */
   dataset_urls?: string[];
   /** The source has no original license date. New signals mean first seen after a baseline run. */
   first_seen_only?: boolean;
+  /** Initial settings for this source when the owner adds it. */
+  default_config?: Partial<SignalSourceConfig>;
 }
 
 export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
   {
+    key: 'sba_7a_504_loans',
+    state: 'US',
+    state_name: 'United States',
+    kind: 'sba',
+    label: 'SBA 7(a) and 504 loans',
+    description:
+      'Quarterly public FOIA files of SBA 7(a) and 504 loan approvals from the U.S. Small Business Administration. Finds new loans in your cities or ZIP codes. Includes borrower, loan amount, approval date, lender and industry. The file has no phone or email.',
+    cadence: 'quarterly',
+    interval_days: 90,
+    dataset_url: 'https://data.sba.gov/dataset/7a-504-foia',
+    default_config: { new_license_days: 120 },
+  },
+  {
     key: 'fl_dbpr_construction',
     state: 'FL',
+    kind: 'license',
     state_name: 'Florida',
     label: 'Florida DBPR construction licenses',
     description:
@@ -52,6 +69,7 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
   {
     key: 'wa_lni_construction',
     state: 'WA',
+    kind: 'license',
     state_name: 'Washington',
     label: 'Washington L&I contractor licenses',
     description:
@@ -63,6 +81,7 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
   {
     key: 'or_ccb_construction',
     state: 'OR',
+    kind: 'license',
     state_name: 'Oregon',
     label: 'Oregon CCB contractor licenses',
     description:
@@ -74,6 +93,7 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
   {
     key: 'va_dpor_construction',
     state: 'VA',
+    kind: 'license',
     state_name: 'Virginia',
     label: 'Virginia DPOR contractor licenses',
     description:
@@ -90,6 +110,7 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
   {
     key: 'tx_tdlr_construction',
     state: 'TX',
+    kind: 'license',
     state_name: 'Texas',
     label: 'Texas TDLR contractor licenses',
     description:
@@ -107,6 +128,7 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
   {
     key: 'oh_ocilb_construction',
     state: 'OH',
+    kind: 'license',
     state_name: 'Ohio',
     label: 'Ohio OCILB contractor licenses',
     description:
@@ -119,6 +141,7 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
   {
     key: 'ca_cslb_construction',
     state: 'CA',
+    kind: 'license',
     state_name: 'California',
     label: 'California CSLB contractor licenses',
     description:
@@ -133,6 +156,7 @@ export interface SignalSourceCatalogItem {
   key: string;
   state: string;
   state_name: string;
+  kind: 'license' | 'sba';
   label: string;
   description: string;
   cadence: string;
@@ -147,6 +171,7 @@ function catalogItem(def: SignalSourceDef): SignalSourceCatalogItem {
     key: def.key,
     state: def.state,
     state_name: def.state_name,
+    kind: def.kind,
     label: def.label,
     description: def.description,
     cadence: def.cadence,
@@ -168,6 +193,8 @@ export interface SignalSourceConfig {
   active_only: boolean;
   auto_create_business: boolean;
   max_businesses_per_run: number;
+  loan_min_amount: number;
+  loan_max_amount: number;
 }
 
 export const DEFAULT_SIGNAL_CONFIG: SignalSourceConfig = {
@@ -181,6 +208,8 @@ export const DEFAULT_SIGNAL_CONFIG: SignalSourceConfig = {
   active_only: true,
   auto_create_business: false,
   max_businesses_per_run: 50,
+  loan_min_amount: 0,
+  loan_max_amount: 0,
 };
 
 function stringList(value: unknown, max: number, upper: boolean): string[] {
@@ -225,6 +254,8 @@ export function sanitizeSignalConfig(raw: unknown): SignalSourceConfig {
     active_only: bool('active_only'),
     auto_create_business: bool('auto_create_business'),
     max_businesses_per_run: clampInt(input.max_businesses_per_run, DEFAULT_SIGNAL_CONFIG.max_businesses_per_run, 1, 200),
+    loan_min_amount: clampInt(input.loan_min_amount, DEFAULT_SIGNAL_CONFIG.loan_min_amount, 0, 100_000_000),
+    loan_max_amount: clampInt(input.loan_max_amount, DEFAULT_SIGNAL_CONFIG.loan_max_amount, 0, 100_000_000),
   };
 }
 
@@ -254,6 +285,7 @@ export interface SignalSource {
   key: string;
   state: string;
   state_name: string;
+  kind: 'license' | 'sba';
   label: string;
   description: string;
   cadence: string;
@@ -338,6 +370,7 @@ function publicSource(def: SignalSourceDef, row: Record<string, any>, now = Date
     key: def.key,
     state: def.state,
     state_name: def.state_name,
+    kind: def.kind,
     label: def.label,
     description: def.description,
     cadence: def.cadence,
@@ -443,7 +476,7 @@ export async function addSignalSource(
   await client.query(
     `insert into signal_sources (tenant_id, key, enabled, config, updated_by, updated_at)
      values ($1, $2, 0, $3, $4, $5)`,
-    [tenantId, key, JSON.stringify(DEFAULT_SIGNAL_CONFIG), userId, now],
+    [tenantId, key, JSON.stringify({ ...DEFAULT_SIGNAL_CONFIG, ...(def.default_config ?? {}) }), userId, now],
   );
   await client.query(
     `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
@@ -614,7 +647,7 @@ export async function claimSignalRun(client: Db, tenantId: string, workerId: str
 }
 
 export interface SignalCandidateInput {
-  type: 'license_new' | 'license_long_tenure';
+  type: 'license_new' | 'license_long_tenure' | 'sba_loan';
   /** Set by sources with no original license date. The first run stores a baseline and sends no signals. */
   first_seen?: boolean;
   external_id: string;
@@ -636,6 +669,10 @@ export interface SignalCandidateInput {
   expiration_date?: string | null;
   primary_status?: string | null;
   secondary_status?: string | null;
+  loan_amount?: number | null;
+  loan_program?: string | null;
+  lender_name?: string | null;
+  naics_code?: string | null;
   source_url: string;
   evidence_text: string;
   event_date?: string | null;
@@ -689,6 +726,10 @@ interface SignalPayload {
   expiration_date: string | null;
   primary_status: string | null;
   secondary_status: string | null;
+  loan_amount: number | null;
+  loan_program: string | null;
+  lender_name: string | null;
+  naics_code: string | null;
   source_url: string;
 }
 
@@ -710,6 +751,7 @@ async function findMatchingBusinessId(client: Db, tenantId: string, businessName
 }
 
 function sourceMeta(sourceKey: string): { short: string; tag: string } {
+  if (sourceKey === 'sba_7a_504_loans') return { short: 'SBA 7(a) and 504 loans', tag: 'SBA' };
   if (sourceKey === 'fl_dbpr_construction') return { short: 'Florida DBPR construction', tag: 'FL DBPR' };
   if (sourceKey === 'wa_lni_construction') return { short: 'Washington L&I contractor', tag: 'WA L&I' };
   if (sourceKey === 'or_ccb_construction') return { short: 'Oregon CCB contractor', tag: 'OR CCB' };
@@ -909,7 +951,7 @@ export async function completeSignalRun(
     const businessName = cleanText(c.business_name, 200);
     const sourceUrl = cleanText(c.source_url, 500);
     if (!externalId || !businessName || !sourceUrl) continue;
-    const type = c.type === 'license_long_tenure' ? 'license_long_tenure' : 'license_new';
+    const type = c.type === 'license_long_tenure' || c.type === 'sba_loan' ? c.type : 'license_new';
 
     const payload = {
       external_id: externalId,
@@ -932,6 +974,10 @@ export async function completeSignalRun(
       expiration_date: cleanText(c.expiration_date, 20),
       primary_status: cleanText(c.primary_status, 4),
       secondary_status: cleanText(c.secondary_status, 4),
+      loan_amount: Number.isFinite(Number(c.loan_amount)) && Number(c.loan_amount) > 0 ? Math.round(Number(c.loan_amount)) : null,
+      loan_program: cleanText(c.loan_program, 20),
+      lender_name: cleanText(c.lender_name, 200),
+      naics_code: cleanText(c.naics_code, 20),
       source_url: sourceUrl,
     };
     const stateCode = (payload.state ?? defOf(sourceKey)?.state ?? 'FL').toUpperCase();
@@ -1183,6 +1229,10 @@ export async function addSignalEventToBusiness(
     expiration_date: cleanText(d.expiration_date, 20),
     primary_status: cleanText(d.primary_status, 4),
     secondary_status: cleanText(d.secondary_status, 4),
+    loan_amount: Number.isFinite(Number(d.loan_amount)) && Number(d.loan_amount) > 0 ? Math.round(Number(d.loan_amount)) : null,
+    loan_program: cleanText(d.loan_program, 20),
+    lender_name: cleanText(d.lender_name, 200),
+    naics_code: cleanText(d.naics_code, 20),
     source_url: String(cur.source_url ?? ''),
   };
   let businessId = await findMatchingBusinessId(client, tenantId, payload.business_name, payload.zip);
