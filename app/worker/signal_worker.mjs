@@ -1364,6 +1364,7 @@ function decodeNewsEntities(text) {
 
 const NEWS_NOISE_RE = /\b(coach|football|basketball|baseball|soccer|NFL|NBA|MLB|NCAA|WWE|UFC|CFP|ACC|CONCACAF|quarterback|defensive coordinator|offensive coordinator|victory|beats|season|tournament|rapper|song|album|actor|actress|celebrity|White House|Congress|Senate|court|judge|mayor|governor|minister|military|airstrikes|diplomacy|G20|Summit|township|trustee|bus service|airport|housing|residence|gala|fundraiser|museum|opens up|opens? an? investigation|opens? (the )?(path|way|door)|opens? as)\b/i;
 const FOOD_VENUE_RE = /\b(restaurants?|cafes?|caf\u00e9s?|coffee shops?|baker(?:y|ies)|pizzerias?|pizzerias?|pizza|brewer(?:y|ies)|brewpubs?|taverns?|saloons?|bistros?|eater(?:y|ies)|diners?|deli|delicatessen|lounges?|bars?(?!\s+(?:association|exam|code|none|mitzvah))|grills?|grilles?|steakhouses?|juice bars?|ice cream|frozen yogurt|yogurt|oysters?|chefs?|michelin|menus?|food|dining|brunch|cuisine|cocktails?|gourmet|burgers?|tacos?|sushi|ramen|noodles?|donuts?|bagels?|smoothies?|candy|pizzerias?)\b/i;
+const FOOD_OPENING_RE = /\b(?:gourmet\s+)?markets?\b|\b(?:grocery|grocer(?:y|ies)|supermarkets?|food halls?)\b/i;
 const BUSINESS_ROLE_RE = /\b(CEO|CFO|COO|chief|president|vice president|director|general manager|managing director|partner|chairman|board|head of)\b/i;
 
 const NEWS_PATTERNS = [
@@ -1412,6 +1413,7 @@ export function decodeNewsArticle(article, rawConfig, now = new Date()) {
   if (!pattern) return null;
   if (NEWS_NOISE_RE.test(title)) return null;
   if (FOOD_VENUE_RE.test(title)) return null;
+  if (pattern.kind === 'expansion' && FOOD_OPENING_RE.test(title)) return null;
   if (pattern.kind === 'new_executive' && !BUSINESS_ROLE_RE.test(title)) return null;
   if (article.city_in_title === false && (pattern.kind === 'merger_acquisition' || pattern.kind === 'expansion')) return null;
   const match = title.match(pattern.re);
