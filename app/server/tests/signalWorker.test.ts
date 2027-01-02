@@ -644,6 +644,17 @@ describe('GDELT business news candidate detection', () => {
     });
     const zip = makeZip('20261230120000.gkg.csv', tsv);
     expect(worker.extractZipFirstFile(zip).toString('utf8')).toBe(tsv);
+
+    const noise = worker.parseGkgArticles(
+      [
+        gkgRow({ url: 'https://news.test/opens-up', title: 'Yung Miami Opens Up About Her New Album' }),
+        gkgRow({ url: 'https://news.test/away', title: 'Acme Builders acquires Other Co', locations: '1#Orlando, Florida, United States#US#USFL#28.54#-81.38#ORLANDO' }),
+        gkgRow({ url: 'https://news.test/local-buy', title: 'Acme Builders acquires Other Co', locations: '1#Orlando, Florida, United States#US#USFL#28.54#-81.38#ORLANDO;2#Tampa, Florida, United States#US#USFL#27.95#-82.46#TAMPA' }),
+      ].join('\n'),
+      config,
+    );
+    const built = worker.buildNewsCandidates(noise.articles, config, NOW);
+    expect(built.candidates.map((c) => c.source_url)).toEqual([]);
   });
 
   it('decodes executive, acquisition and funding headlines with product scores', () => {

@@ -49,7 +49,7 @@ export const DEFAULT_CONFIG = {
 export const SBA_METADATA_URL = 'https://data.sba.gov/api/1/metastore/schemas/dataset/items/SBA-OHA-2016-08-001?show-reference-ids=false';
 export const GDELT_GKG_BASE_URL = 'https://storage.googleapis.com/data.gdeltproject.org/gdeltv2/';
 const GDELT_MAX_DAYS = 14;
-const GDELT_CONCURRENCY = 12;
+const GDELT_CONCURRENCY = 4;
 
 function normalizeConfig(raw) {
   const input = raw && typeof raw === 'object' ? raw : {};
@@ -1362,6 +1362,9 @@ function decodeNewsEntities(text) {
     .trim();
 }
 
+const NEWS_NOISE_RE = /\b(coach|football|basketball|baseball|soccer|NFL|NBA|MLB|NCAA|WWE|UFC|CFP|ACC|CONCACAF|quarterback|defensive coordinator|offensive coordinator|victory|beats|season|tournament|rapper|song|album|actor|actress|celebrity|White House|Congress|Senate|court|judge|mayor|governor|minister|military|airstrikes|diplomacy|G20|Summit|township|trustee|bus service|airport|housing|residence|gala|fundraiser|museum|opens up|opens? an? investigation|opens? (the )?(path|way|door)|opens? as)\b/i;
+const BUSINESS_ROLE_RE = /\b(CEO|CFO|COO|chief|president|vice president|director|general manager|managing director|partner|chairman|board|head of)\b/i;
+
 const NEWS_PATTERNS = [
   {
     kind: 'new_executive',
@@ -1370,7 +1373,7 @@ const NEWS_PATTERNS = [
   },
   {
     kind: 'merger_acquisition',
-    re: /^(.{2,90}?)\s+(?:acquires|acquired|buys|to acquire|merges with|to merge with|announces acquisition|completes acquisition)\b/i,
+    re: /^(.{2,90}?)\s+(?:acquires|acquired|merges with|to merge with|announces acquisition|completes acquisition)\b/i,
     scores: { buy_sell: 70, key_person: 45 },
   },
   {
@@ -1406,6 +1409,9 @@ export function decodeNewsArticle(article, rawConfig, now = new Date()) {
   const title = decodeNewsEntities(article.title);
   const pattern = NEWS_PATTERNS.find((p) => p.re.test(title));
   if (!pattern) return null;
+  if (NEWS_NOISE_RE.test(title)) return null;
+  if (pattern.kind === 'new_executive' && !BUSINESS_ROLE_RE.test(title)) return null;
+  if (article.city_in_title === false && (pattern.kind === 'merger_acquisition' || pattern.kind === 'expansion')) return null;
   const match = title.match(pattern.re);
   const company = cleanNewsCompany(match?.[1], config.cities);
   if (!company) return null;
@@ -1438,6 +1444,11 @@ export function decodeNewsArticle(article, rawConfig, now = new Date()) {
   };
 }
 
+function ownText(value) {
+  const s = String(value ?? '');
+  return s ? Buffer.from(s, 'utf8').toString('utf8') : '';
+}
+
 /** Keep GKG article rows that have a title, URL and one of the target cities in the text locations or title. */
 export function parseGkgArticles(text, rawConfig) {
   const config = normalizeConfig(rawConfig);
@@ -1450,22 +1461,24 @@ export function parseGkgArticles(text, rawConfig) {
     if (cols.length < 27) continue;
     const date = String(cols[1] ?? '');
     if (!/^\d{14}$/.test(date)) continue;
-    const url = String(cols[4] ?? '').trim().split(';')[0].trim();
+    const url = ownText(String(cols[4] ?? '').trim().split(';')[0].trim());
     if (!/^https?:\/\//i.test(url)) continue;
     const titleMatch = /<PAGE_TITLE>([\s\S]*?)<\/PAGE_TITLE>/i.exec(String(cols[26] ?? ''));
     if (!titleMatch) continue;
-    const title = decodeNewsEntities(titleMatch[1].replace(/<!\[CDATA\[|\]\]>/g, ''));
+    const title = ownText(decodeNewsEntities(titleMatch[1].replace(/<!\[CDATA\[|\]\]>/g, '')));
     if (!title) continue;
     const upperTitle = title.toUpperCase();
     const locations = String(cols[9] ?? '').toUpperCase();
-    const city = cities.find((c) => locations.includes(c) || upperTitle.includes(c));
+    const titleCity = cities.find((c) => upperTitle.includes(c));
+    const city = titleCity ?? cities.find((c) => locations.includes(c));
     if (!city) continue;
     articles.push({
       url,
       title,
       seendate: `${date.slice(0, 8)}T${date.slice(8, 14)}Z`,
-      domain: String(cols[3] ?? '').trim() || undefined,
+      domain: ownText(String(cols[3] ?? '').trim()) || undefined,
       city,
+      city_in_title: Boolean(titleCity),
     });
   }
   return { scanned: articles.length, articles };
@@ -1575,19 +1588,6 @@ export function buildCandidates(rows, rawConfig, now = new Date(), sourceKey = '
   return { scanned, candidates };
 }
 
-async function mapWithConcurrency(items, limit, fn) {
-  let next = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (;;) {
-      const i = next;
-      next += 1;
-      if (i >= items.length) return;
-      await fn(items[i], i);
-    }
-  });
-  await Promise.all(workers);
-}
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -1595,10 +1595,12 @@ function sleep(ms) {
 async function fetchGdeltGkgFile(url, fetchImpl) {
   let lastErr = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60000);
     try {
       const res = await fetchImpl(url, {
         headers: { accept: 'application/zip,*/*', 'user-agent': 'AqtivelyCRM-SignalWorker/1.0' },
-        signal: AbortSignal.timeout(60000),
+        signal: controller.signal,
       });
       if (res.status === 404) return null;
       if (res.ok) return Buffer.from(await res.arrayBuffer());
@@ -1606,6 +1608,8 @@ async function fetchGdeltGkgFile(url, fetchImpl) {
       if (res.status !== 429 && res.status < 500) throw lastErr;
     } catch (err) {
       lastErr = err;
+    } finally {
+      clearTimeout(timer);
     }
     if (attempt < 2) await sleep(1500 * (attempt + 1));
   }
@@ -1675,20 +1679,23 @@ export async function runJob(job, fetchImpl = fetch, now = new Date()) {
     let filesOk = 0;
     let failed = 0;
     let lastError = null;
-    await mapWithConcurrency(urls, GDELT_CONCURRENCY, async (url) => {
-      try {
-        const buf = await fetchGdeltGkgFile(url, fetchImpl);
-        if (!buf) return;
-        filesOk += 1;
-        const parsed = parseGkgArticles(extractZipFirstFile(buf).toString('utf8'), config);
-        for (const article of parsed.articles) {
-          if (!articlesByUrl.has(article.url)) articlesByUrl.set(article.url, article);
+    for (let start = 0; start < urls.length; start += GDELT_CONCURRENCY) {
+      const batch = urls.slice(start, start + GDELT_CONCURRENCY);
+      await Promise.all(batch.map(async (url) => {
+        try {
+          const buf = await fetchGdeltGkgFile(url, fetchImpl);
+          if (!buf) return;
+          filesOk += 1;
+          const parsed = parseGkgArticles(extractZipFirstFile(buf).toString('utf8'), config);
+          for (const article of parsed.articles) {
+            if (!articlesByUrl.has(article.url)) articlesByUrl.set(article.url, article);
+          }
+        } catch (err) {
+          failed += 1;
+          lastError = err;
         }
-      } catch (err) {
-        failed += 1;
-        lastError = err;
-      }
-    });
+      }));
+    }
     if (filesOk === 0) throw lastError ?? new Error('GDELT news files were not found.');
     const maxFailures = Math.max(3, Math.ceil(urls.length * 0.005));
     if (failed > maxFailures) {
