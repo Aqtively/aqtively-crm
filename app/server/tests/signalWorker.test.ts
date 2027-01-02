@@ -709,6 +709,20 @@ describe('GDELT business news candidate detection', () => {
     ]);
   });
 
+  it('skips restaurant, bar and food-opening stories but keeps other openings', () => {
+    const rows = [
+      { url: 'https://news.test/bar', title: 'Massive Western-inspired bar with a mechanical bull opens in Miami', seendate: '20261230T120000Z' },
+      { url: 'https://news.test/oyster', title: 'Popular Miami oyster pop-up opens permanent Coconut Grove spot', seendate: '20261230T120000Z' },
+      { url: 'https://news.test/market', title: 'Beloved Key Biscayne gourmet market to open sprawling new Miami store', seendate: '20261230T120000Z' },
+      { url: 'https://news.test/yogurt', title: 'Viral frozen yogurt chain opens new Miami location in Coconut Grove', seendate: '20261230T120000Z' },
+      { url: 'https://news.test/chefs', title: 'Michelin-recognized Miami chefs to open new restaurant in Little River', seendate: '20261230T120000Z' },
+      { url: 'https://news.test/office', title: 'Tampa Builders opens new office in Miami', seendate: '20261230T120000Z' },
+    ];
+    const built = worker.buildNewsCandidates(rows, config, NOW);
+    expect(built.scanned).toBe(6);
+    expect(built.candidates.map((c) => c.source_url)).toEqual(['https://news.test/office']);
+  });
+
   it('skips unrelated, old and missing-field news rows', () => {
     const rows = [
       { url: 'https://news.test/a', title: 'Tampa weather stays warm this week', seendate: '20261230T120000Z' },
