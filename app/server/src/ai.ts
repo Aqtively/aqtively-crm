@@ -22,7 +22,7 @@ import type {
 import { getDashboard } from './leads.js';
 import { getBusinessDetail } from './business.js';
 import { callHistory } from './calls.js';
-import { formatSources, searchKnowledge } from './knowledge.js';
+import { citeLabel, formatSources, searchKnowledge } from './knowledge.js';
 import {
   conditionLabel, conditionsFromMedications, conditionsFromText, listCarriers, matchCarriers, reasonText,
   type MatchReason,
@@ -955,7 +955,7 @@ export async function coachReply(
   const kbSection =
     hits.length > 0
       ? '\n\nReference facts (use ONLY when the agent mentions these topics; stay in character; never invent rates, carriers or policy terms beyond this):\n' +
-        hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n')
+        hits.map((h, i) => `[${i + 1}] ${citeLabel(h)}\n${h.content}`).join('\n\n')
       : '';
   const systemPrompt = [
     cfg.masterPrompt,
@@ -994,6 +994,12 @@ export interface ComplianceFlag {
   severity: 'high' | 'medium';
   issue: string;
   fix: string;
+  /** Rule key, when the flag comes from a configured rule. */
+  rule_key?: string;
+  /** Flagged items marked for human review. */
+  human_review?: boolean;
+  /** Rule source (carrier, state, agency policy). */
+  source?: string;
 }
 
 export interface CallScore {
@@ -1139,9 +1145,32 @@ function agentTextOf(transcript: string): string {
 export function scanCompliance(text: string, rules?: CoachComplianceRule[]): ComplianceFlag[] {
   const out: ComplianceFlag[] = [];
   for (const p of rules ?? DEFAULT_RULES) {
-    if (p.re && p.re.test(text)) out.push({ severity: p.severity, issue: p.issue, fix: p.fix });
+    if (p.rule_type === 'ai' || !p.re) continue;
+    p.re.lastIndex = 0;
+    if (p.re.test(text)) {
+      out.push({
+        severity: p.severity,
+        issue: p.issue,
+        fix: p.fix,
+        rule_key: p.key,
+        human_review: p.human_review,
+        source: p.source,
+      });
+    }
   }
   return out;
+}
+
+/** Mandatory compliance rules block for the scoring prompt (pattern and AI rules). */
+function complianceRuleLines(cfg: CoachRuntimeConfig): string {
+  if (cfg.complianceRules.length === 0) return '';
+  const lines = cfg.complianceRules.map((r) => {
+    const how = r.rule_type === 'ai' && r.pattern ? ` (${r.pattern})` : '';
+    const fix = r.fix ? ` Compliant alternative: ${r.fix}` : '';
+    const review = r.human_review ? ' [requires human review]' : '';
+    return `- ${r.title}: ${r.issue}${how}${fix} Source: ${r.source}.${review}`;
+  });
+  return `\n\nMandatory compliance rules (flag any breach with the same issue text; use severity high unless the rule says medium):\n${lines.join('\n')}`;
 }
 
 /** Merge engine flags first, then model flags, with no near-duplicates, max 6. */
@@ -1191,7 +1220,7 @@ export async function scoreCall(
     if (hits.length > 0) {
       kbSection =
         '\n\nReference library (check accuracy against it; never invent facts):\n' +
-        hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n') +
+        hits.map((h, i) => `[${i + 1}] ${citeLabel(h)}\n${h.content}`).join('\n\n') +
         '\n';
     }
   }
@@ -1212,7 +1241,8 @@ export async function scoreCall(
             '"wrong_statements": string[] (facts the agent stated that were wrong or unverified), ' +
             '"closing_effectiveness": string (short note on how well the agent asked for the next step), ' +
             '"exercises": string[] (exactly 3 short personalized practice exercises based on this call). ' +
-            'Use an empty list when there is nothing to report. Never invent call content.',
+            'Use an empty list when there is nothing to report. Never invent call content.' +
+            complianceRuleLines(cfg),
         ].join('\n\n'),
       },
       { role: 'user', content: `${scenario}Transcript:\n${input.transcript}` },
@@ -2852,6 +2882,7 @@ export async function listObjectionProgress(client: Db, tenantId: string, userId
 interface SourceRef {
   document_id: string;
   title: string;
+  page?: number | null;
 }
 
 /** Study coach: answer questions ONLY from the uploaded life insurance library, with sources. */
@@ -2884,7 +2915,7 @@ export async function studyAnswer(
       model_id: null,
     };
   }
-  const library = hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n');
+  const library = hits.map((h, i) => `[${i + 1}] ${citeLabel(h)}\n${h.content}`).join('\n\n');
   const history: ChatMessage[] = (input.history ?? []).map((h) => ({ role: h.role, content: h.content }));
   const result = await chat(
     [
@@ -2947,7 +2978,7 @@ export async function liveSuggest(
   const kbSection =
     hits.length > 0
       ? '\n\nREFERENCE LIBRARY (use when relevant; never invent facts):\n' +
-        hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n')
+        hits.map((h, i) => `[${i + 1}] ${citeLabel(h)}\n${h.content}`).join('\n\n')
       : '';
 
   const result = await chat(
@@ -3203,7 +3234,7 @@ export async function caseReview(
   const kbSection =
     hits.length > 0
       ? '\n\nREFERENCE LIBRARY (use for product facts and client guidance; the CARRIER GUIDE MATCH above is the source for carrier names and fit):\n' +
-        hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.content}`).join('\n\n')
+        hits.map((h, i) => `[${i + 1}] ${citeLabel(h)}\n${h.content}`).join('\n\n')
       : '\n\nREFERENCE LIBRARY: empty for this case. Use only the CARRIER GUIDE MATCH above for carriers.';
 
   const result = await chat(

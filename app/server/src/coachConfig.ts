@@ -50,10 +50,20 @@ export interface CoachComplianceRule {
   title: string;
   pattern: string;
   issue: string;
+  /** Compliant alternative wording. */
   fix: string;
   severity: 'high' | 'medium';
+  /** 'pattern' rules run as a phrase check; 'ai' rules are checked by the scoring model. */
+  rule_type: 'pattern' | 'ai';
+  /** Where the rule comes from (carrier, state, agency policy). */
+  source: string;
+  /** Flagged findings need a human review before they are used in a decision. */
+  human_review: boolean;
   re: RegExp | null;
 }
+
+export type CoachComplianceRuleSeed = Pick<CoachComplianceRule, 'key' | 'title' | 'pattern' | 'issue' | 'fix' | 'severity'> &
+  Partial<Pick<CoachComplianceRule, 'rule_type' | 'source' | 'human_review'>>;
 
 export interface CoachScenarioConfig {
   key: string;
@@ -318,7 +328,7 @@ export const DEFAULT_SKILL_SCENARIOS: Record<string, string> = {
   next_step: 'appointment_setter',
 };
 
-export const DEFAULT_COMPLIANCE_RULES: Omit<CoachComplianceRule, 're'>[] = [
+export const DEFAULT_COMPLIANCE_RULES: CoachComplianceRuleSeed[] = [
   {
     key: 'guarantee_approval',
     title: 'Guaranteed approval or returns',
@@ -622,14 +632,29 @@ function clampScore(v: unknown, fallback: number, min = 0, max = 100): number {
 }
 
 /** Compile a rule pattern. Returns null when the pattern is not a valid regular expression. */
-export function compileComplianceRule(rule: Omit<CoachComplianceRule, 're'>): CoachComplianceRule {
+export function compileComplianceRule(rule: CoachComplianceRuleSeed): CoachComplianceRule {
+  const rule_type: 'pattern' | 'ai' = rule.rule_type === 'ai' ? 'ai' : 'pattern';
+  const pattern = rule.pattern ?? '';
   let re: RegExp | null = null;
-  try {
-    re = new RegExp(rule.pattern, 'i');
-  } catch {
-    re = null;
+  if (rule_type === 'pattern' && pattern) {
+    try {
+      re = new RegExp(pattern, 'i');
+    } catch {
+      re = null;
+    }
   }
-  return { ...rule, re };
+  return {
+    key: rule.key,
+    title: rule.title,
+    pattern,
+    issue: rule.issue,
+    fix: rule.fix ?? '',
+    severity: rule.severity === 'medium' ? 'medium' : 'high',
+    rule_type,
+    source: (rule.source ?? '').trim() || 'Agency compliance policy',
+    human_review: Boolean(rule.human_review),
+    re,
+  };
 }
 
 export function normalizeRubricMeta(raw: unknown, strict = true): CoachRubricConfig {
@@ -754,7 +779,9 @@ export async function ensureCoachConfig(client: Db, tenantId: string): Promise<v
   }
   await insertDefault(client, tenantId, 'rubric', 'default', 'Default scoring rubric', '', DEFAULT_RUBRIC as unknown as Record<string, unknown>);
   for (const r of DEFAULT_COMPLIANCE_RULES) {
-    await insertDefault(client, tenantId, 'compliance_rule', r.key, r.title, r.pattern, { issue: r.issue, fix: r.fix, severity: r.severity });
+    await insertDefault(client, tenantId, 'compliance_rule', r.key, r.title, r.pattern, {
+      issue: r.issue, fix: r.fix, severity: r.severity, rule_type: 'pattern', source: 'Agency compliance policy', human_review: false,
+    });
   }
   for (const c of DEFAULT_OBJECTION_CATEGORIES) {
     await insertDefault(client, tenantId, 'objection_category', c.key, c.name, c.description, {});
@@ -844,6 +871,9 @@ export async function loadCoachConfig(
           issue: typeof meta.issue === 'string' ? meta.issue : raw.title,
           fix: typeof meta.fix === 'string' ? meta.fix : '',
           severity: meta.severity === 'medium' ? 'medium' : 'high',
+          rule_type: meta.rule_type === 'ai' ? 'ai' : 'pattern',
+          source: typeof meta.source === 'string' ? meta.source : '',
+          human_review: Boolean(meta.human_review),
         }),
       );
     } else if (raw.kind === 'objection_category') {
@@ -912,6 +942,9 @@ export async function loadCoachConfig(
         issue: typeof meta.issue === 'string' ? meta.issue : '',
         fix: typeof meta.fix === 'string' ? meta.fix : '',
         severity: meta.severity === 'medium' ? 'medium' : 'high',
+        rule_type: meta.rule_type === 'ai' ? 'ai' : 'pattern',
+        source: typeof meta.source === 'string' ? meta.source : '',
+        human_review: Boolean(meta.human_review),
       });
       const idx = cfg.complianceRules.findIndex((r) => r.key === rule.key);
       if (idx >= 0) cfg.complianceRules[idx] = rule;
@@ -1076,19 +1109,32 @@ export function validateConfigItem(
     };
   }
   if (kind === 'compliance_rule') {
-    if (!body || body.length > 500) throw new DomainError('validation_error', 422, 'Enter one pattern (regular expression), up to 500 characters.');
-    try {
-      new RegExp(body, 'i');
-    } catch {
-      throw new DomainError('validation_error', 422, 'That pattern is not a valid regular expression.');
+    const ruleType = meta.rule_type === 'ai' ? 'ai' : 'pattern';
+    if (ruleType === 'pattern') {
+      if (!body || body.length > 500) throw new DomainError('validation_error', 422, 'Enter one pattern (regular expression), up to 500 characters.');
+      try {
+        new RegExp(body, 'i');
+      } catch {
+        throw new DomainError('validation_error', 422, 'That pattern is not a valid regular expression.');
+      }
+    } else if (body.length > 1000) {
+      throw new DomainError('validation_error', 422, 'Keep the AI rule instructions short (1000 characters max).');
     }
     const issue = String(meta.issue ?? '').trim().slice(0, 300);
     const fix = String(meta.fix ?? '').trim().slice(0, 300);
+    const source = String(meta.source ?? '').trim().slice(0, 200);
     if (!issue) throw new DomainError('validation_error', 422, 'Describe the problem the rule finds.');
     return {
       title: (title || issue).slice(0, 160),
       body,
-      meta: { issue, fix, severity: meta.severity === 'medium' ? 'medium' : 'high' },
+      meta: {
+        issue,
+        fix,
+        severity: meta.severity === 'medium' ? 'medium' : 'high',
+        rule_type: ruleType,
+        source,
+        human_review: Boolean(meta.human_review),
+      },
     };
   }
   if (kind === 'objection_category') {

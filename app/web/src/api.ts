@@ -626,6 +626,9 @@ export interface ComplianceFlag {
   severity: 'high' | 'medium';
   issue: string;
   fix: string;
+  rule_key?: string;
+  human_review?: boolean;
+  source?: string;
 }
 
 export interface CallScore {
@@ -887,14 +890,27 @@ export interface KbDocument {
   id: string;
   title: string;
   source: string | null;
+  category: string | null;
+  expiry_date: string | null;
+  outdated: boolean;
+  version: number;
+  source_type: string;
+  file_name: string | null;
+  url: string | null;
+  index_status: string;
+  index_error: string | null;
   chunk_count: number;
   created_at: string;
   updated_at: string;
 }
-
+export interface KbConflict {
+  category: string;
+  documents: { id: string; title: string; version: number }[];
+}
 export interface KbSource {
   document_id: string;
   title: string;
+  page?: number | null;
 }
 
 export interface LiveSuggestion {
@@ -2488,9 +2504,40 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  kbDocuments: () => request<{ documents: KbDocument[]; chunks: number }>('/api/kb/documents'),
-  addKbDocument: (payload: { title: string; source?: string | null; text: string }) =>
+  kbDocuments: () =>
+    request<{ documents: KbDocument[]; chunks: number; conflicts?: KbConflict[] }>('/api/kb/documents'),
+  addKbDocument: (payload: {
+    title?: string | null;
+    source?: string | null;
+    category?: string | null;
+    expiry_date?: string | null;
+    text?: string | null;
+    file_name?: string | null;
+    file_base64?: string | null;
+  }) =>
     request<{ document: KbDocument }>('/api/kb/documents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateKbDocument: (
+    id: string,
+    payload: {
+      title?: string | null;
+      source?: string | null;
+      category?: string | null;
+      expiry_date?: string | null;
+      text?: string | null;
+      file_name?: string | null;
+      file_base64?: string | null;
+      source_type?: 'text' | 'file' | 'crm' | null;
+    },
+  ) =>
+    request<{ document: KbDocument }>(`/api/kb/documents/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  fetchKbUrl: (payload: { url: string; title?: string | null; source?: string | null; category?: string | null; expiry_date?: string | null }) =>
+    request<{ document: KbDocument }>('/api/kb/fetch-url', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

@@ -75,6 +75,16 @@ It now covers leads, consent and attribution, bookings, inbox and web chat, call
 - **Routes:** `GET /api/coach/objections` (published categories, objections, pass mark and the agent's passed keys), `POST /api/coach/objections/drill` (`{ key, message, history?, model? }`). `GET /api/ai/score` and `GET /api/coach/sessions/:id` include the new report fields. 
 - **Tables and migration:** `051_coach_phase2.sql` adds the report columns, saved-scenario sharing columns, `coach_objection_attempts`, and widens the config kind check to allow objection kinds. Apply it to Turso with `npm run db:turso` before deploying.
 
+## AI Coach Phase 3: knowledge base management and compliance engine
+
+- **File uploads (server-side parsing, no external service):** the Knowledge tab accepts PDF, DOCX, XLSX, CSV, TXT, MD and HTML. Files go to the server as base64 (6 MB max, 200,000 characters of extracted text max). The server extracts the text with Node built-ins: DOCX/XLSX through a small ZIP reader, PDF through a content-stream text reader (text-based PDFs only; scanned or image-only files get a clear "no readable text" message), HTML through tag stripping. Uploaded chunks keep the PDF page number.
+- **Web page fetch (admin):** `POST /api/kb/fetch-url` fetches a public http/https page (9 s timeout, 1.5 MB max, max 3 redirects) and stores its readable text. Private, loopback and link-local addresses are rejected. Agents cannot call it.
+- **Document control:** every document now has a **category** (carrier, product, underwriting, sales, training, compliance, state, agency, other), optional **expiry date**, **version**, **source type** (text/file/url/crm), file name or URL, and index status. The Knowledge tab shows them, marks expired documents as **Outdated**, and has a warning box for **possible conflicting or duplicate sources** (same category, similar title).
+- **Admin-only edit and delete:** only owner/admin can edit or delete a document. `PUT /api/kb/documents/:id` changes details (title, source, category, expiry) or replaces the content; a content replacement re-chunks the document and bumps the version by one. Agents can still add text or file documents. Expired documents are skipped by every knowledge search.
+- **Citations with page:** study, role-play, scoring, live copilot and case review cite the document title and, for PDFs, the page (for example "Guide (page 3)"). `sources` includes `page` when the document has pages.
+- **Compliance engine:** compliance rules keep the Phase 1 draft/publish/history flow and now also have a **rule type** (phrase pattern, or **AI rule** checked by the scoring model), **source** (carrier, state or agency policy) and **human review** flag. Pattern rules run automatically; AI rules are added to the scoring prompt as mandatory requirements. Flags carry the rule key, source and human-review mark. The score panel shows a "Human review needed" badge and the rule source.
+- **Migration:** `052_kb_phase3.sql` adds the document control columns and `kb_chunks.page`. Apply it to Turso with `npm run db:turso` before deploying. Search is still keyword based (no embeddings, no extra database).
+
 ## Phase 5: iPhone app
 
 Two ways to use the CRM on an iPhone:

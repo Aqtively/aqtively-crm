@@ -681,17 +681,54 @@ export function ControlCenterPanel() {
 
               {editing === 'compliance_rule' && (
                 <>
-                  <div className="field">
-                    <label htmlFor="cc-pattern">{t('cc.pattern')}</label>
-                    <textarea
-                      id="cc-pattern"
-                      value={body}
-                      onChange={(e) => setBody(e.target.value)}
-                      style={{ minHeight: 70, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12.5 }}
-                      maxLength={500}
-                    />
-                    <p className="helper" style={{ marginTop: 4 }}>{t('cc.patternHint')}</p>
+                  <div className="grid2">
+                    <div className="field">
+                      <label htmlFor="cc-rule-type">{t('cc.rule.type')}</label>
+                      <select
+                        id="cc-rule-type"
+                        value={String(meta.rule_type ?? 'pattern')}
+                        onChange={(e) => editMeta('rule_type', e.target.value)}
+                      >
+                        <option value="pattern">{t('cc.rule.typePattern')}</option>
+                        <option value="ai">{t('cc.rule.typeAi')}</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="cc-rule-source">{t('cc.rule.source')}</label>
+                      <input
+                        id="cc-rule-source"
+                        value={String(meta.source ?? '')}
+                        onChange={(e) => editMeta('source', e.target.value)}
+                        placeholder="Agency compliance policy"
+                        maxLength={200}
+                      />
+                    </div>
                   </div>
+                  {meta.rule_type === 'ai' ? (
+                    <div className="field">
+                      <label htmlFor="cc-pattern">{t('cc.rule.aiInstructions')}</label>
+                      <textarea
+                        id="cc-pattern"
+                        value={body}
+                        onChange={(e) => setBody(e.target.value)}
+                        style={{ minHeight: 70 }}
+                        maxLength={1000}
+                      />
+                      <p className="helper" style={{ marginTop: 4 }}>{t('cc.rule.aiHint')}</p>
+                    </div>
+                  ) : (
+                    <div className="field">
+                      <label htmlFor="cc-pattern">{t('cc.pattern')}</label>
+                      <textarea
+                        id="cc-pattern"
+                        value={body}
+                        onChange={(e) => setBody(e.target.value)}
+                        style={{ minHeight: 70, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12.5 }}
+                        maxLength={500}
+                      />
+                      <p className="helper" style={{ marginTop: 4 }}>{t('cc.patternHint')}</p>
+                    </div>
+                  )}
                   <div className="field">
                     <label htmlFor="cc-issue">{t('cc.issue')}</label>
                     <input
@@ -721,6 +758,15 @@ export function ControlCenterPanel() {
                       <option value="medium">{t('cc.severity.medium')}</option>
                     </select>
                   </div>
+                  <label className="cc-check" htmlFor="cc-human-review">
+                    <input
+                      id="cc-human-review"
+                      type="checkbox"
+                      checked={Boolean(meta.human_review)}
+                      onChange={(e) => editMeta('human_review', e.target.checked)}
+                    />
+                    {t('cc.rule.humanReview')}
+                  </label>
                 </>
               )}
 

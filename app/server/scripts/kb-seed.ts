@@ -37,7 +37,7 @@ async function main() {
     } else {
       added += 1;
     }
-    await addDocument(db, tenantId, doc, actorId, null);
+    await addDocument(db, tenantId, { ...doc, category: 'agency', expiry_date: null, source_type: 'text' }, actorId, null);
   }
 
   const after = await listDocuments(db, tenantId);

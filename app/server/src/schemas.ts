@@ -329,12 +329,43 @@ export type CoachConfigTestInput = z.infer<typeof coachConfigTestSchema>;
 export type CoachGateInputSchema = z.infer<typeof coachGateSchema>;
 
 // ---------- Phase 4: knowledge base and live call copilot ----------
+export const KB_CATEGORIES = ['carrier', 'product', 'underwriting', 'sales', 'training', 'compliance', 'state', 'agency', 'other'] as const;
+export const KB_SOURCE_TYPES = ['text', 'file', 'url', 'crm'] as const;
+
+const kbDate = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).optional().nullable();
 export const kbDocumentSchema = z.object({
-  title: z.string().trim().min(1).max(160),
+  title: optionalText(160),
   source: optionalText(300),
-  text: z.string().trim().min(20).max(200000),
+  category: optionalText(60),
+  expiry_date: kbDate,
+  text: optionalText(200000),
+  file_name: optionalText(160),
+  file_base64: z.string().max(8_000_000).optional().nullable(),
 });
 export type KbDocumentInput = z.infer<typeof kbDocumentSchema>;
+
+export const kbUpdateSchema = kbDocumentSchema.extend({
+  source_type: z.enum(['text', 'file', 'crm']).optional().nullable(),
+});
+export type KbUpdateInput = z.infer<typeof kbUpdateSchema>;
+
+export const kbFetchUrlSchema = z.object({
+  url: z.string().trim().min(8).max(1000),
+  title: optionalText(160),
+  source: optionalText(300),
+  category: optionalText(60),
+  expiry_date: kbDate,
+});
+export type KbFetchUrlInput = z.infer<typeof kbFetchUrlSchema>;
+
+export const kbComplianceRuleMetaSchema = z.object({
+  issue: z.string().trim().min(1).max(300),
+  fix: z.string().trim().max(300).optional(),
+  severity: z.enum(['high', 'medium']).optional(),
+  rule_type: z.enum(['pattern', 'ai']).optional(),
+  source: z.string().trim().max(200).optional(),
+  human_review: z.boolean().optional(),
+});
 
 export const aiStudySchema = z.object({
   question: z.string().trim().min(2).max(2000),

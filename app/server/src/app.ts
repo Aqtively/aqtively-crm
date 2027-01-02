@@ -12,7 +12,7 @@ import {
   SESSION_COOKIE, createSession, deleteSession, getUserBySession, hashPassword, hashToken, verifyPassword,
   type SessionUser,
 } from './auth.js';
-import { loginSchema, signupSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, coachScenarioGenSchema, coachScenarioSaveSchema, coachLineSchema, coachPlanSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaVoiceImportSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, quickSpeechSchema, mediaAvatarSchema, mediaPhotoAvatarSchema, mediaProjectSchema, mediaProjectUpdateSchema, mediaScriptAssistSchema, kbDocumentSchema,   aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
+import { loginSchema, signupSchema, localeSchema, manualLeadSchema, leadInputSchema, noteSchema, brandingSchema, passwordChangeSchema, chatStartSchema, chatMessageSchema, inboxReplySchema, callLogSchema, aiAssistantSchema, aiCoachSchema, aiScoreSchema, coachScenarioGenSchema, coachScenarioSaveSchema, coachLineSchema, coachPlanSchema, inboxSuggestSchema, mediaVoiceCloneSchema, mediaVoiceImportSchema, mediaSpeechSchema, mediaWorkerClaimSchema, mediaWorkerCompleteSchema, mediaWorkerFailSchema, quickSpeechSchema, mediaAvatarSchema, mediaPhotoAvatarSchema, mediaProjectSchema, mediaProjectUpdateSchema, mediaScriptAssistSchema, kbDocumentSchema, kbUpdateSchema, kbFetchUrlSchema, aiStudySchema, aiLiveSchema, aiCaseSchema, voiceEventSchema, voiceAvailabilitySchema, voiceBookSchema,
   dialerQueueSchema, dialerPauseSchema, dialerClaimSchema, dialerCompleteSchema,
   contactUpdateSchema, leadEmailSchema, emailSettingsSchema, emailMailboxSchema, emailMailboxUpdateSchema, emailCampaignSchema,
   emailWorkerClaimSchema, emailWorkerCompleteSchema, emailEventSchema, importLeadsSchema,
@@ -73,7 +73,8 @@ import {
   aiStatus, assistantAsk, assertCertificateGate, businessCoachBrief, caseReview, coachGateForLead, coachGateStatus, coachGenerateScenario, coachLineFeedback, coachObjectionDrill, coachPlan, coachProgress, coachReply, coachScorecards, coachSessionDetail, coachTeam, coachTeamMember, createCoachTask, deleteCoachScenario, deleteCoachTask,
   latestBusinessBrief, latestCoachPlan, listCoachCertifications, listCoachScenarios, listCoachTasks, listObjectionProgress, liveSuggest, saveCoachScenario, scoreCall, setCoachGate, setCoachScenarioShared, studioScript, studyAnswer, suggestReply, updateCoachTask,
 } from './ai.js';
-import { addDocument, deleteDocument, listDocuments } from './knowledge.js';
+import { addDocument, deleteDocument, listDocuments, parseUploadedBase64, updateDocument } from './knowledge.js';
+import { fetchUrlText } from './kbParsers.js';
 import {
   archiveConfigItem, deleteDraftConfigItem, discardConfigDraft, duplicateConfigItem, getConfigItem, listConfigItems,
   listPublishedObjections, listPublishedScenarios, listPublishedScripts, loadCoachConfig, publishConfigDraft, rollbackConfig, saveConfigDraft,
@@ -2007,24 +2008,124 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!user) return;
     const parsed = kbDocumentSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    const input = parsed.data;
     try {
-      const doc = await withTenant(tenantIdOf(req), (c) => addDocument(c, tenantIdOf(req), parsed.data, user.id, req.ip));
+      if (input.file_base64 && input.file_name) {
+        const fileName = input.file_name;
+        const file = parseUploadedBase64(fileName, input.file_base64);
+        const title = (input.title?.trim() || fileName.replace(/\.[^.]+$/, '')).slice(0, 160);
+        if (!title) return reply.code(422).send({ error: 'validation_error', message: 'Give the document a title.' });
+        const doc = await withTenant(tenantIdOf(req), (c) =>
+          addDocument(c, tenantIdOf(req), {
+            title,
+            source: input.source?.trim() || null,
+            category: input.category ?? null,
+            expiry_date: input.expiry_date ?? null,
+            text: file.text,
+            pages: file.pages,
+            source_type: 'file',
+            file_name: fileName.slice(0, 160),
+          }, user.id, req.ip),
+        );
+        return reply.code(201).send({ document: doc });
+      }
+      const title = (input.title ?? '').trim();
+      if (!title) return reply.code(422).send({ error: 'validation_error', message: 'Give the document a title.' });
+      const doc = await withTenant(tenantIdOf(req), (c) =>
+        addDocument(c, tenantIdOf(req), {
+          title,
+          source: input.source?.trim() || null,
+          category: input.category ?? null,
+          expiry_date: input.expiry_date ?? null,
+          text: input.text ?? '',
+          source_type: 'text',
+        }, user.id, req.ip),
+      );
       return reply.code(201).send({ document: doc });
     } catch (e) {
-      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  // Admin: fetch a public web page and add its text to the library.
+  app.post('/api/kb/fetch-url', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const parsed = kbFetchUrlSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    const input = parsed.data;
+    try {
+      const page = await fetchUrlText(input.url);
+      const u = new URL(page.finalUrl);
+      const title = (input.title?.trim() || page.title || u.hostname).slice(0, 160);
+      const doc = await withTenant(tenantIdOf(req), (c) =>
+        addDocument(c, tenantIdOf(req), {
+          title,
+          source: input.source?.trim() || page.finalUrl,
+          category: input.category ?? null,
+          expiry_date: input.expiry_date ?? null,
+          text: page.text,
+          source_type: 'url',
+          url: page.finalUrl,
+        }, user.id, req.ip),
+      );
+      return reply.code(201).send({ document: doc });
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      return reply.code(422).send({ error: 'fetch_failed', message: e instanceof Error ? e.message : 'Could not fetch that page.' });
+    }
+  });
+
+  // Admin: edit details or replace the content (a replacement bumps the version).
+  app.put('/api/kb/documents/:id', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = kbUpdateSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
+    const input = parsed.data;
+    try {
+      let text: string | undefined;
+      let pages: string[] | undefined;
+      let sourceType: 'text' | 'file' | 'crm' | null | undefined = input.source_type;
+      if (input.file_base64 && input.file_name) {
+        const file = parseUploadedBase64(input.file_name, input.file_base64);
+        text = file.text;
+        pages = file.pages;
+        sourceType = 'file';
+      } else if (input.text !== undefined && input.text !== null) {
+        text = input.text;
+      }
+      const doc = await withTenant(tenantIdOf(req), (c) =>
+        updateDocument(c, tenantIdOf(req), id, {
+          title: input.title,
+          source: input.source,
+          category: input.category,
+          expiry_date: input.expiry_date,
+          text,
+          pages,
+          source_type: sourceType ?? null,
+          file_name: input.file_name,
+        }, user.id, req.ip),
+      );
+      return { document: doc };
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
   });
 
   app.delete('/api/kb/documents/:id', async (req, reply) => {
-    const user = await requireUser(req, reply);
+    const user = await requireAdmin(req, reply);
     if (!user) return;
     const { id } = req.params as { id: string };
     if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
     try {
       return await withTenant(tenantIdOf(req), (c) => deleteDocument(c, tenantIdOf(req), id, user.id, req.ip));
     } catch (e) {
-      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code });
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
   });

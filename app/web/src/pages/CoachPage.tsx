@@ -22,6 +22,7 @@ import {
   type CoachTask,
   type CoachTeamDetail,
   type CoachTeamMember,
+  type KbConflict,
   type KbDocument,
   type KbSource,
   type LiveSuggestion,
@@ -316,7 +317,9 @@ function ScorePanel({
           {flags.map((f, i) => (
             <div key={i} className={`flagbox ${f.severity}`}>
               <b>{f.severity === 'high' ? t('coach.flagHigh') : t('coach.flagMedium')}:</b> {f.issue}
+              {f.human_review && <span className="badge mid" style={{ marginLeft: 6 }}>{t('coach.humanReview')}</span>}
               {f.fix && <div className="helper" style={{ marginTop: 3 }}>{f.fix}</div>}
+              {f.source && <div className="helper" style={{ marginTop: 2 }}>{t('coach.ruleSource', { source: f.source })}</div>}
             </div>
           ))}
         </div>
@@ -1248,16 +1251,25 @@ function StudyPanel({ modelChoice }: { modelChoice: string }) {
   );
 }
 
-function KnowledgePanel() {
+const KB_CATS = ['carrier', 'product', 'underwriting', 'sales', 'training', 'compliance', 'state', 'agency', 'other'];
+
+function KnowledgePanel({ isAdmin }: { isAdmin: boolean }) {
   const { t } = useI18n();
   const [docs, setDocs] = useState<KbDocument[]>([]);
+  const [conflicts, setConflicts] = useState<KbConflict[]>([]);
   const [chunkCount, setChunkCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const [source, setSource] = useState('');
+  const [category, setCategory] = useState('');
+  const [expiryDate, setExpiryDate] = useState('');
   const [text, setText] = useState('');
+  const [file, setFile] = useState<{ name: string; base64: string } | null>(null);
+  const [url, setUrl] = useState('');
   const [busy, setBusy] = useState(false);
+  const [urlBusy, setUrlBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -1266,6 +1278,7 @@ function KnowledgePanel() {
     try {
       const res = await api.kbDocuments();
       setDocs(res.documents);
+      setConflicts(res.conflicts ?? []);
       setChunkCount(res.chunks);
       setLoadError(false);
     } catch {
@@ -1279,61 +1292,136 @@ function KnowledgePanel() {
     void load();
   }, [load]);
 
+  function clearForm() {
+    setEditingId(null);
+    setTitle('');
+    setSource('');
+    setCategory('');
+    setExpiryDate('');
+    setText('');
+    setFile(null);
+    if (fileRef.current) fileRef.current.value = '';
+  }
+
   function onFile(e: ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
     if (!f) return;
     setError(null);
     setNotice(null);
-    if (f.size > 300 * 1024) {
+    if (f.size > 6 * 1024 * 1024) {
       setError(t('kb.errorTooBig'));
       if (fileRef.current) fileRef.current.value = '';
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
-      setText(String(reader.result ?? ''));
-      if (!title.trim()) setTitle(f.name.replace(/\.(txt|md)$/i, ''));
-      setNotice(t('kb.loadedFile'));
+      const base64 = String(reader.result ?? '');
+      setFile({ name: f.name, base64 });
+      if (!title.trim()) setTitle(f.name.replace(/\.[^.]+$/, ''));
+      setNotice(t('kb.fileSelected', { name: f.name }));
     };
     reader.onerror = () => setError(t('kb.fileError'));
-    reader.readAsText(f);
+    reader.readAsDataURL(f);
     if (fileRef.current) fileRef.current.value = '';
   }
 
-  async function add(e: FormEvent) {
+  function errMsg(e: unknown): string {
+    if (e && typeof e === 'object' && 'detail' in e && typeof (e as { detail?: unknown }).detail === 'string') {
+      return (e as { detail: string }).detail;
+    }
+    return t('kb.errorGeneric');
+  }
+
+  async function submit(e: FormEvent) {
     e.preventDefault();
     if (busy) return;
     setError(null);
     setNotice(null);
-    if (!title.trim() || text.trim().length < 20) {
+    if (!title.trim()) {
+      setError(t('kb.errorTitle'));
+      return;
+    }
+    if (!editingId && !file && text.trim().length < 20) {
       setError(t('kb.errorTooShort'));
       return;
     }
     setBusy(true);
     try {
-      await api.addKbDocument({ title: title.trim(), source: source.trim() || null, text });
-      setTitle('');
-      setSource('');
-      setText('');
-      setNotice(t('kb.added'));
+      const payload: Parameters<typeof api.addKbDocument>[0] = {
+        title: title.trim(),
+        source: source.trim() || null,
+        category: category || null,
+        expiry_date: expiryDate || null,
+      };
+      if (file) {
+        payload.file_name = file.name;
+        payload.file_base64 = file.base64;
+      } else if (text.trim()) {
+        payload.text = text;
+      }
+      if (editingId) {
+        await api.updateKbDocument(editingId, payload);
+        setNotice(t('kb.updated'));
+      } else {
+        await api.addKbDocument(payload);
+        setNotice(t('kb.added'));
+      }
+      clearForm();
       await load();
-    } catch {
-      setError(t('kb.errorGeneric'));
+    } catch (err) {
+      setError(errMsg(err));
     } finally {
       setBusy(false);
     }
   }
 
-  async function remove(id: string) {
+  async function fetchUrlPage(e: FormEvent) {
+    e.preventDefault();
+    const link = url.trim();
+    if (!link || urlBusy) return;
+    setError(null);
+    setNotice(null);
+    setUrlBusy(true);
+    try {
+      await api.fetchKbUrl({
+        url: link,
+        title: title.trim() || null,
+        category: category || null,
+        expiry_date: expiryDate || null,
+      });
+      setUrl('');
+      setNotice(t('kb.urlAdded'));
+      await load();
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setUrlBusy(false);
+    }
+  }
+
+  function startEdit(d: KbDocument) {
+    setError(null);
+    setNotice(t('kb.replaceHint'));
+    setEditingId(d.id);
+    setTitle(d.title);
+    setSource(d.source ?? '');
+    setCategory(d.category ?? '');
+    setExpiryDate(d.expiry_date ?? '');
+    setText('');
+    setFile(null);
+  }
+
+  async function remove(d: KbDocument) {
     if (!window.confirm(t('kb.deleteConfirm'))) return;
     setError(null);
     setNotice(null);
     try {
-      await api.deleteKbDocument(id);
+      await api.deleteKbDocument(d.id);
+      if (editingId === d.id) clearForm();
       setNotice(t('kb.deleted'));
       await load();
-    } catch {
-      setError(t('kb.errorGeneric'));
+    } catch (err) {
+      setError(errMsg(err));
     }
   }
 
@@ -1344,7 +1432,20 @@ function KnowledgePanel() {
       {error && <div className="form-error" role="alert">{error}</div>}
       {notice && <p className="savedmsg" style={{ marginBottom: 8 }}>{notice}</p>}
 
-      <form onSubmit={add} className="stack">
+      {conflicts.length > 0 && (
+        <div className="flagbox medium" style={{ marginBottom: 12 }}>
+          <b>{t('kb.conflictTitle')}:</b>{' '}
+          {conflicts.map((c, i) => (
+            <span key={i}>
+              {i > 0 ? ' · ' : ''}
+              {t(`kb.cat.${c.category}`) || c.category}: {c.documents.map((d) => d.title).join(' / ')}
+            </span>
+          ))}
+          <div className="helper" style={{ marginTop: 3 }}>{t('kb.conflictHint')}</div>
+        </div>
+      )}
+
+      <form onSubmit={submit} className="stack">
         <div className="grid2">
           <div className="field">
             <label htmlFor="kb-title">{t('kb.docTitle')}</label>
@@ -1366,6 +1467,20 @@ function KnowledgePanel() {
               onChange={(e) => setSource(e.target.value)}
             />
           </div>
+          <div className="field">
+            <label htmlFor="kb-cat">{t('kb.category')}</label>
+            <select id="kb-cat" value={category} onChange={(e) => setCategory(e.target.value)}>
+              <option value="">{t('kb.cat.none')}</option>
+              {KB_CATS.map((c) => (
+                <option key={c} value={c}>{t(`kb.cat.${c}`)}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="kb-expiry">{t('kb.expiry')}</label>
+            <input id="kb-expiry" type="date" value={expiryDate} onChange={(e) => setExpiryDate(e.target.value)} />
+            <p className="helper" style={{ marginTop: 3 }}>{t('kb.expiryHint')}</p>
+          </div>
         </div>
         <div className="field">
           <label htmlFor="kb-text">{t('kb.docText')}</label>
@@ -1373,55 +1488,93 @@ function KnowledgePanel() {
             id="kb-text"
             value={text}
             onChange={(e) => setText(e.target.value)}
-            placeholder={t('kb.docTextPlaceholder')}
-            style={{ minHeight: 170 }}
+            placeholder={editingId ? t('kb.replaceTextPh') : t('kb.docTextPlaceholder')}
+            style={{ minHeight: 150 }}
             maxLength={200000}
           />
           <p className="helper" style={{ marginTop: 4 }}>{t('kb.modelNote')}</p>
         </div>
-        <div className="row">
+        <div className="row" style={{ flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
           <input
             ref={fileRef}
             type="file"
-            accept=".txt,.md,text/plain,text/markdown"
+            accept=".pdf,.docx,.xlsx,.csv,.txt,.md,.html,.htm"
             style={{ display: 'none' }}
             onChange={onFile}
           />
           <button type="button" className="btn sm" onClick={() => fileRef.current?.click()}>
             {t('kb.uploadFile')}
           </button>
-          <button type="submit" className="btn primary sm" disabled={busy || !title.trim() || text.trim().length < 20}>
-            {busy ? t('kb.adding') : t('kb.addBtn')}
+          {file && (
+            <>
+              <span className="badge mid">{file.name}</span>
+              <button type="button" className="btn sm" onClick={() => setFile(null)}>{t('kb.clearFile')}</button>
+            </>
+          )}
+          <button type="submit" className="btn primary sm" disabled={busy}>
+            {busy ? (editingId ? t('kb.updating') : t('kb.adding')) : editingId ? t('kb.updateBtn') : t('kb.addBtn')}
           </button>
+          {editingId && (
+            <button type="button" className="btn sm" onClick={() => { clearForm(); setNotice(null); }}>
+              {t('kb.cancel')}
+            </button>
+          )}
         </div>
       </form>
 
-      <div className="section-title">{t('kb.title')}</div>
-      {loading ? (
-        <p className="helper">{t('common.loading')}</p>
-      ) : docs.length === 0 ? (
-        <p className="helper">{t('kb.empty')}</p>
-      ) : (
-        <>
-          <p className="helper" style={{ marginBottom: 8 }}>
-            {t('kb.total', { docs: docs.length, chunks: chunkCount })}
-          </p>
+      {isAdmin && (
+        <form onSubmit={fetchUrlPage} className="coach-card" style={{ marginTop: 14 }}>
+          <h4>{t('kb.urlTitle')}</h4>
+          <p className="helper" style={{ margin: '0 0 8px' }}>{t('kb.urlHint')}</p>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+            <div className="field" style={{ flex: '1 1 260px', marginBottom: 0 }}>
+              <label htmlFor="kb-url">{t('kb.urlLabel')}</label>
+              <input id="kb-url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…" maxLength={1000} />
+            </div>
+            <button type="submit" className="btn sm" disabled={urlBusy || url.trim().length < 8}>
+              {urlBusy ? t('kb.fetching') : t('kb.fetchUrl')}
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div style={{ marginTop: 16 }}>
+        <p className="helper" style={{ marginBottom: 8 }}>{t('kb.total', { docs: docs.length, chunks: chunkCount })}</p>
+        {loading ? (
+          <p className="helper">{t('common.loading')}</p>
+        ) : docs.length === 0 ? (
+          <p className="helper">{t('kb.empty')}</p>
+        ) : (
           <ul className="steps" style={{ listStyle: 'none', paddingLeft: 0 }}>
             {docs.map((d) => (
-              <li key={d.id} style={{ marginBottom: 8, display: 'flex', gap: 10, alignItems: 'flex-start', justifyContent: 'space-between' }}>
-                <div>
-                  <b>{d.title}</b>{' '}
+              <li key={d.id} className="kb-doc">
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <b>{d.title}</b>
+                    <span className="badge mid">v{d.version}</span>
+                    {d.category && <span className="badge mid">{t(`kb.cat.${d.category}`)}</span>}
+                    {d.outdated && <span className="badge low">{t('kb.outdated')}</span>}
+                    {d.index_status !== 'indexed' && <span className="badge low">{d.index_status}</span>}
+                  </div>
                   <small className="muted">{t('kb.chunks', { count: d.chunk_count })}</small>
                   {d.source && <div className="muted" style={{ fontSize: 12 }}>{d.source}</div>}
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    {t(`kb.type.${d.source_type}`)}
+                    {d.file_name ? ` · ${d.file_name}` : ''}
+                    {d.expiry_date ? ` · ${t('kb.expiresOn')} ${d.expiry_date}` : ''}
+                  </div>
                 </div>
-                <button type="button" className="btn sm" onClick={() => void remove(d.id)}>
-                  {t('kb.delete')}
-                </button>
+                {isAdmin && (
+                  <div className="row" style={{ gap: 6 }}>
+                    <button type="button" className="btn sm" onClick={() => startEdit(d)}>{t('kb.edit')}</button>
+                    <button type="button" className="btn sm" onClick={() => void remove(d)}>{t('kb.delete')}</button>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
-        </>
-      )}
+        )}
+      </div>
     </div>
   );
 }
@@ -3973,7 +4126,7 @@ export function CoachPage({
         {tab === 'tasks' && <TasksPanel onPractice={practice} />}
         {tab === 'team' && isAdmin && <TeamPanel />}
         {tab === 'study' && <StudyPanel modelChoice={modelChoice} />}
-        {tab === 'knowledge' && <KnowledgePanel />}
+        {tab === 'knowledge' && <KnowledgePanel isAdmin={isAdmin} />}
         {tab === 'scripts' && <ScriptsPanel />}
         {tab === 'control' && isAdmin && <ControlCenterPanel />}
       </div>
