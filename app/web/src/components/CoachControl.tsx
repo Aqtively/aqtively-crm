@@ -5,10 +5,17 @@ import {
 } from '../api';
 import { useI18n } from '../i18nContext';
 
-const KINDS: CoachConfigKind[] = ['prompt', 'scenario', 'script', 'rubric', 'compliance_rule', 'setting'];
-const NEW_KINDS: CoachConfigKind[] = ['scenario', 'script', 'compliance_rule'];
-const DUPLICABLE: CoachConfigKind[] = ['scenario', 'script', 'compliance_rule'];
-const ARCHIVABLE: CoachConfigKind[] = ['scenario', 'script', 'compliance_rule'];
+const KINDS: CoachConfigKind[] = ['prompt', 'scenario', 'objection', 'objection_category', 'script', 'rubric', 'compliance_rule', 'setting'];
+const NEW_KINDS: CoachConfigKind[] = ['scenario', 'script', 'compliance_rule', 'objection', 'objection_category'];
+const DUPLICABLE: CoachConfigKind[] = ['scenario', 'script', 'compliance_rule', 'objection', 'objection_category'];
+const ARCHIVABLE: CoachConfigKind[] = ['scenario', 'script', 'compliance_rule', 'objection', 'objection_category'];
+const SCENARIO_PERSONA_FIELDS = [
+  'prospect_name', 'age', 'occupation', 'family_situation', 'business_ownership', 'financial_situation',
+  'insurance_knowledge', 'personality', 'communication_style', 'emotional_state', 'initial_interest',
+  'budget_sensitivity', 'objection_frequency', 'willingness_to_engage', 'buying_signals', 'objectives',
+  'expected_agent_behavior', 'evaluation_criteria',
+];
+const OBJECTION_FIELDS = ['meaning', 'avoid', 'response', 'alternative', 'follow_up', 'principle', 'next_step', 'compliance'];
 const SCENARIO_CATEGORIES = ['sales', 'objections', 'service'];
 const SCRIPT_CATEGORIES = [
   'opening', 'introduction', 'discovery', 'fact_finding', 'needs_analysis', 'presentation',
@@ -477,7 +484,7 @@ export function ControlCenterPanel() {
                 </div>
               )}
 
-              {(editing === 'scenario' || editing === 'script' || editing === 'compliance_rule' || isPrompt) && (
+              {(editing === 'scenario' || editing === 'script' || editing === 'compliance_rule' || editing === 'objection' || editing === 'objection_category' || isPrompt) && (
                 <div className="field">
                   <label htmlFor="cc-title">{t('cc.titleField')}</label>
                   <input id="cc-title" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={160} />
@@ -546,6 +553,76 @@ export function ControlCenterPanel() {
                       maxLength={2000}
                     />
                   </div>
+                  <h4 style={{ marginTop: 12 }}>{t('cc.persona.title')}</h4>
+                  <div className="grid2">
+                    {SCENARIO_PERSONA_FIELDS.map((f) => (
+                      <div className="field" key={f}>
+                        <label htmlFor={`cc-p-${f}`}>{t(`cc.persona.${f}`)}</label>
+                        <input
+                          id={`cc-p-${f}`}
+                          value={String(meta[f] ?? '')}
+                          onChange={(e) => editMeta(f, e.target.value || null)}
+                          maxLength={600}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {editing === 'objection_category' && (
+                <div className="field">
+                  <label htmlFor="cc-objcat-desc">{t('cc.objection.statement')}</label>
+                  <textarea
+                    id="cc-objcat-desc"
+                    value={body}
+                    onChange={(e) => setBody(e.target.value)}
+                    placeholder="The prospect says coverage costs too much."
+                    style={{ minHeight: 70 }}
+                    maxLength={300}
+                  />
+                </div>
+              )}
+
+              {editing === 'objection' && (
+                <>
+                  <div className="field">
+                    <label htmlFor="cc-objcat">{t('cc.objection.category')}</label>
+                    <select
+                      id="cc-objcat"
+                      value={String(meta.category ?? 'price')}
+                      onChange={(e) => editMeta('category', e.target.value)}
+                    >
+                      {(items.filter((i) => i.kind === 'objection_category') as CoachConfigItemSummary[]).map((c) => (
+                        <option key={c.item_key} value={c.item_key}>{c.title}</option>
+                      ))}
+                      {items.filter((i) => i.kind === 'objection_category').length === 0 && (
+                        <option value="price">Price</option>
+                      )}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cc-objection">{t('cc.objection.statement')}</label>
+                    <textarea
+                      id="cc-objection"
+                      value={body}
+                      onChange={(e) => setBody(e.target.value)}
+                      style={{ minHeight: 80 }}
+                      maxLength={800}
+                    />
+                  </div>
+                  {OBJECTION_FIELDS.map((f) => (
+                    <div className="field" key={f}>
+                      <label htmlFor={`cc-o-${f}`}>{t(`obj.${f === 'follow_up' ? 'followUp' : f === 'next_step' ? 'nextStep' : f}`)}</label>
+                      <textarea
+                        id={`cc-o-${f}`}
+                        value={String(meta[f] ?? '')}
+                        onChange={(e) => editMeta(f, e.target.value)}
+                        style={{ minHeight: f === 'response' || f === 'alternative' ? 70 : 50 }}
+                        maxLength={800}
+                      />
+                    </div>
+                  ))}
                 </>
               )}
 
@@ -744,7 +821,21 @@ export function ControlCenterPanel() {
                 </>
               )}
 
-              {editing === 'setting' && (
+              {editing === 'setting' && selected?.key === 'objection' && (
+                <div className="field">
+                  <label htmlFor="cc-pass">{t('cc.setting.pass')}</label>
+                  <input
+                    id="cc-pass"
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={Number(meta.pass_score ?? 8)}
+                    onChange={(e) => editMeta('pass_score', Number(e.target.value))}
+                  />
+                </div>
+              )}
+
+              {editing === 'setting' && selected?.key !== 'objection' && (
                 <div className="field">
                   <label htmlFor="cc-model">{t('cc.setting.model')}</label>
                   <input

@@ -874,10 +874,30 @@ const SCENARIOS: Record<CoachScenario, string> = {
 };
 
 const DIFFICULTY_GUIDE: Record<CoachDifficulty, string> = {
-  easy: 'The prospect is warm and patient. Accept reasonable answers, raise only 1 or 2 mild objections, and agree to a next step if the agent asks clearly.',
-  normal: 'The prospect is realistic. Raise 2 or 3 natural objections, ask for details, and agree to a next step only when the agent handles concerns well.',
-  hard: 'The prospect is skeptical and busy. Push back on price and trust, compare other options, question the value of the meeting, and move toward a next step only when the agent earns it with clear, honest answers.',
+  easy: 'The prospect is warm and patient. Accept reasonable answers, raise only 1 or 2 mild objections, and agree to a next step if the agent asks clearly. Show a buying signal (ask about price, coverage or next steps) when the agent is clear and honest.',
+  normal: 'The prospect is realistic. Raise 2 or 3 natural objections, ask for details, and agree to a next step only when the agent handles concerns well. Sometimes interrupt with a short question or hesitation, challenge one assumption, and show a buying signal when the agent earns it with clear, honest answers.',
+  hard: 'The prospect is skeptical and busy. Push back on price and trust, compare other options, question the value of the meeting, and move toward a next step only when the agent earns it with clear, honest answers. Interrupt now and then, hesitate, ask unexpected questions, and test the agent. Show a buying signal only when the agent handles the concerns well.',
+  expert: 'The prospect is a seasoned, analytical shopper who knows the products. Interrupt often, challenge assumptions, ask unexpected and detailed questions (costs, guarantees, underwriting, riders), ask for clarification, and do not accept vague or memorized answers. Push back on any compliance risk. Show a buying signal (ask about price, coverage amounts or next steps) only when the agent answers with clear, honest facts.',
 };
+
+/** Extra persona text from the structured scenario fields (stored in scenario meta). */
+function scenarioDetailText(meta: Record<string, unknown> | undefined): string {
+  if (!meta) return '';
+  const labels: [string, string][] = [
+    ['prospect_name', 'Name'], ['age', 'Age'], ['occupation', 'Occupation'], ['family_situation', 'Family situation'],
+    ['business_ownership', 'Business ownership'], ['financial_situation', 'Financial situation'],
+    ['insurance_knowledge', 'Insurance knowledge'], ['personality', 'Personality'], ['communication_style', 'Communication style'],
+    ['emotional_state', 'Emotional state'], ['initial_interest', 'Initial interest level'], ['budget_sensitivity', 'Budget sensitivity'],
+    ['objection_frequency', 'Objection frequency'], ['willingness_to_engage', 'Willingness to engage'], ['buying_signals', 'Buying signals'],
+    ['objectives', 'Scenario objectives'], ['expected_agent_behavior', 'Expected agent behavior'], ['evaluation_criteria', 'Evaluation criteria'],
+  ];
+  const lines: string[] = [];
+  for (const [key, label] of labels) {
+    const v = meta[key];
+    if (typeof v === 'string' && v.trim()) lines.push(`${label}: ${v.trim()}`);
+  }
+  return lines.length > 0 ? `\n\nProspect profile:\n${lines.join('\n')}` : '';
+}
 
 /** Use a custom scenario when given, else the published scenario from the control center. */
 function resolveScenario(
@@ -888,7 +908,7 @@ function resolveScenario(
   if (custom) return custom;
   if (input.scenario) {
     const hit = cfg.scenarios.find((s) => s.key === input.scenario);
-    if (hit) return hit.text;
+    if (hit) return hit.text + scenarioDetailText(hit.meta);
     if (SCENARIOS[input.scenario]) return SCENARIOS[input.scenario];
   }
   throw new DomainError('validation_error', 422, 'Choose a scenario or write a custom one.');
@@ -987,6 +1007,11 @@ export interface CallScore {
   better_response: string;
   next_drill: string;
   next_scenario: CoachScenario | null;
+  missed_questions: string[];
+  wrong_statements: string[];
+  closing_effectiveness: string;
+  /** Three personalized improvement exercises. */
+  exercises: string[];
   sources: SourceRef[];
   model: string;
   model_id: string;
@@ -1060,6 +1085,23 @@ function parseScore(obj: Record<string, unknown>, cfg: CoachRuntimeConfig): Omit
     if (!weakest || r.score < weakest.score) weakest = r;
   }
 
+  const missedQuestions = list(obj.missed_questions, 6);
+  const wrongStatements = list(obj.wrong_statements, 6);
+  const closingEffectiveness = typeof obj.closing_effectiveness === 'string' ? obj.closing_effectiveness.trim().slice(0, 600) : '';
+  // Three exercises: take what the model gives, then fill from the real notes (no invented facts).
+  const exercises = list(obj.exercises, 3);
+  const weakestName = weakest ? cfg.rubric.categories.find((c) => c.key === weakest!.key)?.name || weakest.key : 'your weakest skill';
+  const fillers = [
+    ...improvements.map((s) => `Practice drill: ${s}`),
+    ...missedQuestions.map((s) => `Write and say the question you missed: ${s}`),
+    `Repeat the scenario and focus on ${weakestName}.`,
+  ];
+  for (const f of fillers) {
+    if (exercises.length >= 3) break;
+    if (!exercises.includes(f)) exercises.push(f);
+  }
+  while (exercises.length < 3) exercises.push(`Practice the scenario again and focus on ${weakestName} (${exercises.length + 1} of 3).`);
+
   return {
     score,
     summary: typeof obj.summary === 'string' ? obj.summary.trim().slice(0, 1000) : '',
@@ -1071,6 +1113,10 @@ function parseScore(obj: Record<string, unknown>, cfg: CoachRuntimeConfig): Omit
     better_response: typeof obj.better_response === 'string' ? obj.better_response.trim().slice(0, 1200) : '',
     next_drill: (weakest?.note || improvements[0] || '').slice(0, 400),
     next_scenario: weakest ? skillScenarioFor(cfg, weakest.key) : null,
+    missed_questions: missedQuestions,
+    wrong_statements: wrongStatements,
+    closing_effectiveness: closingEffectiveness,
+    exercises,
   };
 }
 
@@ -1160,7 +1206,13 @@ export async function scoreCall(
             difficulty,
             rubric: rubricLines(cfg),
             kb: kbSection,
-          }),
+          }) +
+            '\n\nAlways add these keys to the same JSON object: ' +
+            '"missed_questions": string[] (questions the agent should have asked), ' +
+            '"wrong_statements": string[] (facts the agent stated that were wrong or unverified), ' +
+            '"closing_effectiveness": string (short note on how well the agent asked for the next step), ' +
+            '"exercises": string[] (exactly 3 short personalized practice exercises based on this call). ' +
+            'Use an empty list when there is nothing to report. Never invent call content.',
         ].join('\n\n'),
       },
       { role: 'user', content: `${scenario}Transcript:\n${input.transcript}` },
@@ -1179,8 +1231,9 @@ export async function scoreCall(
       await client.query(
         `insert into coach_sessions
            (id, tenant_id, user_id, source, scenario, difficulty, score, summary, strengths, improvements,
-            rubric, compliance_flags, missed_opportunities, better_response, next_drill, next_scenario, model_id, created_at, transcript)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+            rubric, compliance_flags, missed_opportunities, better_response, next_drill, next_scenario, model_id, created_at, transcript,
+            missed_questions, wrong_statements, exercises, closing_effectiveness)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`,
         [
           sessionId,
           tenantId,
@@ -1201,6 +1254,10 @@ export async function scoreCall(
           result.modelId,
           new Date().toISOString(),
           input.transcript.slice(0, 10000),
+          JSON.stringify(parsed.missed_questions),
+          JSON.stringify(parsed.wrong_statements),
+          JSON.stringify(parsed.exercises),
+          parsed.closing_effectiveness,
         ],
       );
       await client.query(
@@ -1379,6 +1436,10 @@ export interface CoachSessionDetail extends Omit<CoachSessionSummary, 'has_trans
   better_response: string;
   next_drill: string;
   next_scenario: CoachScenario | null;
+  missed_questions: string[];
+  wrong_statements: string[];
+  closing_effectiveness: string;
+  exercises: string[];
   transcript: string | null;
   model_id: string | null;
 }
@@ -1392,7 +1453,8 @@ export async function coachSessionDetail(
 ): Promise<CoachSessionDetail> {
   const res = await client.query(
     `select id, score, scenario, difficulty, source, summary, strengths, improvements, rubric, compliance_flags,
-            missed_opportunities, better_response, next_drill, next_scenario, transcript, model_id, created_at
+            missed_opportunities, better_response, next_drill, next_scenario, transcript, model_id, created_at,
+            missed_questions, wrong_statements, closing_effectiveness, exercises
        from coach_sessions
       where id = $1 and tenant_id = $2 and user_id = $3 limit 1`,
     [id, tenantId, userId],
@@ -1416,6 +1478,10 @@ export async function coachSessionDetail(
         transcript: string | null;
         model_id: string | null;
         created_at: string;
+        missed_questions: string | null;
+        wrong_statements: string | null;
+        closing_effectiveness: string | null;
+        exercises: string | null;
       }
     | undefined;
   if (!r) throw new DomainError('not_found', 404, 'Session not found.');
@@ -1445,6 +1511,10 @@ export async function coachSessionDetail(
     better_response: r.better_response ?? '',
     next_drill: r.next_drill ?? '',
     next_scenario: nextScenario,
+    missed_questions: jsonList<string>(r.missed_questions),
+    wrong_statements: jsonList<string>(r.wrong_statements),
+    closing_effectiveness: r.closing_effectiveness ?? '',
+    exercises: jsonList<string>(r.exercises),
     transcript: r.transcript ?? null,
     model_id: r.model_id ?? null,
   };
@@ -2258,6 +2328,20 @@ export interface CoachPersona {
   goal: string;
   main_objection: string;
   opening_line: string;
+  business_ownership: string;
+  financial_situation: string;
+  insurance_knowledge: string;
+  personality: string;
+  communication_style: string;
+  emotional_state: string;
+  initial_interest: string;
+  budget_sensitivity: string;
+  objection_frequency: string;
+  willingness_to_engage: string;
+  buying_signals: string;
+  objectives: string;
+  expected_agent_behavior: string;
+  evaluation_criteria: string;
 }
 
 function parseJsonObject(raw: string): Record<string, unknown> {
@@ -2291,6 +2375,20 @@ function toPersona(obj: Record<string, unknown>): CoachPersona {
     goal: strOf(obj.goal, 300),
     main_objection: strOf(obj.main_objection ?? obj.objection, 300),
     opening_line: strOf(obj.opening_line, 500),
+    business_ownership: strOf(obj.business_ownership, 300),
+    financial_situation: strOf(obj.financial_situation, 300),
+    insurance_knowledge: strOf(obj.insurance_knowledge, 300),
+    personality: strOf(obj.personality, 200),
+    communication_style: strOf(obj.communication_style, 200),
+    emotional_state: strOf(obj.emotional_state, 200),
+    initial_interest: strOf(obj.initial_interest, 200),
+    budget_sensitivity: strOf(obj.budget_sensitivity, 200),
+    objection_frequency: strOf(obj.objection_frequency, 200),
+    willingness_to_engage: strOf(obj.willingness_to_engage, 200),
+    buying_signals: strOf(obj.buying_signals, 300),
+    objectives: strOf(obj.objectives, 400),
+    expected_agent_behavior: strOf(obj.expected_agent_behavior, 400),
+    evaluation_criteria: strOf(obj.evaluation_criteria, 400),
   };
 }
 
@@ -2326,10 +2424,14 @@ export async function coachGenerateScenario(
         content:
           `Agent idea: ${input.idea}` +
           `${input.product ? `\nProduct focus: ${input.product.replace(/_/g, ' ')}` : ''}` +
-          `\nDifficulty: ${difficulty}. ${DIFFICULTY_GUIDE[difficulty]}`,
+          `\nDifficulty: ${difficulty}. ${DIFFICULTY_GUIDE[difficulty]}` +
+          '\nAlso include these keys in the same JSON object (short strings): ' +
+          '"business_ownership", "financial_situation", "insurance_knowledge", "personality", "communication_style", ' +
+          '"emotional_state", "initial_interest", "budget_sensitivity", "objection_frequency", "willingness_to_engage", ' +
+          '"buying_signals", "objectives", "expected_agent_behavior", "evaluation_criteria".',
       },
     ],
-    { temperature: 0.8, maxTokens: 600, modelId: input.model || cfg.defaultModel || null },
+    { temperature: 0.8, maxTokens: 900, modelId: input.model || cfg.defaultModel || null },
   );
   const persona = toPersona(obj);
   if (client && tenantId && userId) {
@@ -2344,10 +2446,14 @@ export async function coachGenerateScenario(
     persona.situation,
     persona.goal ? `Goal: ${persona.goal}` : '',
     persona.main_objection ? `Main objection: ${persona.main_objection}` : '',
+    persona.personality ? `Personality: ${persona.personality}.` : '',
+    persona.initial_interest ? `Initial interest: ${persona.initial_interest}.` : '',
+    persona.buying_signals ? `Buying signals: ${persona.buying_signals}.` : '',
+    persona.evaluation_criteria ? `Evaluation criteria: ${persona.evaluation_criteria}.` : '',
   ]
     .filter(Boolean)
     .join(' ')
-    .slice(0, 500);
+    .slice(0, 900);
   return { persona, summary, difficulty, model: result.model, model_id: result.modelId };
 }
 
@@ -2555,6 +2661,8 @@ export interface CoachScenarioPreset {
   difficulty: string | null;
   persona: CoachPersona | null;
   created_at: string;
+  is_shared: boolean;
+  owner_name: string | null;
 }
 
 function personaFromDb(raw: string | null): CoachPersona | null {
@@ -2570,14 +2678,18 @@ function personaFromDb(raw: string | null): CoachPersona | null {
 
 export async function listCoachScenarios(client: Db, tenantId: string, userId: string): Promise<CoachScenarioPreset[]> {
   const res = await client.query(
-    `select id, name, scenario, difficulty, persona, created_at
-       from coach_scenarios
-      where tenant_id = $1 and user_id = $2
-      order by created_at desc limit 50`,
+    `select s.id, s.name, s.scenario, s.difficulty, s.persona, s.created_at, s.is_shared, u.full_name as owner_name
+       from coach_scenarios s
+       left join users u on u.id = s.user_id
+      where s.tenant_id = $1 and (s.user_id = $2 or s.is_shared = 1)
+      order by s.created_at desc limit 100`,
     [tenantId, userId],
   );
   return (
-    res.rows as { id: string; name: string; scenario: string; difficulty: string | null; persona: string | null; created_at: string }[]
+    res.rows as {
+      id: string; name: string; scenario: string; difficulty: string | null; persona: string | null; created_at: string;
+      is_shared: number | boolean; owner_name: string | null;
+    }[]
   ).map((r) => ({
     id: r.id,
     name: r.name,
@@ -2585,7 +2697,32 @@ export async function listCoachScenarios(client: Db, tenantId: string, userId: s
     difficulty: r.difficulty ?? null,
     persona: personaFromDb(r.persona),
     created_at: r.created_at,
+    is_shared: Boolean(r.is_shared),
+    owner_name: r.owner_name ?? null,
   }));
+}
+
+/** Admin: share a saved scenario with all agents, or stop sharing it. */
+export async function setCoachScenarioShared(
+  client: Db,
+  tenantId: string,
+  actorId: string,
+  id: string,
+  shared: boolean,
+  ip?: string | null,
+): Promise<{ ok: true; shared: boolean }> {
+  const res = await client.query(
+    `update coach_scenarios set is_shared = $1, shared_at = $2
+      where id = $3 and tenant_id = $4 returning id, name`,
+    [shared ? 1 : 0, shared ? new Date().toISOString() : null, id, tenantId],
+  );
+  if (res.rowCount === 0) throw new DomainError('not_found', 404, 'Scenario not found.');
+  await client.query(
+    `insert into audit_events (tenant_id, actor_type, actor_id, action, entity_type, entity_id, after, ip)
+     values ($1, 'user', $2, 'coach.scenario_shared', 'coach_scenario', $3, $4, $5)`,
+    [tenantId, actorId, id, JSON.stringify({ shared, name: (res.rows[0] as { name: string }).name }), ip ?? null],
+  );
+  return { ok: true, shared };
 }
 
 export async function saveCoachScenario(
@@ -2610,7 +2747,7 @@ export async function saveCoachScenario(
      values ($1, 'user', $2, 'coach.scenario_saved', 'coach_scenario', $3, $4, $5)`,
     [tenantId, userId, id, JSON.stringify({ name: input.name, difficulty: input.difficulty ?? null }), ip ?? null],
   );
-  return { id, name: input.name, scenario: input.scenario, difficulty: input.difficulty ?? null, persona, created_at: createdAt };
+  return { id, name: input.name, scenario: input.scenario, difficulty: input.difficulty ?? null, persona, created_at: createdAt, is_shared: false, owner_name: null };
 }
 
 export async function deleteCoachScenario(
@@ -2631,6 +2768,85 @@ export async function deleteCoachScenario(
     [tenantId, userId, id, JSON.stringify({ name: (res.rows[0] as { name: string }).name }), ip ?? null],
   );
   return { ok: true };
+}
+
+// ---------- Objection trainer: interactive drill until proficiency ----------
+export interface ObjectionDrillResult {
+  reply: string;
+  score: number;
+  passed: boolean;
+  feedback: string;
+  tip: string;
+  pass_score: number;
+  model: string;
+  model_id: string;
+}
+
+/** One turn of the objection drill. The AI plays the prospect, scores the agent reply and repeats until the pass mark. */
+export async function coachObjectionDrill(
+  client: Db,
+  tenantId: string,
+  userId: string,
+  input: { key: string; message: string; history?: { role: 'user' | 'assistant'; content: string }[]; model?: string | null },
+  override?: CoachConfigOverride,
+): Promise<ObjectionDrillResult> {
+  const cfg = await loadCoachConfig(client, tenantId, override);
+  const objection = cfg.objections.find((o) => o.key === input.key);
+  if (!objection) throw new DomainError('not_found', 404, 'Objection not found.');
+  const category = cfg.objectionCategories.find((c) => c.key === objection.category)?.name || objection.category;
+  const passScore = cfg.objectionPassScore;
+  const labeled: ChatMessage[] = (input.history ?? []).slice(-12).map((h) => ({
+    role: h.role,
+    content: h.role === 'user' ? `AGENT (the insurance agent): ${h.content}` : `PROSPECT (you): ${h.content}`,
+  }));
+  const systemPrompt = [
+    cfg.masterPrompt,
+    renderPrompt(cfg.prompts.objection, {
+      objection: `${objection.title}: "${objection.text}"`,
+      category,
+      pass_score: String(passScore),
+    }),
+  ].join('\n\n');
+  const { obj, result } = await chatJson(
+    [
+      { role: 'system', content: systemPrompt },
+      ...labeled,
+      { role: 'user', content: `AGENT (the insurance agent): ${input.message}` },
+    ],
+    { temperature: 0.5, maxTokens: 450, modelId: input.model || cfg.defaultModel || null },
+  );
+  const score = Math.max(0, Math.min(10, Math.round(Number(obj.score))));
+  const safeScore = Number.isFinite(score) ? score : 0;
+  const reply = typeof obj.reply === 'string' && obj.reply.trim() ? obj.reply.trim().slice(0, 800) : objection.text;
+  const passed = safeScore >= passScore;
+  try {
+    await client.query(
+      `insert into coach_objection_attempts (id, tenant_id, user_id, objection_key, score, passed, created_at)
+       values ($1, $2, $3, $4, $5, $6, $7)`,
+      [crypto.randomUUID(), tenantId, userId, objection.key, safeScore, passed ? 1 : 0, new Date().toISOString()],
+    );
+  } catch {
+    // A saved attempt is helpful but not required for the drill to work.
+  }
+  return {
+    reply,
+    score: safeScore,
+    passed,
+    feedback: typeof obj.feedback === 'string' ? obj.feedback.trim().slice(0, 800) : '',
+    tip: typeof obj.tip === 'string' ? obj.tip.trim().slice(0, 400) : '',
+    pass_score: passScore,
+    model: result.model,
+    model_id: result.modelId,
+  };
+}
+
+/** Objections this agent already passed at least once. */
+export async function listObjectionProgress(client: Db, tenantId: string, userId: string): Promise<{ passed: string[] }> {
+  const res = await client.query(
+    'select distinct objection_key from coach_objection_attempts where tenant_id = $1 and user_id = $2 and passed = 1',
+    [tenantId, userId],
+  );
+  return { passed: (res.rows as { objection_key: string }[]).map((r) => r.objection_key) };
 }
 
 interface SourceRef {

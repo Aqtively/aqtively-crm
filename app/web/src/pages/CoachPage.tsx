@@ -11,6 +11,8 @@ import {
   type CoachCertification,
   type CoachGateStatus,
   type CoachLineFeedback,
+  type CoachObjection,
+  type CoachObjectionsResponse,
   type CoachPersona,
   type CoachPlan,
   type CoachProgress,
@@ -156,7 +158,7 @@ const PRODUCTS = [
   'other',
 ] as const;
 
-const DIFFICULTIES = ['easy', 'normal', 'hard'] as const;
+const DIFFICULTIES = ['easy', 'normal', 'hard', 'expert'] as const;
 type Difficulty = (typeof DIFFICULTIES)[number];
 
 type Turn = { role: 'user' | 'assistant'; content: string; model?: string };
@@ -342,6 +344,36 @@ function ScorePanel({
           <ul className="steps">
             {missed.map((s, i) => <li key={i}>{s}</li>)}
           </ul>
+        </>
+      )}
+      {(score.missed_questions ?? []).length > 0 && (
+        <>
+          <div className="section-title">{t('coach.missedQuestions')}</div>
+          <ul className="steps">
+            {(score.missed_questions ?? []).map((s, i) => <li key={i}>{s}</li>)}
+          </ul>
+        </>
+      )}
+      {(score.wrong_statements ?? []).length > 0 && (
+        <>
+          <div className="section-title">{t('coach.wrongStatements')}</div>
+          <ul className="steps">
+            {(score.wrong_statements ?? []).map((s, i) => <li key={i}>{s}</li>)}
+          </ul>
+        </>
+      )}
+      {score.closing_effectiveness && (
+        <>
+          <div className="section-title">{t('coach.closing')}</div>
+          <p style={{ margin: 0, fontSize: 13 }}>{score.closing_effectiveness}</p>
+        </>
+      )}
+      {(score.exercises ?? []).length > 0 && (
+        <>
+          <div className="section-title">{t('coach.exercises')}</div>
+          <ol className="steps">
+            {(score.exercises ?? []).map((s, i) => <li key={i}>{s}</li>)}
+          </ol>
         </>
       )}
       {score.better_response && (
@@ -714,6 +746,10 @@ function ProgressPanel({ onPractice, modelChoice, langCode }: { onPractice: (sce
                   better_response: session.better_response,
                   next_drill: session.next_drill,
                   next_scenario: session.next_scenario,
+                  missed_questions: session.missed_questions,
+                  wrong_statements: session.wrong_statements,
+                  closing_effectiveness: session.closing_effectiveness,
+                  exercises: session.exercises,
                 }}
                 onPractice={onPractice}
               />
@@ -2252,7 +2288,206 @@ function BusinessCoachPanel({
   );
 }
 
-const COACH_TABS = ['roleplay', 'score', 'case', 'business', 'progress', 'tasks', 'scripts', 'study', 'knowledge', 'team', 'control'] as const;
+type DrillMsg = { role: 'user' | 'assistant'; content: string };
+
+function ObjectionTrainerPanel() {
+  const { t } = useI18n();
+  const [data, setData] = useState<CoachObjectionsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [category, setCategory] = useState('');
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [passed, setPassed] = useState<string[]>([]);
+  const [drill, setDrill] = useState(false);
+  const [msgs, setMsgs] = useState<DrillMsg[]>([]);
+  const [input, setInput] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [drillError, setDrillError] = useState(false);
+  const [last, setLast] = useState<{ score: number; passed: boolean; feedback: string; tip: string; pass_score: number } | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    api
+      .coachObjections()
+      .then((r) => {
+        setData(r);
+        setPassed(r.passed);
+      })
+      .catch(() => setLoadError(true))
+      .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: 'end' });
+  }, [msgs.length, busy]);
+
+  const objections = data?.objections ?? [];
+  const shown = category ? objections.filter((o) => o.category === category) : objections;
+  const selected: CoachObjection | undefined = objections.find((o) => o.key === selectedKey);
+
+  function pick(key: string) {
+    setSelectedKey(key);
+    setDrill(false);
+    setMsgs([]);
+    setLast(null);
+    setDrillError(false);
+    setInput('');
+  }
+
+  function startDrill() {
+    if (!selected) return;
+    setDrill(true);
+    setLast(null);
+    setDrillError(false);
+    setInput('');
+    setMsgs([{ role: 'assistant', content: `“${selected.text}”` }]);
+  }
+
+  async function send(e: FormEvent) {
+    e.preventDefault();
+    const text = input.trim();
+    if (!selected || text.length < 2 || busy || !drill) return;
+    setDrillError(false);
+    setBusy(true);
+    const history = msgs.map((m) => ({ role: m.role, content: m.content }));
+    setMsgs((prev) => [...prev, { role: 'user', content: text }]);
+    setInput('');
+    try {
+      const res = await api.coachObjectionDrill({ key: selected.key, message: text, history });
+      setMsgs((prev) => [...prev, { role: 'assistant', content: res.reply }]);
+      setLast({ score: res.score, passed: res.passed, feedback: res.feedback, tip: res.tip, pass_score: res.pass_score });
+      if (res.passed) setPassed((prev) => (prev.includes(selected.key) ? prev : [...prev, selected.key]));
+    } catch {
+      setDrillError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const fields: [string, keyof CoachObjection][] = [
+    ['obj.meaning', 'meaning'], ['obj.avoid', 'avoid'], ['obj.response', 'response'], ['obj.alternative', 'alternative'],
+    ['obj.followUp', 'follow_up'], ['obj.principle', 'principle'], ['obj.nextStep', 'next_step'], ['obj.compliance', 'compliance'],
+  ];
+
+  return (
+    <div className="panelpad">
+      <h3>{t('obj.title')}</h3>
+      <p className="sub">{t('obj.sub')}</p>
+      {loadError && <div className="form-error">{t('obj.loadError')}</div>}
+      {loading ? (
+        <p className="helper">{t('common.loading')}</p>
+      ) : objections.length === 0 ? (
+        <p className="helper">{t('obj.empty')}</p>
+      ) : (
+        <>
+          <div className="coachbar" style={{ marginBottom: 10 }}>
+            <div className="field" style={{ maxWidth: 320, marginBottom: 0 }}>
+              <label htmlFor="obj-cat">{t('obj.category')}</label>
+              <select id="obj-cat" value={category} onChange={(e) => setCategory(e.target.value)}>
+                <option value="">{t('obj.all')}</option>
+                {(data?.categories ?? []).map((c) => (
+                  <option key={c.key} value={c.key}>{c.name}</option>
+                ))}
+              </select>
+            </div>
+            <span className="badge mid">{t('obj.passScore', { n: data?.pass_score ?? 0 })}</span>
+          </div>
+          <div className="coach-studio-grid">
+            <div className="coach-card">
+              <h4>{t('obj.title')}</h4>
+              <div className="stack" style={{ gap: 6 }}>
+                {shown.map((o) => (
+                  <button
+                    key={o.key}
+                    type="button"
+                    className={`btn sm${selectedKey === o.key ? ' primary' : ''}`}
+                    style={{ textAlign: 'left' }}
+                    onClick={() => pick(o.key)}
+                  >
+                    {o.title}
+                    {passed.includes(o.key) && <span className="badge good" style={{ marginLeft: 6 }}>{t('obj.proficient')}</span>}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="stack" style={{ gap: 12 }}>
+              {!selected ? (
+                <p className="helper">{t('obj.pick')}</p>
+              ) : (
+                <>
+                  <div className="coach-card">
+                    <h4>{selected.title}</h4>
+                    <p className="helper" style={{ margin: '0 0 8px' }}>{t('obj.say')}:</p>
+                    <p style={{ margin: '0 0 10px', fontSize: 14 }}><b>“{selected.text}”</b></p>
+                    <div className="coach-persona">
+                      {fields.map(([label, key]) =>
+                        String(selected[key] ?? '') ? (
+                          <div key={key}>
+                            <span>{t(label)}</span>
+                            <p>{String(selected[key])}</p>
+                          </div>
+                        ) : null,
+                      )}
+                    </div>
+                    <div className="row" style={{ marginTop: 10 }}>
+                      <button type="button" className="btn primary sm" onClick={startDrill} disabled={busy}>
+                        {drill ? t('obj.restart') : t('obj.startDrill')}
+                      </button>
+                    </div>
+                  </div>
+                  {drill && (
+                    <div className="coach-card">
+                      <div className="chatlog" style={{ maxHeight: 320 }}>
+                        {msgs.map((m, i) => (
+                          <div key={i} className={`chatmsg ${m.role === 'user' ? 'out' : 'in'}`}>
+                            <div className="bubble">{m.content}</div>
+                            <small>{m.role === 'user' ? t('obj.you') : t('obj.prospect')}</small>
+                          </div>
+                        ))}
+                        {busy && <div className="chatmsg in"><div className="bubble">{t('obj.busy')}</div></div>}
+                        <div ref={endRef} />
+                      </div>
+                      {last && (
+                        <div className="scorepanel" style={{ marginTop: 10, background: 'var(--soft)' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <b>{t('obj.score')}: {last.score}/10</b>
+                            <span className={`badge ${last.passed ? 'good' : 'mid'}`}>
+                              {last.passed ? t('obj.proficient') : `${last.pass_score}/10`}
+                            </span>
+                          </div>
+                          <p style={{ margin: '6px 0 0', fontSize: 13 }}>{last.passed ? t('obj.passed') : t('obj.notYet')}</p>
+                          {last.feedback && <p style={{ margin: '6px 0 0', fontSize: 13 }}><b>{t('obj.feedback')}:</b> {last.feedback}</p>}
+                          {last.tip && <p style={{ margin: '4px 0 0', fontSize: 13 }}><b>{t('obj.tip')}:</b> {last.tip}</p>}
+                        </div>
+                      )}
+                      {drillError && <div className="form-error" style={{ marginTop: 8 }}>{t('obj.error')}</div>}
+                      <form className="noteform" style={{ margin: '10px 0 0' }} onSubmit={send}>
+                        <textarea
+                          value={input}
+                          onChange={(e) => setInput(e.target.value)}
+                          placeholder={t('obj.inputPh')}
+                          aria-label={t('obj.inputPh')}
+                          maxLength={1500}
+                        />
+                        <div className="row">
+                          <button type="submit" className="btn primary sm" disabled={busy || input.trim().length < 2}>
+                            {busy ? t('obj.busy') : t('obj.send')}
+                          </button>
+                        </div>
+                      </form>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+const COACH_TABS = ['roleplay', 'score', 'case', 'objections', 'business', 'progress', 'tasks', 'scripts', 'study', 'knowledge', 'team', 'control'] as const;
 type CoachTab = (typeof COACH_TABS)[number];
 
 export function CoachPage({
@@ -3066,11 +3301,22 @@ export function CoachPage({
     }
   }
 
+  async function sharePreset(p: CoachScenarioPreset) {
+    setPresetError(false);
+    setPresetNotice(null);
+    try {
+      const res = await api.shareCoachScenario(p.id, !p.is_shared);
+      setPresets((prev) => prev.map((x) => (x.id === p.id ? { ...x, is_shared: res.shared } : x)));
+    } catch {
+      setPresetError(true);
+    }
+  }
+
   function usePreset(p: CoachScenarioPreset) {
     setScenario('custom');
     setCustomScenario(p.scenario);
     setPersona(p.persona);
-    if (p.difficulty === 'easy' || p.difficulty === 'normal' || p.difficulty === 'hard') setDifficulty(p.difficulty);
+    if ((DIFFICULTIES as readonly string[]).includes(p.difficulty ?? '')) setDifficulty(p.difficulty as Difficulty);
     setSaveName(p.name);
     setPresetNotice(null);
     reset();
@@ -3166,6 +3412,7 @@ export function CoachPage({
               ['business', 'coach.tab.business'],
               ['progress', 'coach.tab.progress'],
               ['tasks', 'coach.tab.tasks'],
+              ['objections', 'coach.tab.objections'],
               ['scripts', 'coach.tab.scripts'],
               ...(isAdmin ? ([['team', 'coach.tab.team'], ['control', 'coach.tab.control']] as const) : []),
               ['study', 'coach.tab.study'],
@@ -3580,6 +3827,22 @@ export function CoachPage({
                           <p>{persona.opening_line}</p>
                         </>
                       )}
+                      {([
+                        ['personality', persona.personality], ['communication_style', persona.communication_style],
+                        ['emotional_state', persona.emotional_state], ['initial_interest', persona.initial_interest],
+                        ['budget_sensitivity', persona.budget_sensitivity], ['objection_frequency', persona.objection_frequency],
+                        ['willingness_to_engage', persona.willingness_to_engage], ['insurance_knowledge', persona.insurance_knowledge],
+                        ['business_ownership', persona.business_ownership], ['financial_situation', persona.financial_situation],
+                        ['buying_signals', persona.buying_signals], ['objectives', persona.objectives],
+                        ['expected_agent_behavior', persona.expected_agent_behavior], ['evaluation_criteria', persona.evaluation_criteria],
+                      ] as [string, string | undefined][]).map(([key, value]) =>
+                        value ? (
+                          <div key={key}>
+                            <span>{t(`cc.persona.${key}`)}</span>
+                            <p>{value}</p>
+                          </div>
+                        ) : null,
+                      )}
                     </div>
                   </div>
                 )}
@@ -3620,15 +3883,24 @@ export function CoachPage({
                         <div key={p.id} className="coach-preset">
                           <div>
                             <b>{p.name}</b>
+                            {p.is_shared && <span className="badge good" style={{ marginLeft: 6 }}>{t('coach.teamShared')}</span>}
                             {p.difficulty && <small>{t(`coach.diff.${p.difficulty}`)}</small>}
+                            {p.is_shared && p.owner_name && <small>{t('coach.sharedBy', { name: p.owner_name })}</small>}
                           </div>
                           <div className="coach-actions">
                             <button type="button" className="btn sm" onClick={() => usePreset(p)}>
                               {t('coach.presetLoad')}
                             </button>
-                            <button type="button" className="btn sm" onClick={() => void deletePreset(p.id)}>
-                              {t('coach.presetDelete')}
-                            </button>
+                            {isAdmin && (
+                              <button type="button" className="btn sm" onClick={() => void sharePreset(p)}>
+                                {p.is_shared ? t('coach.unshare') : t('coach.share')}
+                              </button>
+                            )}
+                            {!p.is_shared && (
+                              <button type="button" className="btn sm" onClick={() => void deletePreset(p.id)}>
+                                {t('coach.presetDelete')}
+                              </button>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -3688,6 +3960,7 @@ export function CoachPage({
         )}
 
         {tab === 'case' && <CasePanel modelChoice={modelChoice} />}
+        {tab === 'objections' && <ObjectionTrainerPanel />}
         {tab === 'business' && (
           <BusinessCoachPanel
             modelChoice={modelChoice}

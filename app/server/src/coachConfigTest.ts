@@ -1,7 +1,7 @@
 import type { Db } from './db.js';
 import { DomainError } from './errors.js';
 import {
-  coachGenerateScenario, coachLineFeedback, coachPlan, coachReply, liveSuggest, scanCompliance, scoreCall, studyAnswer,
+  coachGenerateScenario, coachLineFeedback, coachObjectionDrill, coachPlan, coachReply, liveSuggest, scanCompliance, scoreCall, studyAnswer,
 } from './ai.js';
 import {
   COACH_PROMPT_KEYS, loadCoachConfig, validateConfigItem,
@@ -57,10 +57,16 @@ export async function testCoachConfig(
     return {
       kind,
       item_key: key,
-      result: { default_model: (clean.meta.default_model as string) || null },
+      result: key === 'objection' ? { pass_score: clean.meta.pass_score } : { default_model: (clean.meta.default_model as string) || null },
       model: null,
       note: 'Saved settings apply after publish.',
     };
+  }
+  if (kind === 'objection_category') {
+    return { kind, item_key: key, result: { name: clean.title, description: clean.body }, model: null, note: 'Categories are plain labels. No AI call was made.' };
+  }
+  if (kind === 'objection') {
+    return { kind, item_key: key, result: { title: clean.title, objection: clean.body, ...clean.meta }, model: null, note: 'Preview only. The drill uses the published objection after publish.' };
   }
   if (kind === 'compliance_rule') {
     const flags = scanCompliance(sample || 'You are guaranteed approval today and the payout is tax-free.', cfg.complianceRules);
@@ -269,6 +275,24 @@ async function runPromptModule(
       result: { answer: res.answer, sources: res.sources },
       model: res.model ?? res.model_id,
       note: 'Answered from the knowledge library with the draft prompt.',
+    };
+  }
+  if (key === 'objection') {
+    const first = cfg.objections[0];
+    if (!first) throw new DomainError('validation_error', 422, 'Add an objection first.');
+    const res = await coachObjectionDrill(
+      client,
+      tenantId,
+      userId,
+      { key: first.key, message: sample || 'That is a fair concern. Can I ask what monthly amount would feel comfortable?', history: [], model },
+      override,
+    );
+    return {
+      kind: 'prompt',
+      item_key: key,
+      result: { reply: res.reply, score: res.score, passed: res.passed, feedback: res.feedback, tip: res.tip, pass_score: res.pass_score },
+      model: res.model,
+      note: 'Tested one drill turn with the draft prompt. It counts as a drill attempt in your history.',
     };
   }
   // live_copilot

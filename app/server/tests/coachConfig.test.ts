@@ -118,7 +118,7 @@ describe('coach control center access and defaults', () => {
     const list = await app.inject({ method: 'GET', url: '/api/coach/control/items', headers: { cookie } });
     expect(list.statusCode).toBe(200);
     const items = list.json().items as { kind: string; item_key: string; published_version: number }[];
-    expect(items.filter((i) => i.kind === 'prompt')).toHaveLength(8);
+    expect(items.filter((i) => i.kind === 'prompt')).toHaveLength(9);
     expect(items.filter((i) => i.kind === 'scenario')).toHaveLength(28);
     expect(items.filter((i) => i.kind === 'script')).toHaveLength(3);
     expect(items.filter((i) => i.kind === 'compliance_rule')).toHaveLength(8);

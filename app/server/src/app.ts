@@ -70,17 +70,18 @@ import { agentReply, getConversation, listConversations, startChat, visitorMessa
 import { callHistory, callList, logCall } from './calls.js';
 import { getReports } from './reports.js';
 import {
-  aiStatus, assistantAsk, assertCertificateGate, businessCoachBrief, caseReview, coachGateForLead, coachGateStatus, coachGenerateScenario, coachLineFeedback, coachPlan, coachProgress, coachReply, coachScorecards, coachSessionDetail, coachTeam, coachTeamMember, createCoachTask, deleteCoachScenario, deleteCoachTask,
-  latestBusinessBrief, latestCoachPlan, listCoachCertifications, listCoachScenarios, listCoachTasks, liveSuggest, saveCoachScenario, scoreCall, setCoachGate, studioScript, studyAnswer, suggestReply, updateCoachTask,
+  aiStatus, assistantAsk, assertCertificateGate, businessCoachBrief, caseReview, coachGateForLead, coachGateStatus, coachGenerateScenario, coachLineFeedback, coachObjectionDrill, coachPlan, coachProgress, coachReply, coachScorecards, coachSessionDetail, coachTeam, coachTeamMember, createCoachTask, deleteCoachScenario, deleteCoachTask,
+  latestBusinessBrief, latestCoachPlan, listCoachCertifications, listCoachScenarios, listCoachTasks, listObjectionProgress, liveSuggest, saveCoachScenario, scoreCall, setCoachGate, setCoachScenarioShared, studioScript, studyAnswer, suggestReply, updateCoachTask,
 } from './ai.js';
 import { addDocument, deleteDocument, listDocuments } from './knowledge.js';
 import {
   archiveConfigItem, deleteDraftConfigItem, discardConfigDraft, duplicateConfigItem, getConfigItem, listConfigItems,
-  listPublishedScenarios, listPublishedScripts, loadCoachConfig, publishConfigDraft, rollbackConfig, saveConfigDraft,
+  listPublishedObjections, listPublishedScenarios, listPublishedScripts, loadCoachConfig, publishConfigDraft, rollbackConfig, saveConfigDraft,
 } from './coachConfig.js';
 import { testCoachConfig } from './coachConfigTest.js';
 import {
   coachConfigArchiveSchema, coachConfigDraftSchema, coachConfigDuplicateSchema, coachConfigRollbackSchema, coachConfigTestSchema,
+  coachShareSchema, objectionDrillSchema,
 } from './schemas.js';
 import {
   claimJob, completeJob, createAvatarVideoJob, createPhotoAvatar, createProject, createSpeechJob, createVoiceClone, deleteProject,
@@ -1730,6 +1731,24 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   });
 
+  // Admin: share a saved scenario with all agents, or stop sharing.
+  app.post('/api/coach/scenarios/:id/share', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    if (!UUID_RE.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const parsed = coachShareSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(tenantIdOf(req), (c) =>
+        setCoachScenarioShared(c, tenantIdOf(req), user.id, id, parsed.data.shared, req.ip),
+      );
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
   app.delete('/api/coach/scenarios/:id', async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
@@ -1932,6 +1951,31 @@ export async function buildApp(): Promise<FastifyInstance> {
     const user = await requireUser(req, reply);
     if (!user) return;
     return await withTenant(tenantIdOf(req), (c) => listPublishedScripts(c, tenantIdOf(req)));
+  });
+
+  // Objection trainer: published objections and interactive drill.
+  app.get('/api/coach/objections', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return await withTenant(tenantIdOf(req), async (c) => {
+      const list = await listPublishedObjections(c, tenantIdOf(req));
+      const progress = await listObjectionProgress(c, tenantIdOf(req), user.id);
+      return { ...list, passed: progress.passed };
+    });
+  });
+
+  app.post('/api/coach/objections/drill', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = objectionDrillSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error' });
+    try {
+      return await withTenant(tenantIdOf(req), (c) => coachObjectionDrill(c, tenantIdOf(req), user.id, parsed.data));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
   });
 
   app.post('/api/inbox/conversations/:id/suggest', async (req, reply) => {

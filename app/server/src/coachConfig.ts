@@ -12,11 +12,11 @@ import { PRODUCTS } from './constants.js';
  * it, or roll back to an older version. Defaults match the original built-in values.
  */
 
-export const COACH_CONFIG_KINDS = ['prompt', 'scenario', 'script', 'rubric', 'compliance_rule', 'setting'] as const;
+export const COACH_CONFIG_KINDS = ['prompt', 'scenario', 'script', 'rubric', 'compliance_rule', 'objection_category', 'objection', 'setting'] as const;
 export type CoachConfigKind = (typeof COACH_CONFIG_KINDS)[number];
 
 export const COACH_PROMPT_KEYS = [
-  'master', 'roleplay', 'scoring', 'line_coach', 'plan', 'scenario_builder', 'study', 'live_copilot',
+  'master', 'roleplay', 'scoring', 'line_coach', 'plan', 'scenario_builder', 'study', 'live_copilot', 'objection',
 ] as const;
 export type CoachPromptKey = (typeof COACH_PROMPT_KEYS)[number];
 
@@ -61,6 +61,35 @@ export interface CoachScenarioConfig {
   text: string;
   category: string;
   product: string | null;
+  /** Optional structured persona, objectives and evaluation fields. */
+  meta: Record<string, unknown>;
+}
+
+/** Extra role-play persona fields (all optional, stored as scenario meta). */
+export const SCENARIO_PERSONA_FIELDS = [
+  'prospect_name', 'age', 'occupation', 'family_situation', 'business_ownership', 'financial_situation',
+  'insurance_knowledge', 'personality', 'communication_style', 'emotional_state', 'initial_interest',
+  'budget_sensitivity', 'objection_frequency', 'willingness_to_engage', 'buying_signals', 'objectives',
+  'expected_agent_behavior', 'evaluation_criteria',
+] as const;
+
+export interface CoachObjectionCategory {
+  key: string;
+  name: string;
+  description: string;
+}
+
+export const COACH_OBJECTION_FIELDS = [
+  'meaning', 'avoid', 'response', 'alternative', 'follow_up', 'principle', 'next_step', 'compliance',
+] as const;
+export type CoachObjectionField = (typeof COACH_OBJECTION_FIELDS)[number];
+
+export interface CoachObjection extends Record<CoachObjectionField, string> {
+  key: string;
+  title: string;
+  /** The objection as the prospect says it. */
+  text: string;
+  category: string;
 }
 
 export interface CoachScriptConfig {
@@ -81,6 +110,9 @@ export interface CoachRuntimeConfig {
   rubric: CoachRubricConfig;
   complianceRules: CoachComplianceRule[];
   defaultModel: string | null;
+  objectionCategories: CoachObjectionCategory[];
+  objections: CoachObjection[];
+  objectionPassScore: number;
 }
 
 export interface CoachConfigOverride {
@@ -197,6 +229,21 @@ export const DEFAULT_PROMPTS: Record<CoachPromptKey, { title: string; body: stri
       'Answer ONLY from the reference library below. If the library does not contain the answer, say so and name what document or topic is missing. ' +
       'Cite sources by their number, like [1]. Never invent rates, carriers, policy terms, laws or numbers.\n\n' +
       'REFERENCE LIBRARY:\n{{library}}',
+  },
+  objection: {
+    title: 'Objection drill',
+    placeholders: ['objection', 'category', 'pass_score'],
+    body:
+      'You run an objection-handling drill for a licensed life insurance agent. You play the prospect. ' +
+      'Raise this objection in your own words: {{objection}} (category: {{category}}). ' +
+      'Stay in character as the prospect. Do not coach the agent inside "reply". ' +
+      'If the agent gives a weak, pushy or non-compliant answer, stay firm and push back with the same concern in a new way. ' +
+      'If the agent acknowledges the concern, asks a good question and answers honestly, soften and show a buying signal. ' +
+      'Grade the agent reply from 0 to 10. A score of {{pass_score}} or more means the objection is handled well. ' +
+      'Never invent rates, carriers, guarantees or policy terms; compliance matters in the grade. ' +
+      'Return ONLY a JSON object with this exact shape: ' +
+      '{"reply": string (your next line as the prospect, 1 to 3 short sentences), "score": number, "feedback": string, "tip": string}. ' +
+      'Reply in the language the agent uses.',
   },
   live_copilot: {
     title: 'Live call copilot',
@@ -338,6 +385,193 @@ export const DEFAULT_COMPLIANCE_RULES: Omit<CoachComplianceRule, 're'>[] = [
   },
 ];
 
+// ---------- Objection trainer defaults (13 categories, one starter objection each) ----------
+
+export const DEFAULT_OBJECTION_CATEGORIES: CoachObjectionCategory[] = [
+  { key: 'price', name: 'Price and affordability', description: 'The prospect says coverage costs too much.' },
+  { key: 'trust', name: 'Trust and credibility', description: 'The prospect doubts the agent or the insurer.' },
+  { key: 'existing_coverage', name: 'Existing coverage', description: 'The prospect already has a policy or group coverage.' },
+  { key: 'spouse_family', name: 'Spouse and family', description: 'The prospect wants to talk to a spouse or family first.' },
+  { key: 'timing', name: 'Timing and procrastination', description: 'The prospect delays the decision.' },
+  { key: 'health', name: 'Health and underwriting', description: 'The prospect worries about health questions or a decline.' },
+  { key: 'product_misunderstanding', name: 'Product misunderstandings', description: 'The prospect has a wrong idea about how life insurance works.' },
+  { key: 'iul_misconceptions', name: 'IUL misconceptions', description: 'The prospect has heard wrong claims about indexed universal life.' },
+  { key: 'market_investment', name: 'Market and investment concerns', description: 'The prospect compares the product with investments or the market.' },
+  { key: 'competitor', name: 'Competitor comparisons', description: 'The prospect compares with another company or quote.' },
+  { key: 'business_owner', name: 'Business owner objections', description: 'A business owner questions key person, buy-sell or business coverage.' },
+  { key: 'application', name: 'Application resistance', description: 'The prospect resists the application or the health questions.' },
+  { key: 'closing', name: 'Closing resistance', description: 'The prospect will not agree to the next step.' },
+];
+
+export const DEFAULT_OBJECTIONS: Omit<CoachObjection, 'key'>[] = [
+  {
+    title: 'Price objection', category: 'price',
+    text: 'That sounds good, but I think it is too expensive for my budget right now.',
+    meaning: 'The prospect may not see the value, or may not know the real cost yet.',
+    avoid: 'Do not cut the price, drop coverage without a needs review, or say it is cheap.',
+    response: 'I understand. Can I ask what monthly amount would feel comfortable so we look at options in your range?',
+    alternative: 'Before we talk about cost, what made you start looking for coverage now?',
+    follow_up: 'What budget did you have in mind, and what would happen to your family if this was not in place?',
+    principle: 'Value before price. A clear need makes the cost easier to weigh.',
+    next_step: 'Set a short review to compare coverage amounts that fit the budget.',
+    compliance: 'Never promise a price or discount before the carrier decides. Do not pressure.',
+  },
+  {
+    title: 'Trust objection', category: 'trust',
+    text: 'I have heard bad stories about insurance companies. How do I know you are for real?',
+    meaning: 'The prospect wants proof that the agent and the insurer can be trusted.',
+    avoid: 'Do not argue, overclaim, or say you would never deny a claim.',
+    response: 'That is a fair concern. I am licensed in your state, and the policy is with a rated carrier. Would it help to review how claims work?',
+    alternative: 'What happened in the story you heard? I want to answer the real worry.',
+    follow_up: 'What would you need to see or hear to feel confident about the company?',
+    principle: 'Credibility through honesty and proof, not big promises.',
+    next_step: 'Offer a short call to review the carrier and the policy documents.',
+    compliance: 'Never guarantee that a claim will be paid. Share only true license and carrier facts.',
+  },
+  {
+    title: 'Already covered at work', category: 'existing_coverage',
+    text: 'I already have life insurance through my job, so I do not need more.',
+    meaning: 'The prospect may not know if group coverage is enough or if it stays after leaving the job.',
+    avoid: 'Do not say group coverage is worthless or attack the employer plan.',
+    response: 'That is good. Group coverage often has a limit, and many plans end when you leave the job. Can we check what yours covers and if it fits your family needs?',
+    alternative: 'When was the last time you checked whether that coverage still matches your family needs?',
+    follow_up: 'How much is the benefit through work, and do you know what happens to it if you change jobs?',
+    principle: 'Gap discovery. Compare what they have with what they need.',
+    next_step: 'Ask for the group certificate and set a policy review.',
+    compliance: 'Describe group plan limits in general terms only. Do not invent plan terms.',
+  },
+  {
+    title: 'Talk to my spouse', category: 'spouse_family',
+    text: 'I need to talk to my spouse before I decide anything.',
+    meaning: 'The prospect may want support, may not be the decision maker, or may want a way out.',
+    avoid: 'Do not push them to decide alone or dismiss the spouse.',
+    response: 'Of course. It is a family decision. What do you think your spouse will want to know most?',
+    alternative: 'Would it help if we scheduled a short call with both of you so you hear the same answers?',
+    follow_up: 'What is your spouse likely to ask first: the cost, the coverage, or how it works?',
+    principle: 'Respect the decision unit and prepare the conversation.',
+    next_step: 'Set a date and time for a joint call.',
+    compliance: 'Do not pressure or ask the prospect to sign without the other person.',
+  },
+  {
+    title: 'Call me next month', category: 'timing',
+    text: 'I am busy right now. Call me back next month.',
+    meaning: 'The prospect is distracted, or is avoiding the decision without saying why.',
+    avoid: 'Do not insist, create a fake deadline, or call the concern unimportant.',
+    response: 'I understand you are busy. Before I let you go, is there one question I can answer now, or a better day and time that works?',
+    alternative: 'No problem. So I do not keep catching you at a bad time, what is the best day and time to talk?',
+    follow_up: 'Is there anything holding you back from looking at this sooner?',
+    principle: 'Respect time and set a specific next step.',
+    next_step: 'Set a specific callback date and time.',
+    compliance: 'No pressure or false deadlines. Record the callback plan honestly.',
+  },
+  {
+    title: 'Health worry', category: 'health',
+    text: 'I have health problems. I will probably be declined.',
+    meaning: 'The prospect fears rejection and may not know how underwriting works.',
+    avoid: 'Do not promise approval, a rate, or a health class.',
+    response: 'The carrier decides, and many health situations are still insurable. Can I ask what the condition is so we can see which options to check?',
+    alternative: 'You are not filling out an application today. I only ask enough to know where to look.',
+    follow_up: 'When were you diagnosed, how is it treated now, and are you on any medication?',
+    principle: 'Lower the fear barrier with honest, step-by-step facts.',
+    next_step: 'Agree on a pre-screen conversation or a trial application review.',
+    compliance: 'Never promise approval or a classification. Say the carrier makes the decision.',
+  },
+  {
+    title: 'I do not understand why I need it', category: 'product_misunderstanding',
+    text: 'Life insurance is something you only buy if you have kids. I am single, so why do I need it?',
+    meaning: 'The prospect thinks life insurance is only for parents with young children.',
+    avoid: 'Do not lecture or use fear tactics.',
+    response: 'That is a common idea. Life insurance can also cover final costs, debts or a business. Can I ask who would pay those if something happened to you?',
+    alternative: 'Not everyone needs it. The question is whether anyone would be hurt by the costs that remain after you are gone.',
+    follow_up: 'What debts or obligations would still be there for your family or a partner?',
+    principle: 'Clarify the real need before speaking about a product.',
+    next_step: 'Walk through a short needs check.',
+    compliance: 'Do not overstate risk or claim everyone must buy coverage.',
+  },
+  {
+    title: 'IUL is a market gamble', category: 'iul_misconceptions',
+    text: 'I heard indexed universal life is risky and the returns are guaranteed to be high.',
+    meaning: 'The prospect has mixed or wrong claims about index credits, costs and guarantees.',
+    avoid: 'Do not promise returns, say the cash value is risk-free, or call it tax-free.',
+    response: 'I can see why that would be confusing. An IUL credits interest based on an index up to a cap, and it has costs and rules. Would you like to see how the policy you look at shows both the guarantees and the non-guaranteed parts?',
+    alternative: 'The illustration is a projection, not a promise. The policy papers show the guaranteed parts.',
+    follow_up: 'Are you looking at this mainly for protection, cash value, or both?',
+    principle: 'Explain with clear, balanced facts instead of hype.',
+    next_step: 'Review a real policy illustration and the guarantees together.',
+    compliance: 'Never present projected values as guaranteed. Tax questions go to a tax professional.',
+  },
+  {
+    title: 'I can invest the money better', category: 'market_investment',
+    text: 'I can get a better return in the market than in an insurance policy.',
+    meaning: 'The prospect sees insurance as an investment with weak returns.',
+    avoid: 'Do not compare hypothetical returns or put down other investments.',
+    response: 'You may be right about growth. Insurance is mainly protection, and some products also build cash value with a guaranteed floor. Are you looking to protect your family, grow savings, or both?',
+    alternative: 'What matters most about the money: growth, access to it, or a guarantee?',
+    follow_up: 'If the market drops while your family needs the money, what would change for you?',
+    principle: 'Separate protection from investment and name the trade-offs.',
+    next_step: 'Compare needs and options without promising returns.',
+    compliance: 'Do not promise or compare guaranteed returns. Refer investment and tax questions to a professional.',
+  },
+  {
+    title: 'I got a cheaper quote elsewhere', category: 'competitor',
+    text: 'Another company quoted me a lower price, so why should I go with you?',
+    meaning: 'The prospect wants a reason to choose this agent or carrier, often beyond price.',
+    avoid: 'Do not criticize the other company or guess at its product terms.',
+    response: 'Thanks for telling me. Price matters, and coverage, guarantees and the process matter too. Can we look at what their quote includes next to your needs?',
+    alternative: 'What do you like about that quote, and is there anything you are unsure about?',
+    follow_up: 'Is that quote for the same coverage amount and term, and did you see the policy details?',
+    principle: 'Compare value, not just price.',
+    next_step: 'Offer a side-by-side review with the real quote details.',
+    compliance: 'Do not make false claims about another carrier. Compare only verifiable facts.',
+  },
+  {
+    title: 'The business has partners', category: 'business_owner',
+    text: 'We have a business to run. Why do we need insurance on the partners?',
+    meaning: 'The owner does not see how a partner death would affect the company.',
+    avoid: 'Do not oversimplify buy-sell or say the plan is easy without a review.',
+    response: 'If a partner died, the family may want the value of that share, and the surviving owners may need funds to buy it. Do you have a buy-sell agreement that says how that works?',
+    alternative: 'What would happen to the business if one partner did not come to work tomorrow?',
+    follow_up: 'Do you have an agreement, a valuation, and coverage in place to fund it?',
+    principle: 'Point to a clear business risk and the funding gap.',
+    next_step: 'Set a review with the owners and their advisor.',
+    compliance: 'Do not give legal or tax advice. Tell them to confirm the agreement with their attorney.',
+  },
+  {
+    title: 'I do not want to fill out the application', category: 'application',
+    text: 'I do not want to answer all those health questions or give my social security number.',
+    meaning: 'The prospect is worried about privacy or getting a bad answer on the application.',
+    avoid: 'Do not tell them to hide information or skip questions.',
+    response: 'I understand. The carrier needs honest answers to decide. I can tell you what is asked before we start. Would that help?',
+    alternative: 'You do not have to do it today. We can go one section at a time.',
+    follow_up: 'What part of the application concerns you most?',
+    principle: 'Reduce fear with clear steps and honest answers.',
+    next_step: 'Set a time to complete the application together, or send a secure link.',
+    compliance: 'Never advise omission or inaccurate answers. Protect personal data.',
+  },
+  {
+    title: 'I want to think about it', category: 'closing',
+    text: 'I have heard enough. I want to think about it.',
+    meaning: 'The prospect may have a specific worry: price, trust, understanding or timing.',
+    avoid: 'Do not push, guilt-trip, or use a fake deadline.',
+    response: 'Of course. Before we wrap up, is there something specific you would like me to clarify?',
+    alternative: 'What would you like to review before you feel ready to decide?',
+    follow_up: 'Is it the cost, the coverage, or the timing that is on your mind?',
+    principle: 'Find the real objection before you close.',
+    next_step: 'Agree on one specific next step with a date.',
+    compliance: 'Respect the decision. No pressure or false urgency.',
+  },
+];
+
+export const DEFAULT_OBJECTIONS_WITH_KEYS: (Omit<CoachObjection, 'key'> & { key: string })[] = DEFAULT_OBJECTIONS.map((o) => {
+  const key = o.category === 'existing_coverage' ? 'group_coverage' : o.category === 'spouse_family' ? 'spouse_first'
+    : o.category === 'timing' ? 'busy_next_month' : o.category === 'health' ? 'health_worry'
+    : o.category === 'product_misunderstanding' ? 'no_kids_no_need' : o.category === 'iul_misconceptions' ? 'iul_risky_returns'
+    : o.category === 'market_investment' ? 'invest_better' : o.category === 'competitor' ? 'cheaper_quote'
+    : o.category === 'business_owner' ? 'partner_insurance' : o.category === 'application' ? 'application_privacy'
+    : o.category === 'closing' ? 'think_about_it' : o.category === 'price' ? 'too_expensive' : 'trust_real';
+  return { ...o, key };
+});
+
 export const DEFAULT_SCRIPTS: { key: string; title: string; category: CoachScriptCategory; body: string }[] = [
   {
     key: 'cold_call_opening',
@@ -478,6 +712,7 @@ const DEFAULT_META: Record<CoachPromptKey, Record<string, unknown>> = {
   scenario_builder: { placeholders: [] },
   study: { placeholders: DEFAULT_PROMPTS.study.placeholders },
   live_copilot: { placeholders: DEFAULT_PROMPTS.live_copilot.placeholders },
+  objection: { placeholders: DEFAULT_PROMPTS.objection.placeholders },
 };
 
 async function insertDefault(
@@ -506,13 +741,8 @@ async function insertDefault(
 
 /** Add the default editable items for a tenant the first time the control center is used. */
 export async function ensureCoachConfig(client: Db, tenantId: string): Promise<void> {
-  const any = await client.query(
-    'select (select count(*) from coach_config_items where tenant_id = $1) as items, (select count(*) from coach_config_versions where tenant_id = $1) as versions',
-    [tenantId],
-  );
-  const row = any.rows[0] as { items: number; versions: number } | undefined;
-  if (Number(row?.items ?? 0) > 0 || Number(row?.versions ?? 0) > 0) return;
-
+  // Top up: defaults added in later releases are inserted for existing agencies too
+  // (insertDefault uses ON CONFLICT DO NOTHING, so edits are never touched).
   for (const key of COACH_PROMPT_KEYS) {
     await insertDefault(client, tenantId, 'prompt', key, DEFAULT_PROMPTS[key].title, DEFAULT_PROMPTS[key].body, DEFAULT_META[key]);
   }
@@ -526,7 +756,16 @@ export async function ensureCoachConfig(client: Db, tenantId: string): Promise<v
   for (const r of DEFAULT_COMPLIANCE_RULES) {
     await insertDefault(client, tenantId, 'compliance_rule', r.key, r.title, r.pattern, { issue: r.issue, fix: r.fix, severity: r.severity });
   }
+  for (const c of DEFAULT_OBJECTION_CATEGORIES) {
+    await insertDefault(client, tenantId, 'objection_category', c.key, c.name, c.description, {});
+  }
+  for (const o of DEFAULT_OBJECTIONS_WITH_KEYS) {
+    const meta: Record<string, unknown> = { category: o.category };
+    for (const f of COACH_OBJECTION_FIELDS) meta[f] = o[f];
+    await insertDefault(client, tenantId, 'objection', o.key, o.title, o.text, meta);
+  }
   await insertDefault(client, tenantId, 'setting', 'ai', 'AI defaults', '', { default_model: '' });
+  await insertDefault(client, tenantId, 'setting', 'objection', 'Objection drill settings', '', { pass_score: 8 });
 }
 
 // ---------- Runtime config ----------
@@ -535,13 +774,16 @@ export function defaultCoachConfig(): CoachRuntimeConfig {
   return {
     masterPrompt: DEFAULT_MASTER_PROMPT,
     prompts: Object.fromEntries(COACH_PROMPT_KEYS.map((k) => [k, DEFAULT_PROMPTS[k].body])),
-    scenarios: DEFAULT_SCENARIOS.map((s) => ({ ...s })),
     scripts: DEFAULT_SCRIPTS.map((s) => ({
       key: s.key, title: s.title, body: s.body, category: s.category, product: null, language: 'en', updated_at: '',
     })),
+    scenarios: DEFAULT_SCENARIOS.map((s) => ({ ...s, meta: { category: s.category, product: s.product } })),
     rubric: { ...DEFAULT_RUBRIC, categories: DEFAULT_RUBRIC.categories.map((c) => ({ ...c })) },
     complianceRules: DEFAULT_COMPLIANCE_RULES.map((r) => compileComplianceRule(r)),
     defaultModel: null,
+    objectionCategories: DEFAULT_OBJECTION_CATEGORIES.map((c) => ({ ...c })),
+    objections: DEFAULT_OBJECTIONS_WITH_KEYS.map((o) => ({ ...o })),
+    objectionPassScore: 8,
   };
 }
 
@@ -564,6 +806,8 @@ export async function loadCoachConfig(
   cfg.scenarios = [];
   cfg.scripts = [];
   cfg.complianceRules = [];
+  cfg.objectionCategories = [];
+  cfg.objections = [];
 
   for (const raw of res.rows as unknown as ItemRow[]) {
     if (!raw.is_active) continue;
@@ -577,6 +821,7 @@ export async function loadCoachConfig(
         text: raw.body,
         category: typeof meta.category === 'string' ? meta.category : 'sales',
         product: typeof meta.product === 'string' && meta.product ? meta.product : null,
+        meta,
       });
     } else if (raw.kind === 'script') {
       cfg.scripts.push({
@@ -601,9 +846,17 @@ export async function loadCoachConfig(
           severity: meta.severity === 'medium' ? 'medium' : 'high',
         }),
       );
+    } else if (raw.kind === 'objection_category') {
+      cfg.objectionCategories.push({ key: raw.item_key, name: raw.title, description: raw.body ?? '' });
+    } else if (raw.kind === 'objection') {
+      const item = { key: raw.item_key, title: raw.title, text: raw.body, category: typeof meta.category === 'string' ? meta.category : 'price' } as CoachObjection;
+      for (const f of COACH_OBJECTION_FIELDS) item[f] = typeof meta[f] === 'string' ? String(meta[f]) : '';
+      cfg.objections.push(item);
     } else if (raw.kind === 'setting' && raw.item_key === 'ai') {
       const m = typeof meta.default_model === 'string' ? meta.default_model.trim() : '';
       cfg.defaultModel = m || null;
+    } else if (raw.kind === 'setting' && raw.item_key === 'objection') {
+      cfg.objectionPassScore = clampScore(meta.pass_score, 8, 0, 10);
     }
   }
 
@@ -612,6 +865,8 @@ export async function loadCoachConfig(
     if (!cfg.prompts[key]) cfg.prompts[key] = DEFAULT_PROMPTS[key].body;
   }
   if (cfg.scenarios.length === 0) cfg.scenarios = defaultCoachConfig().scenarios;
+  if (cfg.objectionCategories.length === 0) cfg.objectionCategories = defaultCoachConfig().objectionCategories;
+  if (cfg.objections.length === 0) cfg.objections = defaultCoachConfig().objections;
   if (cfg.complianceRules.length === 0 && !res.rows.some((r: any) => r.kind === 'compliance_rule')) {
     cfg.complianceRules = defaultCoachConfig().complianceRules;
   }
@@ -629,6 +884,7 @@ export async function loadCoachConfig(
         text: override.body ?? '',
         category: typeof meta.category === 'string' ? meta.category : 'sales',
         product: typeof meta.product === 'string' && meta.product ? meta.product : null,
+        meta,
       };
       const idx = cfg.scenarios.findIndex((s) => s.key === item.key);
       if (idx >= 0) cfg.scenarios[idx] = item;
@@ -660,9 +916,24 @@ export async function loadCoachConfig(
       const idx = cfg.complianceRules.findIndex((r) => r.key === rule.key);
       if (idx >= 0) cfg.complianceRules[idx] = rule;
       else cfg.complianceRules.push(rule);
+    } else if (override.kind === 'objection_category') {
+      const item: CoachObjectionCategory = { key: override.item_key, name: override.title || override.item_key, description: override.body ?? '' };
+      const idx = cfg.objectionCategories.findIndex((c) => c.key === item.key);
+      if (idx >= 0) cfg.objectionCategories[idx] = item;
+      else cfg.objectionCategories.push(item);
+    } else if (override.kind === 'objection') {
+      const item = { key: override.item_key, title: override.title || override.item_key, text: override.body ?? '', category: typeof meta.category === 'string' ? meta.category : 'price' } as CoachObjection;
+      for (const f of COACH_OBJECTION_FIELDS) item[f] = typeof meta[f] === 'string' ? String(meta[f]) : '';
+      const idx = cfg.objections.findIndex((o) => o.key === item.key);
+      if (idx >= 0) cfg.objections[idx] = item;
+      else cfg.objections.push(item);
     } else if (override.kind === 'setting') {
-      const m = typeof meta.default_model === 'string' ? meta.default_model.trim() : '';
-      cfg.defaultModel = m || null;
+      if (override.item_key === 'objection') {
+        cfg.objectionPassScore = clampScore(meta.pass_score, 8, 0, 10);
+      } else {
+        const m = typeof meta.default_model === 'string' ? meta.default_model.trim() : '';
+        cfg.defaultModel = m || null;
+      }
     }
   }
   return cfg;
@@ -778,7 +1049,12 @@ export function validateConfigItem(
       ? String(meta.category)
       : 'sales';
     const product = typeof meta.product === 'string' && (PRODUCTS as readonly string[]).includes(meta.product) ? meta.product : null;
-    return { title, body, meta: { category, product } };
+    const out: Record<string, unknown> = { category, product };
+    for (const f of SCENARIO_PERSONA_FIELDS) {
+      const value = typeof meta[f] === 'string' ? meta[f].trim().slice(0, 600) : typeof meta[f] === 'number' ? String(meta[f]) : '';
+      if (value) out[f] = value;
+    }
+    return { title, body, meta: out };
   }
   if (kind === 'script') {
     if (!title || title.length > 120) throw new DomainError('validation_error', 422, 'Give the script a name (1 to 120 characters).');
@@ -815,18 +1091,42 @@ export function validateConfigItem(
       meta: { issue, fix, severity: meta.severity === 'medium' ? 'medium' : 'high' },
     };
   }
+  if (kind === 'objection_category') {
+    if (!title || title.length > 80) throw new DomainError('validation_error', 422, 'Give the category a name (1 to 80 characters).');
+    const description = body.slice(0, 300);
+    return { title, body: description, meta: {} };
+  }
+  if (kind === 'objection') {
+    if (!title || title.length > 160) throw new DomainError('validation_error', 422, 'Give the objection a name (1 to 160 characters).');
+    if (body.length < 5 || body.length > 800) throw new DomainError('validation_error', 422, 'Write the objection as the prospect says it (5 to 800 characters).');
+    const category = typeof meta.category === 'string' && COACH_KEY_RE.test(meta.category) ? meta.category : 'price';
+    if (!body) throw new DomainError('validation_error', 422, 'Write the objection text.');
+    const out: Record<string, unknown> = { category };
+    for (const f of COACH_OBJECTION_FIELDS) {
+      const value = typeof meta[f] === 'string' ? meta[f].trim().slice(0, 800) : '';
+      if (!value && (f === 'meaning' || f === 'response')) {
+        throw new DomainError('validation_error', 422, 'Fill in what the prospect means and the recommended response.');
+      }
+      out[f] = value;
+    }
+    return { title, body, meta: out };
+  }
   // setting
-  if (key !== 'ai') throw new DomainError('validation_error', 422, 'Unknown setting.');
+  if (key !== 'ai' && key !== 'objection') throw new DomainError('validation_error', 422, 'Unknown setting.');
+  if (key === 'objection') {
+    const pass = clampScore(meta.pass_score, 8, 0, 10);
+    return { title: title || 'Objection drill settings', body: '', meta: { pass_score: pass } };
+  }
   const defaultModel = typeof meta.default_model === 'string' ? meta.default_model.trim().slice(0, 200) : '';
   return { title: title || 'AI defaults', body: '', meta: { default_model: defaultModel } };
 }
 
 function isArchivable(kind: CoachConfigKind): boolean {
-  return kind === 'scenario' || kind === 'script' || kind === 'compliance_rule';
+  return kind === 'scenario' || kind === 'script' || kind === 'compliance_rule' || kind === 'objection' || kind === 'objection_category';
 }
 
 function isDuplicable(kind: CoachConfigKind): boolean {
-  return kind === 'scenario' || kind === 'script' || kind === 'compliance_rule';
+  return kind === 'scenario' || kind === 'script' || kind === 'compliance_rule' || kind === 'objection' || kind === 'objection_category';
 }
 
 export async function listConfigItems(client: Db, tenantId: string): Promise<{ items: ConfigItemSummary[] }> {
@@ -1245,11 +1545,20 @@ export async function listPublishedScenarios(
 ): Promise<{ scenarios: { key: string; label: string; category: string; product: string | null }[] }> {
   const cfg = await loadCoachConfig(client, tenantId);
   return {
-    scenarios: cfg.scenarios.map((s) => ({ key: s.key, label: s.label, category: s.category, product: s.product })),
+    scenarios: cfg.scenarios.map((s) => ({ key: s.key, label: s.label, category: s.category, product: s.product, meta: s.meta ?? {} })),
   };
 }
 
 export async function listPublishedScripts(client: Db, tenantId: string): Promise<{ scripts: CoachScriptConfig[] }> {
   const cfg = await loadCoachConfig(client, tenantId);
   return { scripts: cfg.scripts };
+}
+
+export async function listPublishedObjections(client: Db, tenantId: string): Promise<{
+  categories: CoachObjectionCategory[];
+  objections: CoachObjection[];
+  pass_score: number;
+}> {
+  const cfg = await loadCoachConfig(client, tenantId);
+  return { categories: cfg.objectionCategories, objections: cfg.objections, pass_score: cfg.objectionPassScore };
 }

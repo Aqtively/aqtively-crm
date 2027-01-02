@@ -156,7 +156,7 @@ export type CoachScenario = string;
 
 const coachSlugText = (max: number) => z.string().trim().max(max).regex(/^[a-z0-9][a-z0-9_]*$/).optional().nullable();
 
-export const COACH_DIFFICULTIES = ['easy', 'normal', 'hard'] as const;
+export const COACH_DIFFICULTIES = ['easy', 'normal', 'hard', 'expert'] as const;
 export type CoachDifficulty = (typeof COACH_DIFFICULTIES)[number];
 
 const aiTurnSchema = z.object({
@@ -206,8 +206,32 @@ export const coachPersonaSchema = z.object({
   goal: optionalText(300),
   main_objection: optionalText(300),
   opening_line: optionalText(500),
+  business_ownership: optionalText(300),
+  financial_situation: optionalText(300),
+  insurance_knowledge: optionalText(300),
+  personality: optionalText(200),
+  communication_style: optionalText(200),
+  emotional_state: optionalText(200),
+  initial_interest: optionalText(200),
+  budget_sensitivity: optionalText(200),
+  objection_frequency: optionalText(200),
+  willingness_to_engage: optionalText(200),
+  buying_signals: optionalText(300),
+  objectives: optionalText(400),
+  expected_agent_behavior: optionalText(400),
+  evaluation_criteria: optionalText(400),
 });
 export type CoachPersonaInput = z.infer<typeof coachPersonaSchema>;
+
+export const coachShareSchema = z.object({ shared: z.boolean() });
+
+export const objectionDrillSchema = z.object({
+  key: z.string().trim().regex(/^[a-z0-9][a-z0-9_]{1,79}$/),
+  message: z.string().trim().min(2).max(1500),
+  history: z.array(aiTurnSchema).max(30).optional(),
+  model: aiModelChoiceSchema,
+});
+export type ObjectionDrillInput = z.infer<typeof objectionDrillSchema>;
 
 export const coachScenarioGenSchema = z.object({
   idea: z.string().trim().min(5).max(500),
@@ -273,7 +297,7 @@ export const coachGateSchema = z.object({
 });
 
 // ---------- AI Coach control center: editable configuration ----------
-export const coachConfigKindSchema = z.enum(['prompt', 'scenario', 'script', 'rubric', 'compliance_rule', 'setting']);
+export const coachConfigKindSchema = z.enum(['prompt', 'scenario', 'script', 'rubric', 'compliance_rule', 'objection_category', 'objection', 'setting']);
 
 export const coachConfigDraftSchema = z.object({
   title: optionalText(160),

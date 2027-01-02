@@ -639,6 +639,10 @@ export interface CallScore {
   better_response?: string;
   next_drill?: string;
   next_scenario?: string | null;
+  missed_questions?: string[];
+  wrong_statements?: string[];
+  closing_effectiveness?: string;
+  exercises?: string[];
   sources?: KbSource[];
   model?: string;
   model_id?: string;
@@ -786,6 +790,10 @@ export interface CoachSessionDetail extends Omit<CoachSessionSummary, 'has_trans
   better_response: string;
   next_drill: string;
   next_scenario: string | null;
+  missed_questions: string[];
+  wrong_statements: string[];
+  closing_effectiveness: string;
+  exercises: string[];
   transcript: string | null;
   model_id: string | null;
 }
@@ -817,6 +825,20 @@ export interface CoachPersona {
   goal: string;
   main_objection: string;
   opening_line: string;
+  business_ownership?: string;
+  financial_situation?: string;
+  insurance_knowledge?: string;
+  personality?: string;
+  communication_style?: string;
+  emotional_state?: string;
+  initial_interest?: string;
+  budget_sensitivity?: string;
+  objection_frequency?: string;
+  willingness_to_engage?: string;
+  buying_signals?: string;
+  objectives?: string;
+  expected_agent_behavior?: string;
+  evaluation_criteria?: string;
 }
 
 export interface CoachGeneratedScenario {
@@ -834,6 +856,8 @@ export interface CoachScenarioPreset {
   difficulty: string | null;
   persona: CoachPersona | null;
   created_at: string;
+  is_shared: boolean;
+  owner_name: string | null;
 }
 
 export interface CoachLineFeedback {
@@ -1849,7 +1873,46 @@ export interface PushSettings {
 }
 
 // ---------- AI Coach control center (admin) ----------
-export type CoachConfigKind = 'prompt' | 'scenario' | 'script' | 'rubric' | 'compliance_rule' | 'setting';
+export type CoachConfigKind = 'prompt' | 'scenario' | 'script' | 'rubric' | 'compliance_rule' | 'objection_category' | 'objection' | 'setting';
+
+export interface CoachObjectionCategory {
+  key: string;
+  name: string;
+  description: string;
+}
+
+export interface CoachObjection {
+  key: string;
+  title: string;
+  text: string;
+  category: string;
+  meaning: string;
+  avoid: string;
+  response: string;
+  alternative: string;
+  follow_up: string;
+  principle: string;
+  next_step: string;
+  compliance: string;
+}
+
+export interface CoachObjectionsResponse {
+  categories: CoachObjectionCategory[];
+  objections: CoachObjection[];
+  pass_score: number;
+  passed: string[];
+}
+
+export interface ObjectionDrillResult {
+  reply: string;
+  score: number;
+  passed: boolean;
+  feedback: string;
+  tip: string;
+  pass_score: number;
+  model: string;
+  model_id: string;
+}
 
 export interface CoachConfigItemSummary {
   kind: CoachConfigKind;
@@ -2327,6 +2390,22 @@ export const api = {
     }),
   deleteCoachScenario: (id: string) =>
     request<{ ok: boolean }>(`/api/coach/scenarios/${id}`, { method: 'DELETE' }),
+  shareCoachScenario: (id: string, shared: boolean) =>
+    request<{ ok: boolean; shared: boolean }>(`/api/coach/scenarios/${id}/share`, {
+      method: 'POST',
+      body: JSON.stringify({ shared }),
+    }),
+  coachObjections: () => request<CoachObjectionsResponse>('/api/coach/objections'),
+  coachObjectionDrill: (payload: {
+    key: string;
+    message: string;
+    history?: { role: 'user' | 'assistant'; content: string }[];
+    model?: string | null;
+  }) =>
+    request<ObjectionDrillResult>('/api/coach/objections/drill', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   coachLine: (payload: {
     line: string;
     context?: string | null;
