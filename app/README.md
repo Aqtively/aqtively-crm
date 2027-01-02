@@ -621,6 +621,18 @@ Done since this list was written:
 - Partly done: next-step follow-ups, calendar events and appointment alerts cover some of "tasks and reminders". A full task list is still not built.
 - Voice Calls stores a recording link and transcript sent by the external voice agent. The CRM does not record calls itself.
 
+### On hold: Signals & Outbound 10x plan (Business Protection)
+
+The 2027-01-01 ClientTribe response plan is on hold. The plan is sound. The CRM has the signals, email-only sequences and the back half of the sale (assessment, carrier match, case file). These steps are left on the to-do list:
+
+1. Add an email and validation path for signals (CSV prospect import or a paid data source), ICP rules, and a call, text or LinkedIn step in sequences.
+2. Handle replies: save the reply, alert the owner, add a call task, and send an assessment link.
+3. Build a dashboard for sends, replies, meetings and assessments, and track cost.
+4. Add a booking page and an assessment link to the outreach templates.
+5. Package Outbound as a Growth plan feature or add-on.
+
+Live email sending also needs the Email page address, the sender mailbox, `EMAIL_WORKER_TOKEN`, and the SMTP worker setup. IMAP reply detection was tested only against a local mock.
+
 ## Business Protection (Steps 2–5): workspace, assessment, business carrier match, case file, document vault and coach
 
 - **Call language on business records (migration `036_business_language.sql`):** every business record has `language` (`en` or `es`, default `en`). When the record is linked to a lead, saving the business also sets the lead's call language. The Business Protection form and overview show the language, and the Leads page has a **Business leads** filter next to the English and Spanish lead filters. Business contacts and leads linked to a business record appear there, each with its EN/ES tag. The New lead form now includes a call language choice, and website intake passes its language to both the lead and the business record. The sidebar menu can be dragged to a new position; the order is saved in this browser.
