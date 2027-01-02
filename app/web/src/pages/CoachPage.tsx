@@ -26,6 +26,7 @@ import {
 import { useI18n } from '../i18nContext';
 import { reasonLabel } from '../components/CarrierMatchApp';
 import { getAiModel, setAiModel } from '../aiModel';
+import { getStoredVoice, listVoices, pickVoice as pickHumanVoice, storeVoice } from '../voice';
 import { ModelSelect } from '../ModelSelect';
 import { Icon } from '../components/Icon';
 import { Hint } from '../components/Hint';
@@ -2306,6 +2307,7 @@ export function CoachPage({
   const [speak, setSpeak] = useState(false);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [voiceName, setVoiceName] = useState('');
+  const [showBasicVoices, setShowBasicVoices] = useState(false);
   const [rate, setRate] = useState(1);
   const [listening, setListening] = useState(false);
   const [micMessage, setMicMessage] = useState<string | null>(null);
@@ -2349,6 +2351,11 @@ export function CoachPage({
     api.aiStatus().then(setStatus).catch(() => setStatus(EMPTY_STATUS));
     api.coachScenarios().then((r) => setPresets(r.scenarios)).catch(() => setPresets([]));
   }, []);
+
+  // The saved voice choice is shared by read-aloud and the live call, and follows the UI language.
+  useEffect(() => {
+    setVoiceName(getStoredVoice(lang === 'es' ? 'es' : 'en'));
+  }, [lang]);
 
   useEffect(() => {
     // Scroll only the chat box, so the page does not jump while the agent types.
@@ -2400,13 +2407,8 @@ export function CoachPage({
   }
 
   function pickVoice(): SpeechSynthesisVoice | undefined {
-    if (voiceName) {
-      const picked = voices.find((v) => v.name === voiceName);
-      if (picked) return picked;
-    }
-    const code = (lang === 'es' ? 'es' : 'en').toLowerCase();
-    const same = voices.filter((v) => v.lang.toLowerCase().startsWith(code));
-    return same.find((v) => /natural|google|samantha|aria|jenny|online/i.test(v.name)) ?? same[0] ?? voices[0];
+    // Prefer a natural voice. Never default to a robotic legacy voice when a human one exists.
+    return pickHumanVoice(voices, lang === 'es' ? 'es' : 'en', voiceName);
   }
 
   function say(text: string, onDone?: () => void) {
@@ -2669,7 +2671,7 @@ export function CoachPage({
     try {
       const res = await api.aiCoach({
         ...liveConfigRef.current,
-        message: '[The agent calls you now. Answer the phone in character.]',
+        message: '[Stage direction: you are the customer. The insurance agent just called you. Pick up the phone and greet the agent in character as the customer.]',
         history: [],
       });
       if (!liveRef.current) return;
@@ -3110,13 +3112,31 @@ export function CoachPage({
                   <div className="coach-callbar">
                     <label htmlFor="coach-voice">
                       {t('coach.voice')}
-                      <select id="coach-voice" value={voiceName} onChange={(e) => setVoiceName(e.target.value)}>
+                      <select
+                        id="coach-voice"
+                        value={voiceName}
+                        onChange={(e) => {
+                          setVoiceName(e.target.value);
+                          storeVoice(lang === 'es' ? 'es' : 'en', e.target.value);
+                        }}
+                      >
                         <option value="">{t('coach.voiceDefault')}</option>
-                        {voices.map((v) => (
-                          <option key={`${v.name}-${v.lang}`} value={v.name}>{v.name} ({v.lang})</option>
+                        {listVoices(voices, lang === 'es' ? 'es' : 'en', showBasicVoices).map((v) => (
+                          <option key={`${v.name}-${v.lang}`} value={v.name}>{v.label}</option>
                         ))}
                       </select>
                     </label>
+                    {listVoices(voices, lang === 'es' ? 'es' : 'en', false).length < listVoices(voices, lang === 'es' ? 'es' : 'en', true).length && (
+                      <label className="coach-voice-all">
+                        <input
+                          type="checkbox"
+                          checked={showBasicVoices}
+                          onChange={(e) => setShowBasicVoices(e.target.checked)}
+                        />
+                        {t('coach.voiceShowAll')}
+                      </label>
+                    )}
+                    <span className="helper coach-voice-hint">{t('coach.voiceHint')}</span>
                     <label htmlFor="coach-rate">
                       {t('coach.rate')}
                       <input

@@ -351,6 +351,10 @@ describe('elite coach: scenarios, rubric scoring and progress', () => {
     expect(res.statusCode).toBe(200);
     expect(sentBody).not.toBeNull();
     const system = sentBody!.messages[0].content;
+    expect(system).toContain('You are the CUSTOMER');
+    expect(system).toContain('You are NOT the agent');
+    expect(system).toContain('Your first reply must be your own greeting as the customer');
+    expect(sentBody!.messages[1].content).toMatch(/^AGENT \(the insurance agent\): Hi, this is Walter/);
     expect(system).toContain('did not expect your call');
     expect(system).toContain('Difficulty: hard');
     expect(system).toContain('skeptical and busy');
