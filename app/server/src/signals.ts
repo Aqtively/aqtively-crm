@@ -74,10 +74,10 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
     kind: 'news',
     label: 'GDELT business news',
     description:
-      'Weekly public news search from the GDELT DOC 2.0 API. Finds headlines about new executives, acquisitions, funding and expansion in your cities. Public news only. No key needed; one request every 5 seconds. The file has no phone or email.',
+      'Weekly public news scan from official GDELT 2.0 GKG archive files on Google Cloud Storage. Finds headlines about new executives, acquisitions, funding and expansion in your cities. Public news only. No key needed; scans up to the last 14 days. The file has no phone or email.',
     cadence: 'weekly',
     interval_days: 7,
-    dataset_url: 'https://api.gdeltproject.org/api/v2/doc/doc',
+    dataset_url: 'https://data.gdeltproject.org/gdeltv2/lastupdate.txt',
     default_config: { new_license_days: 14, include_long_tenure: false },
   },
   {
@@ -564,6 +564,9 @@ export async function updateSignalSource(
   const mergedConfig = hasInputConfig ? sanitizeSignalConfig({ ...curConfig, ...input.config }) : curConfig;
   const curEnabled = Boolean(cur.enabled);
   const enabled = input.enabled === undefined ? curEnabled : Boolean(input.enabled);
+  if (def.kind === 'news' && mergedConfig.new_license_days > 14) {
+    throw new DomainError('validation_error', 422, 'Keep the news window at 14 days or less.');
+  }
   if (enabled) {
     if (def.kind === 'jobs' && mergedConfig.job_boards.length === 0) {
       throw new DomainError('signal_filter_required', 422, 'Add at least one public job board first.');

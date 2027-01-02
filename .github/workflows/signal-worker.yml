@@ -21,7 +21,7 @@ concurrency:
 jobs:
   run-signal-worker:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4

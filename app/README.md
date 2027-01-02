@@ -305,10 +305,11 @@ then turn it on.
   `greenhouse:stripe`, `ashby:openai|OpenAI` or a full supported board URL. It keeps new
   executive roles (president, CEO, CFO, COO, general manager, director of operations) in the
   last 30 days. Scores: key person 75, buy-sell 35. A city or ZIP filter is optional.
-- **GDELT business news (`gdelt_business_news`):** reads the free GDELT DOC 2.0 API (no key).
-  Add at least one city. It keeps headlines about new executives, acquisitions, funding and
-  expansion in the last 14 days. Scores depend on the topic. Public news only. Send one request
-  every 5 seconds at most; the worker makes one request per run.
+- **GDELT business news (`gdelt_business_news`):** reads the official GDELT 2.0 GKG archive
+  files from `https://storage.googleapis.com/data.gdeltproject.org/gdeltv2/` (no key). Add at
+  least one city. It scans the 15-minute files for up to the last 14 days and keeps headlines
+  about new executives, acquisitions, funding and expansion in your cities. Scores depend on
+  the topic. Public news only.
 - **Reply stop and automatic detection:** `POST /api/email/events` with `type: "reply"` stops
   active outreach sequences for that address and cancels queued email. A reply does not add the
   address to the suppression list. The email worker (`app/worker/imapReplies.mjs`) polls unread

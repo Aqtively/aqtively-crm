@@ -208,7 +208,7 @@ function SourceCard({
         )}
         <label className="sig-field">
           <span>{isLoan ? t('sig.loanDays') : isJobs ? t('sig.jobDays') : isNews ? t('sig.newsDays') : t('sig.newLicenseDays')}</span>
-          <input type="number" min={1} max={365} value={newDays} onChange={(e) => setNewDays(e.target.value)} />
+          <input type="number" min={1} max={isNews ? 14 : 365} value={newDays} onChange={(e) => setNewDays(e.target.value)} />
         </label>
         {isLoan ? (
           <>

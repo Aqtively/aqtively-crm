@@ -19,6 +19,7 @@
  */
 
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 
 const CRM_URL = (process.env.CRM_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '');
@@ -46,6 +47,9 @@ export const DEFAULT_CONFIG = {
 };
 
 export const SBA_METADATA_URL = 'https://data.sba.gov/api/1/metastore/schemas/dataset/items/SBA-OHA-2016-08-001?show-reference-ids=false';
+export const GDELT_GKG_BASE_URL = 'https://storage.googleapis.com/data.gdeltproject.org/gdeltv2/';
+const GDELT_MAX_DAYS = 14;
+const GDELT_CONCURRENCY = 12;
 
 function normalizeConfig(raw) {
   const input = raw && typeof raw === 'object' ? raw : {};
@@ -1298,22 +1302,52 @@ export function buildJobPostCandidates(jobs, rawConfig, now = new Date()) {
   return { scanned: Array.isArray(jobs) ? jobs.length : 0, candidates: candidates.slice(0, MAX_CANDIDATES) };
 }
 
-/** Build the public GDELT DOC 2.0 query URL for the target cities. */
-export function buildGdeltUrl(rawConfig) {
+function gdeltStamp(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
+}
+
+/** Build official GDELT 2.0 GKG bulk file URLs for the lookback window (15-minute files). */
+export function buildGdeltGkgUrls(rawConfig, now = new Date()) {
   const config = normalizeConfig(rawConfig);
-  const cities = config.cities.slice(0, 5).map((c) => `"${c.replace(/"/g, '')}"`);
-  const actions = '("names new" OR "appoints" OR "acquires" OR "merger" OR "private equity" OR "raises funding" OR "new headquarters")';
-  const query = `${actions} (${cities.join(' OR ')}) sourcelang:english`;
-  const days = Math.min(90, Math.max(1, config.new_license_days));
-  const params = new URLSearchParams({
-    query,
-    mode: 'artlist',
-    format: 'json',
-    maxrecords: '75',
-    timespan: `${days}d`,
-    sort: 'DateDesc',
-  });
-  return `https://api.gdeltproject.org/api/v2/doc/doc?${params.toString().replace(/\+/g, '%20')}`;
+  const days = Math.min(GDELT_MAX_DAYS, Math.max(1, config.new_license_days));
+  const step = 15 * 60 * 1000;
+  const end = Math.floor(now.getTime() / step) * step;
+  const start = Math.floor((now.getTime() - days * 86_400_000) / step) * step;
+  const urls = [];
+  for (let t = start; t <= end; t += step) {
+    urls.push(`${GDELT_GKG_BASE_URL}${gdeltStamp(t)}.gkg.csv.zip`);
+  }
+  return urls;
+}
+
+/** Extract the first file from a ZIP archive (stored or deflate). */
+export function extractZipFirstFile(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  const minEocd = 22;
+  let eocd = -1;
+  for (let i = buf.length - minEocd; i >= Math.max(0, buf.length - minEocd - 0xffff); i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('GDELT file is not a valid ZIP archive.');
+  if (buf.readUInt16LE(eocd + 10) < 1) throw new Error('GDELT ZIP archive has no files.');
+  const centralOffset = buf.readUInt32LE(eocd + 16);
+  if (buf.readUInt32LE(centralOffset) !== 0x02014b50) throw new Error('GDELT ZIP central directory is invalid.');
+  const method = buf.readUInt16LE(centralOffset + 10);
+  const compressedSize = buf.readUInt32LE(centralOffset + 20);
+  const localOffset = buf.readUInt32LE(centralOffset + 42);
+  if (buf.readUInt32LE(localOffset) !== 0x04034b50) throw new Error('GDELT ZIP local header is invalid.');
+  const localNameLen = buf.readUInt16LE(localOffset + 26);
+  const localExtraLen = buf.readUInt16LE(localOffset + 28);
+  const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+  const data = buf.subarray(dataStart, dataStart + compressedSize);
+  if (method === 0) return data;
+  if (method === 8) return zlib.inflateRawSync(data);
+  throw new Error(`GDELT ZIP compression method ${method} is not supported.`);
 }
 
 function decodeNewsEntities(text) {
@@ -1380,7 +1414,8 @@ export function decodeNewsArticle(article, rawConfig, now = new Date()) {
   if (!eventDate) return null;
   const ageDays = daysBetween(eventDate, now);
   if (ageDays === null || ageDays < 0 || ageDays > config.new_license_days) return null;
-  const matchedCity = config.cities.find((c) => title.toUpperCase().includes(c)) ?? null;
+  const hint = String(article.city ?? '').trim().toUpperCase();
+  const matchedCity = config.cities.find((c) => title.toUpperCase().includes(c)) ?? (config.cities.includes(hint) ? hint : null);
   const city = matchedCity ? matchedCity[0] + matchedCity.slice(1).toLowerCase() : null;
   const ext = `news:${crypto.createHash('sha256').update(String(article.url)).digest('hex').slice(0, 40)}`;
   return {
@@ -1401,6 +1436,39 @@ export function decodeNewsArticle(article, rawConfig, now = new Date()) {
       `News headline: "${title.slice(0, 500)}" (${String(article.domain ?? 'news source')}, ${eventDate}). ` +
       `Detected topic: ${pattern.kind.replace(/_/g, ' ')}.`,
   };
+}
+
+/** Keep GKG article rows that have a title, URL and one of the target cities in the text locations or title. */
+export function parseGkgArticles(text, rawConfig) {
+  const config = normalizeConfig(rawConfig);
+  const cities = config.cities.map((c) => c.toUpperCase()).filter(Boolean);
+  if (cities.length === 0) return { scanned: 0, articles: [] };
+  const articles = [];
+  for (const line of String(text ?? '').split('\n')) {
+    if (!line.trim()) continue;
+    const cols = line.split('\t');
+    if (cols.length < 27) continue;
+    const date = String(cols[1] ?? '');
+    if (!/^\d{14}$/.test(date)) continue;
+    const url = String(cols[4] ?? '').trim().split(';')[0].trim();
+    if (!/^https?:\/\//i.test(url)) continue;
+    const titleMatch = /<PAGE_TITLE>([\s\S]*?)<\/PAGE_TITLE>/i.exec(String(cols[26] ?? ''));
+    if (!titleMatch) continue;
+    const title = decodeNewsEntities(titleMatch[1].replace(/<!\[CDATA\[|\]\]>/g, ''));
+    if (!title) continue;
+    const upperTitle = title.toUpperCase();
+    const locations = String(cols[9] ?? '').toUpperCase();
+    const city = cities.find((c) => locations.includes(c) || upperTitle.includes(c));
+    if (!city) continue;
+    articles.push({
+      url,
+      title,
+      seendate: `${date.slice(0, 8)}T${date.slice(8, 14)}Z`,
+      domain: String(cols[3] ?? '').trim() || undefined,
+      city,
+    });
+  }
+  return { scanned: articles.length, articles };
 }
 
 export function buildNewsCandidates(articles, rawConfig, now = new Date()) {
@@ -1507,6 +1575,43 @@ export function buildCandidates(rows, rawConfig, now = new Date(), sourceKey = '
   return { scanned, candidates };
 }
 
+async function mapWithConcurrency(items, limit, fn) {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const i = next;
+      next += 1;
+      if (i >= items.length) return;
+      await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchGdeltGkgFile(url, fetchImpl) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const res = await fetchImpl(url, {
+        headers: { accept: 'application/zip,*/*', 'user-agent': 'AqtivelyCRM-SignalWorker/1.0' },
+        signal: AbortSignal.timeout(60000),
+      });
+      if (res.status === 404) return null;
+      if (res.ok) return Buffer.from(await res.arrayBuffer());
+      lastErr = new Error(`GDELT news file download failed with HTTP ${res.status}`);
+      if (res.status !== 429 && res.status < 500) throw lastErr;
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt < 2) await sleep(1500 * (attempt + 1));
+  }
+  throw lastErr ?? new Error('GDELT news file download failed.');
+}
+
 /** Download the public file(s), decode rows, and return the completion payload. */
 export async function runJob(job, fetchImpl = fetch, now = new Date()) {
   if (job.source_key === 'sba_7a_504_loans') {
@@ -1565,18 +1670,31 @@ export async function runJob(job, fetchImpl = fetch, now = new Date()) {
   if (job.source_key === 'gdelt_business_news') {
     const config = normalizeConfig(job.config);
     if (config.cities.length === 0) throw new Error('Add at least one city for news.');
-    const url = buildGdeltUrl(config);
-    const res = await fetchImpl(url, {
-      headers: { accept: 'application/json', 'user-agent': 'AqtivelyCRM-SignalWorker/1.0' },
-      signal: AbortSignal.timeout(60000),
+    const urls = buildGdeltGkgUrls(config, now);
+    const articlesByUrl = new Map();
+    let filesOk = 0;
+    let failed = 0;
+    let lastError = null;
+    await mapWithConcurrency(urls, GDELT_CONCURRENCY, async (url) => {
+      try {
+        const buf = await fetchGdeltGkgFile(url, fetchImpl);
+        if (!buf) return;
+        filesOk += 1;
+        const parsed = parseGkgArticles(extractZipFirstFile(buf).toString('utf8'), config);
+        for (const article of parsed.articles) {
+          if (!articlesByUrl.has(article.url)) articlesByUrl.set(article.url, article);
+        }
+      } catch (err) {
+        failed += 1;
+        lastError = err;
+      }
     });
-    if (!res.ok) {
-      if (res.status === 429) throw new Error('GDELT rate limit: HTTP 429. Try again later.');
-      throw new Error(`GDELT news download failed with HTTP ${res.status}`);
+    if (filesOk === 0) throw lastError ?? new Error('GDELT news files were not found.');
+    const maxFailures = Math.max(3, Math.ceil(urls.length * 0.005));
+    if (failed > maxFailures) {
+      throw new Error(`GDELT news download failed for ${failed} files: ${lastError?.message || 'unknown error'}`);
     }
-    const payload = await res.json();
-    const articles = Array.isArray(payload?.articles) ? payload.articles : [];
-    const built = buildNewsCandidates(articles, config, now);
+    const built = buildNewsCandidates(Array.from(articlesByUrl.values()), config, now);
     return { status: 'done', rows_scanned: built.scanned, candidates: built.candidates };
   }
   let rows = [];

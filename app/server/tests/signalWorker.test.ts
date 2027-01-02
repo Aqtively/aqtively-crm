@@ -1,3 +1,4 @@
+import { deflateRawSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 interface WorkerModule {
@@ -11,7 +12,9 @@ interface WorkerModule {
   parseJobBoardSpec: (spec: string) => { provider: string; token: string; label: string; url: string } | null;
   decodeAtsBoard: (board: Record<string, any>, payload: unknown) => Record<string, any>[];
   buildJobPostCandidates: (jobs: Record<string, any>[], config: Record<string, unknown>, now?: Date) => { scanned: number; candidates: Record<string, any>[] };
-  buildGdeltUrl: (config: Record<string, unknown>) => string;
+  buildGdeltGkgUrls: (config: Record<string, unknown>, now?: Date) => string[];
+  extractZipFirstFile: (buffer: Buffer | Uint8Array) => Buffer;
+  parseGkgArticles: (text: string, config: Record<string, unknown>) => { scanned: number; articles: Record<string, any>[] };
   decodeNewsArticle: (article: Record<string, any>, config: Record<string, unknown>, now?: Date) => Record<string, any> | null;
   buildNewsCandidates: (articles: Record<string, any>[], config: Record<string, unknown>, now?: Date) => { scanned: number; candidates: Record<string, any>[] };
   runJob: (
@@ -573,16 +576,74 @@ describe('public job board candidate detection', () => {
   });
 });
 
+function makeZip(name: string, text: string): Buffer {
+  const nameBuf = Buffer.from(name);
+  const data = Buffer.from(text);
+  const compressed = deflateRawSync(data);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(compressed.length, 18);
+  local.writeUInt32LE(data.length, 22);
+  local.writeUInt16LE(nameBuf.length, 26);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(8, 10);
+  central.writeUInt32LE(compressed.length, 20);
+  central.writeUInt32LE(data.length, 24);
+  central.writeUInt16LE(nameBuf.length, 28);
+  const centralOffset = local.length + nameBuf.length + compressed.length;
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(central.length + nameBuf.length, 12);
+  eocd.writeUInt32LE(centralOffset, 16);
+  return Buffer.concat([local, nameBuf, compressed, central, nameBuf, eocd]);
+}
+
+function gkgRow(over: { date?: string; domain?: string; url?: string; locations?: string; title?: string } = {}): string {
+  const cols = Array(27).fill('');
+  cols[1] = over.date ?? '20261230120000';
+  cols[3] = over.domain ?? 'news.test';
+  cols[4] = over.url ?? 'https://news.test/acme-ceo';
+  cols[9] = over.locations ?? '1#Tampa, Florida, United States#US#USFL#27.95#-82.46#TAMPA';
+  cols[26] = `<PAGE_TITLE>${over.title ?? 'Acme Builders names Jane Doe as CEO'}</PAGE_TITLE>`;
+  return cols.join('\t');
+}
+
 describe('GDELT business news candidate detection', () => {
   const config = { cities: ['TAMPA'], zips: [], new_license_days: 14, include_long_tenure: false };
 
-  it('builds a GDELT DOC 2.0 query for the target city and day window', () => {
-    const url = worker.buildGdeltUrl(config);
-    expect(url.startsWith('https://api.gdeltproject.org/api/v2/doc/doc?')).toBe(true);
-    expect(url).toContain('mode=artlist');
-    expect(url).toContain('format=json');
-    expect(url).toContain('timespan=14d');
-    expect(url).toContain('TAMPA');
+  it('builds official GDELT 2.0 GKG bulk file URLs for the target day window', () => {
+    const urls = worker.buildGdeltGkgUrls(config, NOW);
+    expect(urls).toHaveLength(14 * 96 + 1);
+    expect(urls[0]).toBe('https://storage.googleapis.com/data.gdeltproject.org/gdeltv2/20261218120000.gkg.csv.zip');
+    expect(urls[urls.length - 1]).toBe('https://storage.googleapis.com/data.gdeltproject.org/gdeltv2/20270101120000.gkg.csv.zip');
+    expect(urls.some((u) => u.includes('api.gdeltproject.org'))).toBe(false);
+    expect(worker.buildGdeltGkgUrls({ ...config, new_license_days: 30 }, NOW)).toHaveLength(14 * 96 + 1);
+  });
+
+  it('reads the title and extracted locations from GKG rows and filters by city', () => {
+    const tsv = [
+      gkgRow({ title: 'Acme Builders &amp; Co names Jane Doe as CEO' }),
+      gkgRow({ url: 'https://news.test/other', title: 'Other Co acquires Another Co', locations: '1#Orlando, Florida, United States#US#USFL#28.54#-81.38#ORLANDO' }),
+      gkgRow({ url: 'https://news.test/no-title', title: '' }),
+    ].join('\n');
+    const parsed = worker.parseGkgArticles(tsv, config);
+    expect(parsed.scanned).toBe(1);
+    expect(parsed.articles[0]).toMatchObject({
+      url: 'https://news.test/acme-ceo',
+      title: 'Acme Builders & Co names Jane Doe as CEO',
+      seendate: '20261230T120000Z',
+      domain: 'news.test',
+      city: 'TAMPA',
+    });
+    const zip = makeZip('20261230120000.gkg.csv', tsv);
+    expect(worker.extractZipFirstFile(zip).toString('utf8')).toBe(tsv);
   });
 
   it('decodes executive, acquisition and funding headlines with product scores', () => {
@@ -704,17 +765,23 @@ describe('signal worker runJob', () => {
     expect(result.candidates[0]).toMatchObject({ type: 'job_post', business_name: 'Acme Builders', job_title: 'General Manager', scores: { key_person: 75, buy_sell: 35 } });
   });
 
-  it('downloads GDELT news and returns news candidates', async () => {
-    const payload = { articles: [{ url: 'https://news.test/acme-ceo', title: 'Acme Builders names Jane Doe as CEO', seendate: '20261230T120000Z', domain: 'news.test' }] };
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  it('downloads GDELT GKG archive files and returns news candidates', async () => {
+    const zip = makeZip('20270101120000.gkg.csv', gkgRow({ date: '20270101120000' }));
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (String(url).endsWith('/20270101120000.gkg.csv.zip')) {
+        return new Response(new Uint8Array(zip), { status: 200, headers: { 'Content-Type': 'application/zip' } });
+      }
+      return new Response('missing', { status: 404 });
+    });
     const result = await worker.runJob(
-      { run_id: 'r5', source_key: 'gdelt_business_news', dataset_url: 'https://api.gdeltproject.org/api/v2/doc/doc', config: { cities: ['TAMPA'], new_license_days: 14, include_long_tenure: false } },
+      { run_id: 'r5', source_key: 'gdelt_business_news', dataset_url: 'https://data.gdeltproject.org/gdeltv2/lastupdate.txt', config: { cities: ['TAMPA'], new_license_days: 1, include_long_tenure: false } },
       fetchMock as unknown as typeof fetch,
       NOW,
     );
     expect(result.status).toBe('done');
     expect(result.rows_scanned).toBe(1);
-    expect(result.candidates[0]).toMatchObject({ type: 'news_event', business_name: 'Acme Builders', news_kind: 'new_executive' });
+    expect(result.candidates[0]).toMatchObject({ type: 'news_event', business_name: 'Acme Builders', city: 'Tampa', news_kind: 'new_executive' });
+    expect(fetchMock.mock.calls.every(([url]) => String(url).startsWith('https://storage.googleapis.com/data.gdeltproject.org/gdeltv2/'))).toBe(true);
   });
 
   it('throws when the download fails', async () => {

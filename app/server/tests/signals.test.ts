@@ -1075,6 +1075,12 @@ describe('Signals & Outbound (Phase 0) API', () => {
     });
     expect(newsNoCity.statusCode).toBe(422);
     expect(newsNoCity.json().error).toBe('signal_filter_required');
+    const newsTooLong = await app.inject({
+      method: 'PATCH', url: '/api/signals/sources/gdelt_business_news', headers: { cookie: ownerCookie },
+      payload: { config: { cities: ['TAMPA'], new_license_days: 30 } },
+    });
+    expect(newsTooLong.statusCode).toBe(422);
+    expect(newsTooLong.json().error).toBe('validation_error');
     const newsOn = await app.inject({
       method: 'PATCH', url: '/api/signals/sources/gdelt_business_news', headers: { cookie: ownerCookie },
       payload: { enabled: true, config: { cities: ['TAMPA'] } },

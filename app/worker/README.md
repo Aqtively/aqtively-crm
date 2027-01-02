@@ -115,10 +115,11 @@ node worker/signal_worker.mjs
   `greenhouse:stripe`, `ashby:openai|OpenAI` or `lever:company`. Only official ATS hosts are
   allowed. It keeps new executive job posts in the last 30 days and scores key person 75,
   buy-sell 35. City and ZIP filters are optional.
-- **GDELT business news** (`gdelt_business_news`) reads the free public GDELT DOC 2.0 API. Add
-  at least one city. It keeps headlines in the last 14 days about new executives, acquisitions,
-  funding and expansion. No key is needed. Respect the one-request-every-5-seconds limit; the
-  worker makes one request per run and reports HTTP 429 as a clear error.
+- **GDELT business news** (`gdelt_business_news`) reads the official GDELT 2.0 GKG archive files
+  from `https://storage.googleapis.com/data.gdeltproject.org/gdeltv2/` (no key, no API rate
+  limit). Add at least one city. It scans the 15-minute files for up to the last 14 days and
+  keeps headlines about new executives, acquisitions, funding and expansion in your cities.
+  GDELT locations in each GKG row and the headline are used for the city filter.
 - Email replies stop active signal sequences. Use `IMAP_ACCOUNTS` on the email worker for
   automatic detection, or send `POST /api/email/events` with the email token and
   `{ "email": "buyer@example.com", "type": "reply", "detail": "..." }`. A reply cancels
