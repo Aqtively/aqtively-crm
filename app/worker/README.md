@@ -238,11 +238,16 @@ AI Coach read-aloud and the live voice call use the same voice source.
 
 Windows commands for the Kokoro worker (use Python 3.10 to 3.12):
 
+1. Install **espeak-ng** for Windows from the releases page
+   (`https://github.com/espeak-ng/espeak-ng/releases`, the `.msi` file). Kokoro
+   needs it for Spanish and as an English fallback.
+2. Open Command Prompt and run:
+
 ```bat
 cd app\worker
 py -3.12 -m venv .venv
 .venv\Scripts\activate
-pip install kokoro soundfile numpy
+pip install "kokoro>=0.9.4" "torch<2.16" soundfile numpy
 set CRM_URL=https://crm.aqtively.com
 set CRM_WORKER_TOKEN=<same value as MEDIA_WORKER_TOKEN in Render>
 set VOICE_ENGINE=kokoro
@@ -250,6 +255,7 @@ set WORKER_POLL_SECONDS=1
 python voice_worker.py
 ```
 
+The first speech downloads the Kokoro model, so the first line can take longer.
 Keep this window open while you use AI Coach. After it starts, reload the AI Coach
 page. The Voice source menu then shows **Open-source voice (this computer)**.
 
