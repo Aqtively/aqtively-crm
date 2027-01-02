@@ -1848,6 +1848,67 @@ export interface PushSettings {
   subscriptions: number;
 }
 
+// ---------- AI Coach control center (admin) ----------
+export type CoachConfigKind = 'prompt' | 'scenario' | 'script' | 'rubric' | 'compliance_rule' | 'setting';
+
+export interface CoachConfigItemSummary {
+  kind: CoachConfigKind;
+  item_key: string;
+  title: string;
+  is_active: boolean;
+  published_version: number;
+  has_draft: boolean;
+  draft_version: number | null;
+  updated_at: string;
+  updated_by_name: string | null;
+  published_at: string | null;
+}
+
+export interface CoachConfigVersion {
+  version: number;
+  title: string;
+  body: string;
+  meta: Record<string, unknown>;
+  status: 'draft' | 'published' | 'archived';
+  note: string | null;
+  created_at: string;
+  created_by_name: string | null;
+  published_at: string | null;
+}
+
+export interface CoachConfigDetail {
+  kind: CoachConfigKind;
+  item_key: string;
+  published: { title: string; body: string; meta: Record<string, unknown>; version: number; is_active: boolean } | null;
+  draft: CoachConfigVersion | null;
+  versions: CoachConfigVersion[];
+}
+
+export interface CoachConfigTestResult {
+  kind: CoachConfigKind;
+  item_key: string;
+  result: Record<string, unknown>;
+  model: string | null;
+  note: string;
+}
+
+export interface CoachScriptItem {
+  key: string;
+  title: string;
+  body: string;
+  category: string;
+  product: string | null;
+  language: string;
+  updated_at: string;
+}
+
+export interface PublishedScenario {
+  key: string;
+  label: string;
+  category: string;
+  product: string | null;
+}
+
 export const api = {
   me: () => request<{ user: SessionUser; csrf_token: string }>('/api/auth/me'),
   login: (email: string, password: string) =>
@@ -2315,6 +2376,28 @@ export const api = {
     }),
   deleteCoachTask: (id: string) => request<{ ok: boolean }>(`/api/coach/tasks/${id}`, { method: 'DELETE' }),
   coachScorecards: () => request<CoachScorecards>('/api/coach/scorecards'),
+  coachPublishedScenarios: () => request<{ scenarios: PublishedScenario[] }>('/api/coach/scenarios/published'),
+  coachScripts: () => request<{ scripts: CoachScriptItem[] }>('/api/coach/scripts'),
+  coachConfigItems: () => request<{ items: CoachConfigItemSummary[] }>('/api/coach/control/items'),
+  coachConfigItem: (kind: string, key: string) => request<CoachConfigDetail>(`/api/coach/control/items/${kind}/${key}`),
+  saveCoachConfigDraft: (kind: string, key: string, payload: { title?: string | null; body?: string | null; meta?: Record<string, unknown> | null; note?: string | null }) =>
+    request<CoachConfigDetail>(`/api/coach/control/items/${kind}/${key}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  publishCoachConfig: (kind: string, key: string) =>
+    request<CoachConfigDetail>(`/api/coach/control/items/${kind}/${key}/publish`, { method: 'POST' }),
+  rollbackCoachConfig: (kind: string, key: string, version: number) =>
+    request<CoachConfigDetail>(`/api/coach/control/items/${kind}/${key}/rollback`, { method: 'POST', body: JSON.stringify({ version }) }),
+  duplicateCoachConfig: (kind: string, key: string, new_key: string, title?: string | null) =>
+    request<CoachConfigDetail>(`/api/coach/control/items/${kind}/${key}/duplicate`, { method: 'POST', body: JSON.stringify({ new_key, title: title ?? null }) }),
+  archiveCoachConfig: (kind: string, key: string, archived: boolean) =>
+    request<CoachConfigDetail>(`/api/coach/control/items/${kind}/${key}/archive`, { method: 'POST', body: JSON.stringify({ archived }) }),
+  discardCoachConfigDraft: (kind: string, key: string) =>
+    request<CoachConfigDetail | { deleted: true }>(`/api/coach/control/items/${kind}/${key}/draft`, { method: 'DELETE' }),
+  deleteCoachConfigItem: (kind: string, key: string) =>
+    request<{ ok: boolean }>(`/api/coach/control/items/${kind}/${key}`, { method: 'DELETE' }),
+  testCoachConfig: (payload: {
+    kind: CoachConfigKind; item_key: string; title?: string | null; body?: string | null;
+    meta?: Record<string, unknown> | null; sample?: string | null; model?: string | null;
+  }) => request<CoachConfigTestResult>('/api/coach/control/test', { method: 'POST', body: JSON.stringify(payload) }),
   coachGate: () => request<CoachGateStatus>('/api/coach/gate'),
   saveCoachGate: (payload: { enabled: boolean; products: string[]; skills: string[] }) =>
     request<{ settings: CoachGateSettings }>('/api/coach/gate', {

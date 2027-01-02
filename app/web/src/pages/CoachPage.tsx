@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEv
 import {
   api,
   type AiStatus,
+  type PublishedScenario,
   type Business,
   type BusinessCoachBrief,
   type CallLeadItem,
@@ -40,6 +41,7 @@ import {
 import { ModelSelect } from '../ModelSelect';
 import { Icon } from '../components/Icon';
 import { Hint } from '../components/Hint';
+import { ControlCenterPanel, ScriptsPanel } from '../components/CoachControl';
 
 const EMPTY_STATUS: AiStatus = { configured: false, model: null, models: [], free_count: 0, providers: [] };
 
@@ -73,10 +75,10 @@ const SCENARIOS = [
   'annuity_vs_cd',
   'declined_before',
 ] as const;
-type Scenario = (typeof SCENARIOS)[number];
+type Scenario = string;
 
 type ScenarioCategory = 'sales' | 'objections' | 'service';
-const SCENARIO_CATEGORY: Record<Scenario, ScenarioCategory> = {
+const SCENARIO_CATEGORY: Record<string, ScenarioCategory> = {
   final_expense: 'sales',
   term_life: 'sales',
   mortgage_protection: 'sales',
@@ -106,6 +108,36 @@ const SCENARIO_CATEGORY: Record<Scenario, ScenarioCategory> = {
   annuity_vs_cd: 'sales',
   declined_before: 'sales',
 };
+
+type ScenarioChoice = { key: string; label: string; category: string };
+
+function defaultScenarioChoices(): ScenarioChoice[] {
+  return SCENARIOS.map((s) => ({ key: s, label: '', category: SCENARIO_CATEGORY[s] ?? 'sales' }));
+}
+
+function scenarioLabel(s: ScenarioChoice, t: (key: string) => string): string {
+  return s.label || (s.key in SCENARIO_CATEGORY ? t(`coach.scenario.${s.key}`) : s.key);
+}
+
+/** Published scenarios from the control center, or null while loading / when unavailable. */
+function usePublishedScenarios(): PublishedScenario[] | null {
+  const [list, setList] = useState<PublishedScenario[] | null>(null);
+  useEffect(() => {
+    let alive = true;
+    api
+      .coachPublishedScenarios()
+      .then((r) => {
+        if (alive) setList(r.scenarios);
+      })
+      .catch(() => {
+        if (alive) setList(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  return list;
+}
 
 const SKILL_KEYS = ['opening', 'discovery', 'accuracy', 'objections', 'compliance', 'next_step'] as const;
 
@@ -1360,6 +1392,7 @@ function KnowledgePanel() {
 
 function TasksPanel({ onPractice }: { onPractice: (scenario: string) => void }) {
   const { t } = useI18n();
+  const publishedScenarios = usePublishedScenarios();
   const [tasks, setTasks] = useState<CoachTask[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -1468,6 +1501,7 @@ function TasksPanel({ onPractice }: { onPractice: (scenario: string) => void }) 
 
 function TeamPanel() {
   const { t } = useI18n();
+  const publishedScenarios = usePublishedScenarios();
   const [team, setTeam] = useState<CoachTeamMember[] | null>(null);
   const [cards, setCards] = useState<CoachScorecards | null>(null);
   const [tasks, setTasks] = useState<CoachTask[]>([]);
@@ -1787,8 +1821,8 @@ function TeamPanel() {
             <label htmlFor="task-scenario">{t('tasks.scenario')}</label>
             <select id="task-scenario" value={tScenario} onChange={(e) => setTScenario(e.target.value)}>
               <option value="">{t('tasks.none')}</option>
-              {SCENARIOS.map((s) => (
-                <option key={s} value={s}>{t(`coach.scenario.${s}`)}</option>
+              {(publishedScenarios ?? defaultScenarioChoices()).map((s) => (
+                <option key={s.key} value={s.key}>{scenarioLabel(s, t)}</option>
               ))}
             </select>
           </div>
@@ -2218,7 +2252,7 @@ function BusinessCoachPanel({
   );
 }
 
-const COACH_TABS = ['roleplay', 'score', 'case', 'business', 'progress', 'tasks', 'study', 'knowledge', 'team'] as const;
+const COACH_TABS = ['roleplay', 'score', 'case', 'business', 'progress', 'tasks', 'scripts', 'study', 'knowledge', 'team', 'control'] as const;
 type CoachTab = (typeof COACH_TABS)[number];
 
 export function CoachPage({
@@ -2237,6 +2271,7 @@ export function CoachPage({
   const { t, lang } = useI18n();
   const isAdmin = role === 'owner' || role === 'admin';
   const langCode: 'en' | 'es' = lang === 'es' ? 'es' : 'en';
+  const publishedScenarios = usePublishedScenarios();
   const [practiceName, setPracticeName] = useState<string | null>(null);
   const [status, setStatus] = useState<AiStatus | null>(null);
   const [tab, setTab] = useState<CoachTab>(() =>
@@ -2251,7 +2286,7 @@ export function CoachPage({
   // Deep link: #/coach?tab=team opens that tab (the team tab needs an admin role).
   useEffect(() => {
     if (!initialTab || !(COACH_TABS as readonly string[]).includes(initialTab)) return;
-    if (initialTab === 'team' && !isAdmin) return;
+    if ((initialTab === 'team' || initialTab === 'control') && !isAdmin) return;
     setTab(initialTab as CoachTab);
   }, [initialTab, isAdmin]);
 
@@ -3131,7 +3166,8 @@ export function CoachPage({
               ['business', 'coach.tab.business'],
               ['progress', 'coach.tab.progress'],
               ['tasks', 'coach.tab.tasks'],
-              ...(isAdmin ? ([['team', 'coach.tab.team']] as const) : []),
+              ['scripts', 'coach.tab.scripts'],
+              ...(isAdmin ? ([['team', 'coach.tab.team'], ['control', 'coach.tab.control']] as const) : []),
               ['study', 'coach.tab.study'],
               ['knowledge', 'coach.tab.knowledge'],
             ] as const
@@ -3167,8 +3203,8 @@ export function CoachPage({
                       reset();
                     }}
                   >
-                    {SCENARIOS.map((s) => (
-                      <option key={s} value={s}>{t(`coach.scenario.${s}`)}</option>
+                    {(publishedScenarios ?? defaultScenarioChoices()).map((s) => (
+                      <option key={s.key} value={s.key}>{scenarioLabel(s, t)}</option>
                     ))}
                     <option value="custom">{t('coach.scenario.custom')}</option>
                   </select>
@@ -3436,18 +3472,18 @@ export function CoachPage({
                     ))}
                   </div>
                   <div className="coach-scenarios">
-                    {SCENARIOS.filter((s) => category === 'all' || SCENARIO_CATEGORY[s] === category).map((s) => (
+                    {(publishedScenarios ?? defaultScenarioChoices()).filter((s) => category === 'all' || s.category === category).map((s) => (
                       <button
-                        key={s}
+                        key={s.key}
                         type="button"
-                        className={`coach-scenario${scenario === s ? ' on' : ''}`}
+                        className={`coach-scenario${scenario === s.key ? ' on' : ''}`}
                         onClick={() => {
-                          setScenario(s);
+                          setScenario(s.key);
                           reset();
                         }}
                       >
-                        <b>{t(`coach.scenario.${s}`)}</b>
-                        <small>{t(`coach.category.${SCENARIO_CATEGORY[s]}`)}</small>
+                        <b>{scenarioLabel(s, t)}</b>
+                        <small>{t(`coach.category.${s.category}`)}</small>
                       </button>
                     ))}
                     <button
@@ -3612,8 +3648,8 @@ export function CoachPage({
                   <label htmlFor="score-scenario">{t('coach.scenario')}</label>
                   <select id="score-scenario" value={scoreScenario} onChange={(e) => setScoreScenario(e.target.value as Scenario | '')}>
                     <option value="">—</option>
-                    {SCENARIOS.map((s) => (
-                      <option key={s} value={s}>{t(`coach.scenario.${s}`)}</option>
+                    {(publishedScenarios ?? defaultScenarioChoices()).map((s) => (
+                      <option key={s.key} value={s.key}>{scenarioLabel(s, t)}</option>
                     ))}
                   </select>
                 </div>
@@ -3665,6 +3701,8 @@ export function CoachPage({
         {tab === 'team' && isAdmin && <TeamPanel />}
         {tab === 'study' && <StudyPanel modelChoice={modelChoice} />}
         {tab === 'knowledge' && <KnowledgePanel />}
+        {tab === 'scripts' && <ScriptsPanel />}
+        {tab === 'control' && isAdmin && <ControlCenterPanel />}
       </div>
     </div>
   );

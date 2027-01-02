@@ -151,7 +151,10 @@ export const COACH_SCENARIOS = [
   'disability_income', 'business_owner_protection', 'single_parent', 'aging_parent_policy',
   'annuity_vs_cd', 'declined_before',
 ] as const;
-export type CoachScenario = (typeof COACH_SCENARIOS)[number];
+// Scenario keys are editable in the control center; the built-in list is the default set.
+export type CoachScenario = string;
+
+const coachSlugText = (max: number) => z.string().trim().max(max).regex(/^[a-z0-9][a-z0-9_]*$/).optional().nullable();
 
 export const COACH_DIFFICULTIES = ['easy', 'normal', 'hard'] as const;
 export type CoachDifficulty = (typeof COACH_DIFFICULTIES)[number];
@@ -171,7 +174,7 @@ export const aiAssistantSchema = z.object({
 export type AiAssistantInput = z.infer<typeof aiAssistantSchema>;
 
 export const aiCoachSchema = z.object({
-  scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  scenario: coachSlugText(80),
   custom_scenario: z.string().trim().min(5).max(500).optional().nullable(),
   difficulty: z.enum(COACH_DIFFICULTIES).optional().nullable(),
   message: z.string().trim().min(1).max(1500),
@@ -181,7 +184,7 @@ export const aiCoachSchema = z.object({
 export type AiCoachInput = z.infer<typeof aiCoachSchema>;
 
 export const aiScoreSchema = z.object({
-  scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  scenario: coachSlugText(80),
   custom_scenario: z.string().trim().min(5).max(500).optional().nullable(),
   difficulty: z.enum(COACH_DIFFICULTIES).optional().nullable(),
   source: z.enum(['roleplay', 'transcript']).optional(),
@@ -226,7 +229,7 @@ export type CoachScenarioSaveInput = z.infer<typeof coachScenarioSaveSchema>;
 export const coachLineSchema = z.object({
   line: z.string().trim().min(5).max(1500),
   context: optionalText(1000),
-  scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  scenario: coachSlugText(80),
   custom_scenario: z.string().trim().min(5).max(500).optional().nullable(),
   language: coachLanguageSchema,
   model: aiModelChoiceSchema,
@@ -247,8 +250,8 @@ export const coachTaskCreateSchema = z.object({
   assigned_to: z.string().uuid(),
   title: z.string().trim().min(2).max(160),
   notes: optionalText(1000),
-  skill: z.enum(COACH_SKILL_KEYS).optional().nullable(),
-  scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  skill: coachSlugText(60),
+  scenario: coachSlugText(80),
   due_at: z.string().datetime().optional().nullable(),
 });
 export type CoachTaskCreateInput = z.infer<typeof coachTaskCreateSchema>;
@@ -257,8 +260,8 @@ export const coachTaskUpdateSchema = z.object({
   status: z.enum(['open', 'done', 'dismissed']).optional(),
   title: z.string().trim().min(2).max(160).optional(),
   notes: optionalText(1000),
-  skill: z.enum(COACH_SKILL_KEYS).optional().nullable(),
-  scenario: z.enum(COACH_SCENARIOS).optional().nullable(),
+  skill: coachSlugText(60),
+  scenario: coachSlugText(80),
   due_at: z.string().datetime().optional().nullable(),
 });
 export type CoachTaskUpdateInput = z.infer<typeof coachTaskUpdateSchema>;
@@ -266,8 +269,39 @@ export type CoachTaskUpdateInput = z.infer<typeof coachTaskUpdateSchema>;
 export const coachGateSchema = z.object({
   enabled: z.boolean(),
   products: z.array(z.enum(PRODUCTS)).max(PRODUCTS.length),
-  skills: z.array(z.enum(COACH_SKILL_KEYS)).max(COACH_SKILL_KEYS.length),
+  skills: z.array(z.string().trim().regex(/^[a-z0-9][a-z0-9_]{1,59}$/)).max(12),
 });
+
+// ---------- AI Coach control center: editable configuration ----------
+export const coachConfigKindSchema = z.enum(['prompt', 'scenario', 'script', 'rubric', 'compliance_rule', 'setting']);
+
+export const coachConfigDraftSchema = z.object({
+  title: optionalText(160),
+  body: optionalText(20000),
+  meta: z.record(z.string(), z.unknown()).optional().nullable(),
+  note: optionalText(300),
+});
+export type CoachConfigDraftInput = z.infer<typeof coachConfigDraftSchema>;
+
+export const coachConfigDuplicateSchema = z.object({
+  new_key: z.string().trim().regex(/^[a-z0-9][a-z0-9_]{1,79}$/),
+  title: optionalText(160),
+});
+
+export const coachConfigRollbackSchema = z.object({ version: z.number().int().min(1) });
+
+export const coachConfigArchiveSchema = z.object({ archived: z.boolean() });
+
+export const coachConfigTestSchema = z.object({
+  kind: coachConfigKindSchema,
+  item_key: z.string().trim().regex(/^[a-z0-9][a-z0-9_]{1,79}$/),
+  title: optionalText(160),
+  body: optionalText(20000),
+  meta: z.record(z.string(), z.unknown()).optional().nullable(),
+  sample: optionalText(3000),
+  model: aiModelChoiceSchema,
+});
+export type CoachConfigTestInput = z.infer<typeof coachConfigTestSchema>;
 export type CoachGateInputSchema = z.infer<typeof coachGateSchema>;
 
 // ---------- Phase 4: knowledge base and live call copilot ----------

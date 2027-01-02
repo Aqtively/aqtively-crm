@@ -75,6 +75,14 @@ import {
 } from './ai.js';
 import { addDocument, deleteDocument, listDocuments } from './knowledge.js';
 import {
+  archiveConfigItem, deleteDraftConfigItem, discardConfigDraft, duplicateConfigItem, getConfigItem, listConfigItems,
+  listPublishedScenarios, listPublishedScripts, loadCoachConfig, publishConfigDraft, rollbackConfig, saveConfigDraft,
+} from './coachConfig.js';
+import { testCoachConfig } from './coachConfigTest.js';
+import {
+  coachConfigArchiveSchema, coachConfigDraftSchema, coachConfigDuplicateSchema, coachConfigRollbackSchema, coachConfigTestSchema,
+} from './schemas.js';
+import {
   claimJob, completeJob, createAvatarVideoJob, createPhotoAvatar, createProject, createSpeechJob, createVoiceClone, deleteProject,
   failJob, getJob, getJobAudio, getMediaCatalog, importVoice, listJobs, listProjects, listVoices, mediaStatus, processCloudMediaJobs,
   updateProject, workerAuthorized,
@@ -1742,7 +1750,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     const parsed = coachLineSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(422).send({ error: parsed.error.issues[0]?.message ?? 'validation_error' });
     try {
-      return await coachLineFeedback(parsed.data);
+      const cfg = await withTenant(tenantIdOf(req), (c) => loadCoachConfig(c, tenantIdOf(req)));
+      return await coachLineFeedback(parsed.data, cfg);
     } catch (e) {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
@@ -1782,6 +1791,147 @@ export async function buildApp(): Promise<FastifyInstance> {
       if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
       throw e;
     }
+  });
+
+  // ---------- AI Coach control center: editable prompts, scenarios, scripts, rubric and compliance rules ----------
+  app.get('/api/coach/control/items', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    return await withTenant(tenantIdOf(req), (c) => listConfigItems(c, tenantIdOf(req)));
+  });
+
+  app.get('/api/coach/control/items/:kind/:key', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { kind, key } = req.params as { kind: string; key: string };
+    try {
+      return await withTenant(tenantIdOf(req), (c) => getConfigItem(c, tenantIdOf(req), kind, key));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.put('/api/coach/control/items/:kind/:key', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { kind, key } = req.params as { kind: string; key: string };
+    const parsed = coachConfigDraftSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(tenantIdOf(req), (c) => saveConfigDraft(c, tenantIdOf(req), user.id, kind, key, parsed.data, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.post('/api/coach/control/items/:kind/:key/publish', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { kind, key } = req.params as { kind: string; key: string };
+    try {
+      return await withTenant(tenantIdOf(req), (c) => publishConfigDraft(c, tenantIdOf(req), user.id, kind, key, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.post('/api/coach/control/items/:kind/:key/rollback', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { kind, key } = req.params as { kind: string; key: string };
+    const parsed = coachConfigRollbackSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(tenantIdOf(req), (c) => rollbackConfig(c, tenantIdOf(req), user.id, kind, key, parsed.data.version, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.post('/api/coach/control/items/:kind/:key/duplicate', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { kind, key } = req.params as { kind: string; key: string };
+    const parsed = coachConfigDuplicateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      const detail = await withTenant(tenantIdOf(req), (c) =>
+        duplicateConfigItem(c, tenantIdOf(req), user.id, kind, key, parsed.data.new_key, parsed.data.title ?? null, req.ip),
+      );
+      return reply.code(201).send(detail);
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.post('/api/coach/control/items/:kind/:key/archive', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { kind, key } = req.params as { kind: string; key: string };
+    const parsed = coachConfigArchiveSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(tenantIdOf(req), (c) => archiveConfigItem(c, tenantIdOf(req), user.id, kind, key, parsed.data.archived, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.delete('/api/coach/control/items/:kind/:key/draft', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { kind, key } = req.params as { kind: string; key: string };
+    try {
+      return await withTenant(tenantIdOf(req), (c) => discardConfigDraft(c, tenantIdOf(req), user.id, kind, key, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.delete('/api/coach/control/items/:kind/:key', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    const { kind, key } = req.params as { kind: string; key: string };
+    try {
+      return await withTenant(tenantIdOf(req), (c) => deleteDraftConfigItem(c, tenantIdOf(req), user.id, kind, key, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  app.post('/api/coach/control/test', async (req, reply) => {
+    const user = await requireAdmin(req, reply);
+    if (!user) return;
+    if (!aiAllowed(user.id)) return reply.code(429).send({ error: 'too_many_requests' });
+    const parsed = coachConfigTestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(422).send({ error: 'validation_error', message: parsed.error.issues[0]?.message ?? 'validation_error' });
+    try {
+      return await withTenant(tenantIdOf(req), (c) => testCoachConfig(c, tenantIdOf(req), parsed.data, user.id, req.ip));
+    } catch (e) {
+      if (e instanceof DomainError) return reply.code(e.status).send({ error: e.code, message: e.message });
+      throw e;
+    }
+  });
+
+  // Published scenarios for the role-play picker and published scripts for all agents.
+  app.get('/api/coach/scenarios/published', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return await withTenant(tenantIdOf(req), (c) => listPublishedScenarios(c, tenantIdOf(req)));
+  });
+
+  app.get('/api/coach/scripts', async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    return await withTenant(tenantIdOf(req), (c) => listPublishedScripts(c, tenantIdOf(req)));
   });
 
   app.post('/api/inbox/conversations/:id/suggest', async (req, reply) => {
