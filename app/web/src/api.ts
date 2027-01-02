@@ -1426,13 +1426,14 @@ export interface SignalSourceConfig {
   max_businesses_per_run: number;
   loan_min_amount: number;
   loan_max_amount: number;
+  job_boards: string[];
 }
 
 export interface SignalSource {
   key: string;
   state: string;
   state_name: string;
-  kind: 'license' | 'sba';
+  kind: 'license' | 'sba' | 'jobs' | 'news';
   label: string;
   description: string;
   cadence: string;
@@ -1524,7 +1525,7 @@ export interface SignalSourceCatalogItem {
   key: string;
   state: string;
   state_name: string;
-  kind: 'license' | 'sba';
+  kind: 'license' | 'sba' | 'jobs' | 'news';
   label: string;
   description: string;
   cadence: string;

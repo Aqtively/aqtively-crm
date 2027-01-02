@@ -292,20 +292,34 @@ not change any server data.
 
 ## Phase 26: Signals & Outbound phase 1
 
-- **SBA 7(a) and 504 loan source:** add **United States — SBA 7(a) and 504 loans** from the
-  **Add data source** picker. It is off by default. It reads the current public quarterly FOIA
+Every new source is off by default. Add it from the **Add data source** picker, set its filter,
+then turn it on.
+
+- **SBA 7(a) and 504 loan source (`sba_7a_504_loans`):** reads the current public quarterly FOIA
   files listed in the SBA open-data metadata, streams the rows, and keeps new loan approvals in
   your cities or ZIP codes. The default window is 120 days. You can set a minimum and maximum
   loan amount. Scores: loan protection 80, buy-sell 60. Signals store the borrower, address,
-  loan amount, program, approval date, lender and NAICS code. The file has no phone or email.
-- **Reply stop:** `POST /api/email/events` with `type: "reply"` stops active outreach sequences
-  for that address and cancels queued email. A reply does not add the address to the suppression
-  list. Send this event from your mailbox reply rule or an ESP webhook.
+  loan amount, program, approval date, lender and NAICS code. No phone or email.
+- **Public job boards (`public_job_boards`):** reads public job-board JSON from Greenhouse,
+  Ashby and Lever. Add board tokens or full URLs in the source settings, for example
+  `greenhouse:stripe`, `ashby:openai|OpenAI` or a full supported board URL. It keeps new
+  executive roles (president, CEO, CFO, COO, general manager, director of operations) in the
+  last 30 days. Scores: key person 75, buy-sell 35. A city or ZIP filter is optional.
+- **GDELT business news (`gdelt_business_news`):** reads the free GDELT DOC 2.0 API (no key).
+  Add at least one city. It keeps headlines about new executives, acquisitions, funding and
+  expansion in the last 14 days. Scores depend on the topic. Public news only. Send one request
+  every 5 seconds at most; the worker makes one request per run.
+- **Reply stop and automatic detection:** `POST /api/email/events` with `type: "reply"` stops
+  active outreach sequences for that address and cancels queued email. A reply does not add the
+  address to the suppression list. The email worker (`app/worker/imapReplies.mjs`) polls unread
+  mail over IMAP when `IMAP_ACCOUNTS` is set, posts reply events, and marks handled messages as
+  read. It skips auto-replies and mail from the sender address.
 - **Mailbox rotation:** the outreach dialog starts each new sequence from the sender mailbox
   with the most room left today. Follow-up steps keep the first sender.
-- **Endpoints and code:** `GET/POST /api/signals/*` (SBA source key `sba_7a_504_loans`),
-  `POST /api/email/events` (`type: "reply"`). Worker code is `app/worker/signal_worker.mjs`
-  (`resolveSbaUrls`, `decodeSbaRow`, `runJob`); server code is `app/server/src/signals.ts` and
+- **Endpoints and code:** `GET/POST /api/signals/*` (source keys `sba_7a_504_loans`,
+  `public_job_boards`, `gdelt_business_news`), `POST /api/email/events` (`type: "reply"`).
+  Worker code is `app/worker/signal_worker.mjs`, `app/worker/imapReplies.mjs` and
+  `app/worker/email_worker.mjs`; server code is `app/server/src/signals.ts` and
   `app/server/src/email.ts`.
 
 ## Quick start (this workspace)

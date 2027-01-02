@@ -1071,6 +1071,7 @@ export const signalSourceConfigSchema = z.object({
   max_businesses_per_run: z.number().int().min(1).max(200).optional(),
   loan_min_amount: z.number().int().min(0).max(100_000_000).optional(),
   loan_max_amount: z.number().int().min(0).max(100_000_000).optional(),
+  job_boards: z.array(z.string().trim().max(300)).max(200).optional(),
 }).strict();
 
 export const signalSourceUpdateSchema = z.object({
@@ -1109,7 +1110,7 @@ export const signalWorkerClaimSchema = z.object({
 });
 
 const signalCandidateSchema = z.object({
-  type: z.enum(['license_new', 'license_long_tenure', 'sba_loan']),
+  type: z.enum(['license_new', 'license_long_tenure', 'sba_loan', 'job_post', 'news_event']),
   first_seen: z.boolean().optional(),
   external_id: z.string().trim().min(1).max(64),
   business_name: z.string().trim().min(1).max(200),
@@ -1134,6 +1135,8 @@ const signalCandidateSchema = z.object({
   loan_program: optionalText(20),
   lender_name: optionalText(200),
   naics_code: optionalText(20),
+  job_title: optionalText(200),
+  news_kind: optionalText(40),
   source_url: z.string().trim().min(1).max(500),
   evidence_text: z.string().trim().max(1000),
   event_date: optionalText(20),

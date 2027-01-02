@@ -64,8 +64,11 @@ function SourceCard({
   const [maxRecords, setMaxRecords] = useState(String(source.config.max_businesses_per_run));
   const [loanMin, setLoanMin] = useState(String(source.config.loan_min_amount ?? 0));
   const [loanMax, setLoanMax] = useState(String(source.config.loan_max_amount ?? 0));
+  const [jobBoards, setJobBoards] = useState(listText(source.config.job_boards ?? []));
   const [busy, setBusy] = useState<string | null>(null);
   const isLoan = source.kind === 'sba';
+  const isJobs = source.kind === 'jobs';
+  const isNews = source.kind === 'news';
 
   useEffect(() => {
     setCities(listText(source.config.cities));
@@ -79,6 +82,7 @@ function SourceCard({
     setMaxRecords(String(source.config.max_businesses_per_run));
     setLoanMin(String(source.config.loan_min_amount ?? 0));
     setLoanMax(String(source.config.loan_max_amount ?? 0));
+    setJobBoards(listText(source.config.job_boards ?? []));
   }, [source.updated_at]);
 
   async function save(nextEnabled?: boolean) {
@@ -97,6 +101,7 @@ function SourceCard({
         max_businesses_per_run: Number(maxRecords),
         loan_min_amount: Number(loanMin),
         loan_max_amount: Number(loanMax),
+        job_boards: parseList(jobBoards, false),
       };
       const payload: { enabled?: boolean; config: Partial<SignalSourceConfig> } = { config };
       if (nextEnabled !== undefined) payload.enabled = nextEnabled;
@@ -189,14 +194,20 @@ function SourceCard({
           <span>{t('sig.zips')}</span>
           <input value={zips} onChange={(e) => setZips(e.target.value)} placeholder={t('sig.zipsPh')} />
         </label>
-        {!isLoan && (
+        {source.kind === 'license' && (
           <label className="sig-field">
             <span>{t('sig.occupations')}</span>
             <input value={occupations} onChange={(e) => setOccupations(e.target.value)} placeholder={t('sig.occupationsPh')} />
           </label>
         )}
+        {isJobs && (
+          <label className="sig-field" style={{ gridColumn: '1 / -1' }}>
+            <span>{t('sig.jobBoards')}</span>
+            <input value={jobBoards} onChange={(e) => setJobBoards(e.target.value)} placeholder={t('sig.jobBoardsPh')} />
+          </label>
+        )}
         <label className="sig-field">
-          <span>{isLoan ? t('sig.loanDays') : t('sig.newLicenseDays')}</span>
+          <span>{isLoan ? t('sig.loanDays') : isJobs ? t('sig.jobDays') : isNews ? t('sig.newsDays') : t('sig.newLicenseDays')}</span>
           <input type="number" min={1} max={365} value={newDays} onChange={(e) => setNewDays(e.target.value)} />
         </label>
         {isLoan ? (
@@ -210,21 +221,21 @@ function SourceCard({
               <input type="number" min={0} max={100000000} value={loanMax} onChange={(e) => setLoanMax(e.target.value)} />
             </label>
           </>
-        ) : (
+        ) : source.kind === 'license' ? (
           <label className="sig-field">
             <span>{t('sig.minYears')}</span>
             <input type="number" min={1} max={80} value={minYears} onChange={(e) => setMinYears(e.target.value)} />
           </label>
-        )}
+        ) : null}
         <label className="sig-field">
           <span>{t('sig.maxBusinesses')}</span>
           <input type="number" min={1} max={200} value={maxRecords} onChange={(e) => setMaxRecords(e.target.value)} />
         </label>
         <label className="sig-check">
           <input type="checkbox" checked={includeNew} onChange={(e) => setIncludeNew(e.target.checked)} />
-          <span>{isLoan ? t('sig.newLoans') : t('sig.newLicense')}</span>
+          <span>{isLoan ? t('sig.newLoans') : isJobs ? t('sig.newJobs') : isNews ? t('sig.newNews') : t('sig.newLicense')}</span>
         </label>
-        {!isLoan && (
+        {source.kind === 'license' && (
           <label className="sig-check">
             <input type="checkbox" checked={includeLong} onChange={(e) => setIncludeLong(e.target.checked)} />
             <span>{t('sig.longTenure')}</span>

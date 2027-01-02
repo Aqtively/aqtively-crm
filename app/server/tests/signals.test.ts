@@ -115,17 +115,21 @@ describe('Signals & Outbound (Phase 0) API', () => {
     expect(res.statusCode, JSON.stringify(res.json())).toBe(200);
     const body = res.json();
     expect(body.sources).toEqual([]);
-    expect(body.catalog).toHaveLength(8);
+    expect(body.catalog).toHaveLength(10);
     expect(body.catalog.map((c: { key: string }) => c.key).sort()).toEqual([
       'ca_cslb_construction',
       'fl_dbpr_construction',
+      'gdelt_business_news',
       'oh_ocilb_construction',
       'or_ccb_construction',
+      'public_job_boards',
       'sba_7a_504_loans',
       'tx_tdlr_construction',
       'va_dpor_construction',
       'wa_lni_construction',
     ]);
+    expect(body.catalog.find((c: { key: string }) => c.key === 'public_job_boards')).toMatchObject({ kind: 'jobs', cadence: 'weekly' });
+    expect(body.catalog.find((c: { key: string }) => c.key === 'gdelt_business_news')).toMatchObject({ kind: 'news', cadence: 'weekly' });
     expect(body.catalog.find((c: { key: string }) => c.key === 'sba_7a_504_loans')).toMatchObject({
       state: 'US',
       state_name: 'United States',
@@ -188,6 +192,7 @@ describe('Signals & Outbound (Phase 0) API', () => {
         max_businesses_per_run: 50,
         loan_min_amount: 0,
         loan_max_amount: 0,
+        job_boards: [],
       },
     });
     const after = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: agentCookie } });
@@ -1014,6 +1019,98 @@ describe('Signals & Outbound (Phase 0) API', () => {
       score: 80,
       scores: { loan_protection: 80, buy_sell: 60 },
       details: { loan_amount: 450000, loan_program: '7(a)', lender_name: 'Example Bank' },
+    });
+  });
+
+  it('adds job board and GDELT news sources, requires their filters, and stores job and news signals', async () => {
+    const jobSource = await addSource('public_job_boards');
+    expect(jobSource).toMatchObject({
+      key: 'public_job_boards',
+      kind: 'jobs',
+      enabled: false,
+      config: { new_license_days: 30, include_long_tenure: false, job_boards: [] },
+    });
+    const jobNoBoards = await app.inject({
+      method: 'PATCH', url: '/api/signals/sources/public_job_boards', headers: { cookie: ownerCookie }, payload: { enabled: true },
+    });
+    expect(jobNoBoards.statusCode).toBe(422);
+    expect(jobNoBoards.json().error).toBe('signal_filter_required');
+    const jobOn = await app.inject({
+      method: 'PATCH', url: '/api/signals/sources/public_job_boards', headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { job_boards: ['greenhouse:acme|Acme Builders'] } },
+    });
+    expect(jobOn.statusCode, JSON.stringify(jobOn.json())).toBe(200);
+    expect(jobOn.json().source.config.job_boards).toEqual(['greenhouse:acme|Acme Builders']);
+
+    const claimJob = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { tenant_id: TENANT_A },
+    });
+    const job = claimJob.json().job;
+    expect(job).toMatchObject({ source_key: 'public_job_boards', config: { job_boards: ['greenhouse:acme|Acme Builders'] } });
+    const jobDone = await app.inject({
+      method: 'POST', url: `/api/signals/worker/runs/${job.run_id}/complete`, headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done', rows_scanned: 10, tenant_id: TENANT_A,
+        candidates: [{
+          type: 'job_post', external_id: 'job:abc', business_name: 'Acme Builders',
+          city: 'Tampa', state: 'FL', event_date: '2026-12-20', job_title: 'Director of Operations',
+          source_url: 'https://example.test/job/1',
+          evidence_text: 'Greenhouse public job board lists "Director of Operations" at Acme Builders.',
+          scores: { key_person: 75, buy_sell: 35 },
+        }],
+      },
+    });
+    expect(jobDone.statusCode, JSON.stringify(jobDone.json())).toBe(200);
+    expect(jobDone.json()).toMatchObject({ signals_new: 1 });
+
+    const newsSource = await addSource('gdelt_business_news');
+    expect(newsSource).toMatchObject({
+      key: 'gdelt_business_news',
+      kind: 'news',
+      enabled: false,
+      config: { new_license_days: 14, include_long_tenure: false },
+    });
+    const newsNoCity = await app.inject({
+      method: 'PATCH', url: '/api/signals/sources/gdelt_business_news', headers: { cookie: ownerCookie }, payload: { enabled: true },
+    });
+    expect(newsNoCity.statusCode).toBe(422);
+    expect(newsNoCity.json().error).toBe('signal_filter_required');
+    const newsOn = await app.inject({
+      method: 'PATCH', url: '/api/signals/sources/gdelt_business_news', headers: { cookie: ownerCookie },
+      payload: { enabled: true, config: { cities: ['TAMPA'] } },
+    });
+    expect(newsOn.statusCode, JSON.stringify(newsOn.json())).toBe(200);
+
+    const claimNews = await app.inject({
+      method: 'POST', url: '/api/signals/worker/claim', headers: { 'x-signal-token': SIGNAL_TOKEN }, payload: { tenant_id: TENANT_A },
+    });
+    const newsJob = claimNews.json().job;
+    expect(newsJob.source_key).toBe('gdelt_business_news');
+    const newsDone = await app.inject({
+      method: 'POST', url: `/api/signals/worker/runs/${newsJob.run_id}/complete`, headers: { 'x-signal-token': SIGNAL_TOKEN },
+      payload: {
+        status: 'done', rows_scanned: 5, tenant_id: TENANT_A,
+        candidates: [{
+          type: 'news_event', external_id: 'news:abc', business_name: 'Beta Roofing', city: 'Tampa',
+          event_date: '2026-12-29', news_kind: 'merger_acquisition',
+          source_url: 'https://news.test/beta-deal',
+          evidence_text: 'News headline: "Beta Roofing acquires Gamma Solar" (news.test, 2026-12-29).',
+          scores: { buy_sell: 70, key_person: 45 },
+        }],
+      },
+    });
+    expect(newsDone.statusCode, JSON.stringify(newsDone.json())).toBe(200);
+    expect(newsDone.json()).toMatchObject({ signals_new: 1 });
+
+    const overview = await app.inject({ method: 'GET', url: '/api/signals/overview', headers: { cookie: ownerCookie } });
+    const events = overview.json().events;
+    expect(events.find((e: { type: string }) => e.type === 'job_post')).toMatchObject({
+      source_key: 'public_job_boards', business_name: 'Acme Builders', score: 75,
+      details: { job_title: 'Director of Operations' },
+    });
+    expect(events.find((e: { type: string }) => e.type === 'news_event')).toMatchObject({
+      source_key: 'gdelt_business_news', business_name: 'Beta Roofing', score: 70,
+      details: { news_kind: 'merger_acquisition' },
     });
   });
 });

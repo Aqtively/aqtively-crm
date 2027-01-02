@@ -26,7 +26,7 @@ export interface SignalSourceDef {
   key: string;
   state: string;
   state_name: string;
-  kind: 'license' | 'sba';
+  kind: 'license' | 'sba' | 'jobs' | 'news';
   label: string;
   description: string;
   cadence: 'weekly' | 'quarterly';
@@ -53,6 +53,32 @@ export const SIGNAL_SOURCE_DEFS: SignalSourceDef[] = [
     interval_days: 90,
     dataset_url: 'https://data.sba.gov/dataset/7a-504-foia',
     default_config: { new_license_days: 120 },
+  },
+  {
+    key: 'public_job_boards',
+    state: 'US',
+    state_name: 'United States',
+    kind: 'jobs',
+    label: 'Public job boards (Greenhouse, Ashby, Lever)',
+    description:
+      'Weekly public job board JSON from company career pages on Greenhouse, Ashby or Lever. Finds new executive roles (president, CEO, CFO, COO, general manager, director of operations) in the last 30 days. Add board URLs or tokens in the source settings. The file has no phone or email.',
+    cadence: 'weekly',
+    interval_days: 7,
+    dataset_url: 'https://boards-api.greenhouse.io/v1/boards/',
+    default_config: { new_license_days: 30, include_long_tenure: false },
+  },
+  {
+    key: 'gdelt_business_news',
+    state: 'US',
+    state_name: 'United States',
+    kind: 'news',
+    label: 'GDELT business news',
+    description:
+      'Weekly public news search from the GDELT DOC 2.0 API. Finds headlines about new executives, acquisitions, funding and expansion in your cities. Public news only. No key needed; one request every 5 seconds. The file has no phone or email.',
+    cadence: 'weekly',
+    interval_days: 7,
+    dataset_url: 'https://api.gdeltproject.org/api/v2/doc/doc',
+    default_config: { new_license_days: 14, include_long_tenure: false },
   },
   {
     key: 'fl_dbpr_construction',
@@ -156,7 +182,7 @@ export interface SignalSourceCatalogItem {
   key: string;
   state: string;
   state_name: string;
-  kind: 'license' | 'sba';
+  kind: 'license' | 'sba' | 'jobs' | 'news';
   label: string;
   description: string;
   cadence: string;
@@ -195,6 +221,7 @@ export interface SignalSourceConfig {
   max_businesses_per_run: number;
   loan_min_amount: number;
   loan_max_amount: number;
+  job_boards: string[];
 }
 
 export const DEFAULT_SIGNAL_CONFIG: SignalSourceConfig = {
@@ -210,6 +237,7 @@ export const DEFAULT_SIGNAL_CONFIG: SignalSourceConfig = {
   max_businesses_per_run: 50,
   loan_min_amount: 0,
   loan_max_amount: 0,
+  job_boards: [],
 };
 
 function stringList(value: unknown, max: number, upper: boolean): string[] {
@@ -256,6 +284,10 @@ export function sanitizeSignalConfig(raw: unknown): SignalSourceConfig {
     max_businesses_per_run: clampInt(input.max_businesses_per_run, DEFAULT_SIGNAL_CONFIG.max_businesses_per_run, 1, 200),
     loan_min_amount: clampInt(input.loan_min_amount, DEFAULT_SIGNAL_CONFIG.loan_min_amount, 0, 100_000_000),
     loan_max_amount: clampInt(input.loan_max_amount, DEFAULT_SIGNAL_CONFIG.loan_max_amount, 0, 100_000_000),
+    job_boards:
+      input.job_boards === undefined
+        ? [...DEFAULT_SIGNAL_CONFIG.job_boards]
+        : stringList(input.job_boards, 300, false),
   };
 }
 
@@ -285,7 +317,7 @@ export interface SignalSource {
   key: string;
   state: string;
   state_name: string;
-  kind: 'license' | 'sba';
+  kind: 'license' | 'sba' | 'jobs' | 'news';
   label: string;
   description: string;
   cadence: string;
@@ -532,8 +564,16 @@ export async function updateSignalSource(
   const mergedConfig = hasInputConfig ? sanitizeSignalConfig({ ...curConfig, ...input.config }) : curConfig;
   const curEnabled = Boolean(cur.enabled);
   const enabled = input.enabled === undefined ? curEnabled : Boolean(input.enabled);
-  if (enabled && mergedConfig.cities.length === 0 && mergedConfig.zips.length === 0) {
-    throw new DomainError('signal_filter_required', 422, 'Add at least one city or ZIP code first.');
+  if (enabled) {
+    if (def.kind === 'jobs' && mergedConfig.job_boards.length === 0) {
+      throw new DomainError('signal_filter_required', 422, 'Add at least one public job board first.');
+    }
+    if (def.kind === 'news' && mergedConfig.cities.length === 0) {
+      throw new DomainError('signal_filter_required', 422, 'Add at least one city for news first.');
+    }
+    if (def.kind !== 'jobs' && def.kind !== 'news' && mergedConfig.cities.length === 0 && mergedConfig.zips.length === 0) {
+      throw new DomainError('signal_filter_required', 422, 'Add at least one city or ZIP code first.');
+    }
   }
   const now = nowIso();
   let nextRunAt = cur.next_run_at ? String(cur.next_run_at) : null;
@@ -616,7 +656,11 @@ export async function claimSignalRun(client: Db, tenantId: string, workerId: str
     } catch {
       continue;
     }
-    if (config.cities.length === 0 && config.zips.length === 0) continue;
+    if (def.kind === 'jobs') {
+      if (config.job_boards.length === 0) continue;
+    } else if (def.kind === 'news') {
+      if (config.cities.length === 0) continue;
+    } else if (config.cities.length === 0 && config.zips.length === 0) continue;
     const nextRunAt = new Date(now.getTime() + def.interval_days * 86_400_000).toISOString();
     const upd = await client.query(
       `update signal_sources
@@ -647,7 +691,7 @@ export async function claimSignalRun(client: Db, tenantId: string, workerId: str
 }
 
 export interface SignalCandidateInput {
-  type: 'license_new' | 'license_long_tenure' | 'sba_loan';
+  type: 'license_new' | 'license_long_tenure' | 'sba_loan' | 'job_post' | 'news_event';
   /** Set by sources with no original license date. The first run stores a baseline and sends no signals. */
   first_seen?: boolean;
   external_id: string;
@@ -673,6 +717,8 @@ export interface SignalCandidateInput {
   loan_program?: string | null;
   lender_name?: string | null;
   naics_code?: string | null;
+  job_title?: string | null;
+  news_kind?: string | null;
   source_url: string;
   evidence_text: string;
   event_date?: string | null;
@@ -730,6 +776,8 @@ interface SignalPayload {
   loan_program: string | null;
   lender_name: string | null;
   naics_code: string | null;
+  job_title: string | null;
+  news_kind: string | null;
   source_url: string;
 }
 
@@ -752,6 +800,8 @@ async function findMatchingBusinessId(client: Db, tenantId: string, businessName
 
 function sourceMeta(sourceKey: string): { short: string; tag: string } {
   if (sourceKey === 'sba_7a_504_loans') return { short: 'SBA 7(a) and 504 loans', tag: 'SBA' };
+  if (sourceKey === 'public_job_boards') return { short: 'Public job board', tag: 'JOB' };
+  if (sourceKey === 'gdelt_business_news') return { short: 'GDELT business news', tag: 'NEWS' };
   if (sourceKey === 'fl_dbpr_construction') return { short: 'Florida DBPR construction', tag: 'FL DBPR' };
   if (sourceKey === 'wa_lni_construction') return { short: 'Washington L&I contractor', tag: 'WA L&I' };
   if (sourceKey === 'or_ccb_construction') return { short: 'Oregon CCB contractor', tag: 'OR CCB' };
@@ -788,14 +838,23 @@ async function createBusinessFromSignal(client: Db, tenantId: string, sourceKey:
   const dbaValue = payload.dba && payload.dba !== businessName ? payload.dba : null;
   const licenseLabel = payload.license_number ?? payload.external_id;
   const meta = sourceMeta(sourceKey);
-  const notes = `Added from public record: ${meta.short} license ${licenseLabel}. Source: ${payload.source_url}`;
+  const kind = defOf(sourceKey)?.kind ?? 'license';
+  const notes = kind === 'license'
+    ? `Added from public record: ${meta.short} license ${licenseLabel}. Source: ${payload.source_url}`
+    : `Added from public record: ${meta.short}. Source: ${payload.source_url}`;
+  const industry = kind === 'sba'
+    ? 'SBA loan borrower'
+    : kind === 'jobs'
+      ? 'Business with an executive job post'
+      : kind === 'news'
+        ? 'Business in public news'
+        : payload.occupation_code ? `Construction / trades (${meta.tag} ${payload.occupation_code})` : `Construction / trades (${meta.tag})`;
   await client.query(
     `insert into businesses (id, tenant_id, name, dba, entity_type, industry, website, phone, email, address_line1, city, state, zip,
        years_open, employees, annual_revenue, net_profit, total_debt, business_value, valuation_source, buy_sell_status, stage, language, lead_id, notes)
      values ($1, $2, $3, $4, null, $5, null, $6, $7, $8, $9, $10, $11, null, null, null, null, null, null, null, 'none', 'lead', 'en', null, $12)`,
     [
-      businessId, tenantId, businessName, dbaValue,
-      payload.occupation_code ? `Construction / trades (${meta.tag} ${payload.occupation_code})` : `Construction / trades (${meta.tag})`,
+      businessId, tenantId, businessName, dbaValue, industry,
       payload.phone, payload.email, payload.address_line1, payload.city, payload.state ?? defOf(sourceKey)?.state ?? 'FL', payload.zip, notes,
     ],
   );
@@ -951,7 +1010,7 @@ export async function completeSignalRun(
     const businessName = cleanText(c.business_name, 200);
     const sourceUrl = cleanText(c.source_url, 500);
     if (!externalId || !businessName || !sourceUrl) continue;
-    const type = c.type === 'license_long_tenure' || c.type === 'sba_loan' ? c.type : 'license_new';
+    const type = c.type === 'license_long_tenure' || c.type === 'sba_loan' || c.type === 'job_post' || c.type === 'news_event' ? c.type : 'license_new';
 
     const payload = {
       external_id: externalId,
@@ -978,6 +1037,8 @@ export async function completeSignalRun(
       loan_program: cleanText(c.loan_program, 20),
       lender_name: cleanText(c.lender_name, 200),
       naics_code: cleanText(c.naics_code, 20),
+      job_title: cleanText(c.job_title, 200),
+      news_kind: cleanText(c.news_kind, 40),
       source_url: sourceUrl,
     };
     const stateCode = (payload.state ?? defOf(sourceKey)?.state ?? 'FL').toUpperCase();
@@ -1233,6 +1294,8 @@ export async function addSignalEventToBusiness(
     loan_program: cleanText(d.loan_program, 20),
     lender_name: cleanText(d.lender_name, 200),
     naics_code: cleanText(d.naics_code, 20),
+    job_title: cleanText(d.job_title, 200),
+    news_kind: cleanText(d.news_kind, 40),
     source_url: String(cur.source_url ?? ''),
   };
   let businessId = await findMatchingBusinessId(client, tenantId, payload.business_name, payload.zip);

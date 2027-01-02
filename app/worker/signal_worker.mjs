@@ -18,6 +18,7 @@
  *   SIGNAL_WORKER_ID           optional worker name
  */
 
+import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const CRM_URL = (process.env.CRM_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '');
@@ -41,6 +42,7 @@ export const DEFAULT_CONFIG = {
   max_businesses_per_run: 50,
   loan_min_amount: 0,
   loan_max_amount: 0,
+  job_boards: [],
 };
 
 export const SBA_METADATA_URL = 'https://data.sba.gov/api/1/metastore/schemas/dataset/items/SBA-OHA-2016-08-001?show-reference-ids=false';
@@ -65,6 +67,7 @@ function normalizeConfig(raw) {
     max_businesses_per_run: num(input.max_businesses_per_run, DEFAULT_CONFIG.max_businesses_per_run),
     loan_min_amount: num(input.loan_min_amount, DEFAULT_CONFIG.loan_min_amount),
     loan_max_amount: num(input.loan_max_amount, DEFAULT_CONFIG.loan_max_amount),
+    job_boards: list(input.job_boards, false),
   };
 }
 
@@ -1116,9 +1119,300 @@ async function* streamCsvRows(body) {
   }
 }
 
+function formatBoardToken(token) {
+  return String(token || '')
+    .replace(/[-_]+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+/** Parse a job board spec: provider:token, provider:token|Company Name, or a supported ATS URL. */
+export function parseJobBoardSpec(spec) {
+  const raw = String(spec ?? '').trim();
+  if (!raw) return null;
+  let provider = '';
+  let token = '';
+  let label = '';
+  if (/^https?:\/\//i.test(raw)) {
+    let u;
+    try {
+      u = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (u.hostname === 'boards-api.greenhouse.io') {
+      provider = 'greenhouse';
+      token = u.pathname.match(/\/v1\/boards\/([^/]+)/)?.[1] ?? '';
+    } else if (u.hostname === 'api.ashbyhq.com') {
+      provider = 'ashby';
+      token = u.pathname.match(/\/job-board\/([^/]+)/)?.[1] ?? '';
+    } else if (u.hostname === 'api.lever.co') {
+      provider = 'lever';
+      token = u.pathname.match(/\/v0\/postings\/([^/]+)/)?.[1] ?? '';
+    } else {
+      return null;
+    }
+  } else {
+    const [head, ...labelParts] = raw.split('|');
+    const idx = head.indexOf(':');
+    if (idx < 1) return null;
+    provider = head.slice(0, idx).trim().toLowerCase();
+    token = head.slice(idx + 1).trim();
+    label = labelParts.join('|').trim();
+  }
+  token = decodeURIComponent(token).trim();
+  if (!token || !['greenhouse', 'ashby', 'lever'].includes(provider)) return null;
+  label = label || formatBoardToken(token);
+  const url = provider === 'greenhouse'
+    ? `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(token)}/jobs?content=false`
+    : provider === 'ashby'
+      ? `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(token)}`
+      : `https://api.lever.co/v0/postings/${encodeURIComponent(token)}?mode=json`;
+  return { provider, token, label, url };
+}
+
+function isoDateOnly(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number' || /^\d{10,13}$/.test(String(value))) {
+    const n = Number(value);
+    const d = new Date(n < 10_000_000_000 ? n * 1000 : n);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
+  }
+  const s = String(value).trim();
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString().slice(0, 10);
+}
+
+/** Normalize jobs from a Greenhouse, Ashby or Lever public board JSON response. */
+export function decodeAtsBoard(board, payload) {
+  if (!board || !payload) return [];
+  const out = [];
+  if (board.provider === 'greenhouse') {
+    const jobs = Array.isArray(payload.jobs) ? payload.jobs : [];
+    for (const j of jobs) {
+      if (!j || !j.title) continue;
+      const loc = String(j.location?.name ?? '').trim();
+      out.push({
+        external_id: String(j.id ?? j.internal_job_id ?? ''),
+        title: String(j.title),
+        company: String(j.company_name || board.label),
+        location: loc,
+        posted_date: isoDateOnly(j.first_published ?? j.updated_at),
+        url: String(j.absolute_url ?? ''),
+        board: 'Greenhouse',
+      });
+    }
+  } else if (board.provider === 'ashby') {
+    const jobs = Array.isArray(payload.jobs) ? payload.jobs : [];
+    for (const j of jobs) {
+      if (!j || !j.title) continue;
+      const addr = j.address?.postalAddress ?? {};
+      const loc = String(j.location ?? [addr.addressLocality, addr.addressRegion].filter(Boolean).join(', ')).trim();
+      out.push({
+        external_id: String(j.id ?? ''),
+        title: String(j.title),
+        company: board.label,
+        location: loc,
+        posted_date: isoDateOnly(j.publishedAt),
+        url: String(j.jobUrl ?? j.applyUrl ?? ''),
+        board: 'Ashby',
+      });
+    }
+  } else if (board.provider === 'lever') {
+    const jobs = Array.isArray(payload) ? payload : [];
+    for (const j of jobs) {
+      if (!j || !j.text) continue;
+      out.push({
+        external_id: String(j.id ?? ''),
+        title: String(j.text),
+        company: board.label,
+        location: String(j.categories?.location ?? '').trim(),
+        posted_date: isoDateOnly(j.createdAt),
+        url: String(j.hostedUrl ?? j.applyUrl ?? ''),
+        board: 'Lever',
+      });
+    }
+  }
+  return out.filter((j) => j.external_id && j.url);
+}
+
+export function isExecutiveJobTitle(title) {
+  const t = String(title ?? '');
+  if (/\b(general manager|chief operating officer|chief financial officer|chief executive officer|director of operations|vp of operations|vice president of operations|head of operations)\b/i.test(t)) return true;
+  return /\bpresident\b/i.test(t) && !/\bvice\s+president\b/i.test(t);
+}
+
+function parseJobLocation(location) {
+  const raw = String(location ?? '').trim();
+  const m = raw.match(/^([^,]+),\s*([A-Z]{2})(?:,|\s|$)/);
+  if (m) return { raw, city: m[1].trim(), state: m[2] };
+  const m2 = raw.match(/,\s*([A-Za-z .]+)$/);
+  const stateMap = { California: 'CA', 'New York': 'NY', Texas: 'TX', Florida: 'FL', Washington: 'WA' };
+  if (m2 && stateMap[m2[1].trim()]) return { raw, city: raw.slice(0, m2.index).trim() || null, state: stateMap[m2[1].trim()] };
+  return { raw, city: null, state: null };
+}
+
+/** Turn normalized ATS jobs into executive job-post candidates. */
+export function buildJobPostCandidates(jobs, rawConfig, now = new Date()) {
+  const config = normalizeConfig(rawConfig);
+  const citySet = new Set(config.cities);
+  const zipPrefixes = config.zips.filter((z) => /^\d{5}$/.test(z));
+  const hasArea = citySet.size > 0 || zipPrefixes.length > 0;
+  const candidates = [];
+  for (const job of Array.isArray(jobs) ? jobs : []) {
+    if (!job || !job.title || !job.company || !job.url) continue;
+    if (!isExecutiveJobTitle(job.title)) continue;
+    if (!config.include_new_license) continue;
+    const eventDate = job.posted_date;
+    if (!eventDate) continue;
+    const ageDays = daysBetween(eventDate, now);
+    if (ageDays === null || ageDays < 0 || ageDays > config.new_license_days) continue;
+    const loc = parseJobLocation(job.location);
+    if (hasArea) {
+      const upper = loc.raw.toUpperCase();
+      const areaHit = (loc.city && citySet.has(loc.city.toUpperCase())) || Array.from(citySet).some((c) => upper.includes(c)) || zipPrefixes.some((z) => upper.includes(z));
+      if (!areaHit) continue;
+    }
+    const ext = `job:${crypto.createHash('sha256').update(`${job.company}:${job.external_id}`).digest('hex').slice(0, 40)}`;
+    candidates.push({
+      type: 'job_post',
+      external_id: ext,
+      business_name: job.company,
+      dba: null,
+      person_name: null,
+      address_line1: null,
+      city: loc.city,
+      state: loc.state,
+      zip: null,
+      event_date: eventDate,
+      job_title: String(job.title).slice(0, 200),
+      source_url: job.url,
+      scores: { key_person: 75, buy_sell: 35 },
+      evidence_text:
+        `${job.board} public job board lists "${job.title}" at ${job.company}` +
+        `${loc.raw ? ` (${loc.raw})` : ''}. Posted ${eventDate}.`,
+    });
+  }
+  candidates.sort((a, b) => (a.event_date < b.event_date ? 1 : a.event_date > b.event_date ? -1 : 0));
+  return { scanned: Array.isArray(jobs) ? jobs.length : 0, candidates: candidates.slice(0, MAX_CANDIDATES) };
+}
+
+/** Build the public GDELT DOC 2.0 query URL for the target cities. */
+export function buildGdeltUrl(rawConfig) {
+  const config = normalizeConfig(rawConfig);
+  const cities = config.cities.slice(0, 5).map((c) => `"${c.replace(/"/g, '')}"`);
+  const actions = '("names new" OR "appoints" OR "acquires" OR "merger" OR "private equity" OR "raises funding" OR "new headquarters")';
+  const query = `${actions} (${cities.join(' OR ')}) sourcelang:english`;
+  const days = Math.min(90, Math.max(1, config.new_license_days));
+  const params = new URLSearchParams({
+    query,
+    mode: 'artlist',
+    format: 'json',
+    maxrecords: '75',
+    timespan: `${days}d`,
+    sort: 'DateDesc',
+  });
+  return `https://api.gdeltproject.org/api/v2/doc/doc?${params.toString().replace(/\+/g, '%20')}`;
+}
+
+function decodeNewsEntities(text) {
+  return String(text ?? '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const NEWS_PATTERNS = [
+  {
+    kind: 'new_executive',
+    re: /^(.{2,90}?)\s+(?:(?:names|appoints|hires|promotes|taps)\s+|announces\s+(?:new\s+)?(?:ceo|president|chief|general manager)\b)/i,
+    scores: { key_person: 75, buy_sell: 35 },
+  },
+  {
+    kind: 'merger_acquisition',
+    re: /^(.{2,90}?)\s+(?:acquires|acquired|buys|to acquire|merges with|to merge with|announces acquisition|completes acquisition)\b/i,
+    scores: { buy_sell: 70, key_person: 45 },
+  },
+  {
+    kind: 'funding',
+    re: /^(.{2,90}?)\s+(?:raises|raised|closes|secures|receives)\s+(?:\$|funding|investment|growth|financing|million|billion)/i,
+    scores: { buy_sell: 55, key_person: 50 },
+  },
+  {
+    kind: 'expansion',
+    re: /^(.{2,90}?)\s+(?:opens|opened|expands|expanded|relocates|to open|plans to open)\b/i,
+    scores: { key_person: 50, buy_sell: 40 },
+  },
+];
+
+function cleanNewsCompany(raw, cities) {
+  let s = decodeNewsEntities(raw)
+    .replace(/^["'\u201c\u2018]+|["'\u201d\u2019]+$/g, '')
+    .replace(/^(?:[A-Z][A-Za-z.]+(?:,\s*[A-Z]{2})?\s*[- ]based\s+)/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s || s.length < 2 || s.length > 180 || !/[A-Za-z]/.test(s)) return null;
+  if (/^(?:city|county|state|local|new)\b/i.test(s)) return null;
+  if (cities.some((c) => s.toUpperCase() === c)) return null;
+  if (cities.some((c) => new RegExp(`^${c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s+(?:company|business|firm|startup|area)\\b`, 'i').test(s))) return null;
+  s = s.replace(/[,\-:;]+$/, '').trim();
+  return s || null;
+}
+
+/** Decode one GDELT article into a public-news candidate signal. */
+export function decodeNewsArticle(article, rawConfig, now = new Date()) {
+  if (!article || !article.url || !article.title) return null;
+  const config = normalizeConfig(rawConfig);
+  const title = decodeNewsEntities(article.title);
+  const pattern = NEWS_PATTERNS.find((p) => p.re.test(title));
+  if (!pattern) return null;
+  const match = title.match(pattern.re);
+  const company = cleanNewsCompany(match?.[1], config.cities);
+  if (!company) return null;
+  const sd = String(article.seendate ?? '');
+  const eventDate = /^\d{8}T/.test(sd) ? `${sd.slice(0, 4)}-${sd.slice(4, 6)}-${sd.slice(6, 8)}` : isoDateOnly(sd);
+  if (!eventDate) return null;
+  const ageDays = daysBetween(eventDate, now);
+  if (ageDays === null || ageDays < 0 || ageDays > config.new_license_days) return null;
+  const matchedCity = config.cities.find((c) => title.toUpperCase().includes(c)) ?? null;
+  const city = matchedCity ? matchedCity[0] + matchedCity.slice(1).toLowerCase() : null;
+  const ext = `news:${crypto.createHash('sha256').update(String(article.url)).digest('hex').slice(0, 40)}`;
+  return {
+    type: 'news_event',
+    external_id: ext,
+    business_name: company,
+    dba: null,
+    person_name: null,
+    address_line1: null,
+    city,
+    state: null,
+    zip: null,
+    event_date: eventDate,
+    news_kind: pattern.kind,
+    source_url: String(article.url),
+    scores: { ...pattern.scores },
+    evidence_text:
+      `News headline: "${title.slice(0, 500)}" (${String(article.domain ?? 'news source')}, ${eventDate}). ` +
+      `Detected topic: ${pattern.kind.replace(/_/g, ' ')}.`,
+  };
+}
+
+export function buildNewsCandidates(articles, rawConfig, now = new Date()) {
+  const list = Array.isArray(articles) ? articles : [];
+  const candidates = list.map((a) => decodeNewsArticle(a, rawConfig, now)).filter(Boolean);
+  candidates.sort((a, b) => (a.event_date < b.event_date ? 1 : a.event_date > b.event_date ? -1 : 0));
+  return { scanned: list.length, candidates: candidates.slice(0, MAX_CANDIDATES) };
+}
+
 /**
  * Turn public rows into candidate signals for the agency's target area.
- * SBA loans plus FL DBPR, WA L&I, OR CCB, VA DPOR, TX TDLR, OH OCILB and CA CSLB.
+ * SBA loans, job boards, news, plus FL DBPR, WA L&I, OR CCB, VA DPOR, TX TDLR, OH OCILB and CA CSLB.
  */
 export function buildCandidates(rows, rawConfig, now = new Date(), sourceKey = 'fl_dbpr_construction') {
   if (sourceKey === 'sba_7a_504_loans') return buildSbaCandidates(rows, rawConfig, now);
@@ -1246,6 +1540,44 @@ export async function runJob(job, fetchImpl = fetch, now = new Date()) {
     candidates.sort((a, b) => (a.event_date < b.event_date ? 1 : a.event_date > b.event_date ? -1 : 0));
     candidates = candidates.slice(0, MAX_CANDIDATES);
     return { status: 'done', rows_scanned: scanned, candidates, rows_matched: matched };
+  }
+  if (job.source_key === 'public_job_boards') {
+    const config = normalizeConfig(job.config);
+    const boards = config.job_boards.map(parseJobBoardSpec).filter(Boolean);
+    if (boards.length === 0) throw new Error('No valid public job boards are configured.');
+    let scanned = 0;
+    let candidates = [];
+    for (const board of boards) {
+      const res = await fetchImpl(board.url, {
+        headers: { accept: 'application/json', 'user-agent': 'AqtivelyCRM-SignalWorker/1.0' },
+        signal: AbortSignal.timeout(60000),
+      });
+      if (!res.ok) throw new Error(`Job board download failed (${board.provider}) with HTTP ${res.status}`);
+      const payload = await res.json();
+      const jobs = decodeAtsBoard(board, payload);
+      scanned += jobs.length;
+      const built = buildJobPostCandidates(jobs, config, now);
+      candidates = candidates.concat(built.candidates);
+    }
+    candidates.sort((a, b) => (a.event_date < b.event_date ? 1 : a.event_date > b.event_date ? -1 : 0));
+    return { status: 'done', rows_scanned: scanned, candidates: candidates.slice(0, MAX_CANDIDATES) };
+  }
+  if (job.source_key === 'gdelt_business_news') {
+    const config = normalizeConfig(job.config);
+    if (config.cities.length === 0) throw new Error('Add at least one city for news.');
+    const url = buildGdeltUrl(config);
+    const res = await fetchImpl(url, {
+      headers: { accept: 'application/json', 'user-agent': 'AqtivelyCRM-SignalWorker/1.0' },
+      signal: AbortSignal.timeout(60000),
+    });
+    if (!res.ok) {
+      if (res.status === 429) throw new Error('GDELT rate limit: HTTP 429. Try again later.');
+      throw new Error(`GDELT news download failed with HTTP ${res.status}`);
+    }
+    const payload = await res.json();
+    const articles = Array.isArray(payload?.articles) ? payload.articles : [];
+    const built = buildNewsCandidates(articles, config, now);
+    return { status: 'done', rows_scanned: built.scanned, candidates: built.candidates };
   }
   let rows = [];
   if (job.source_key === 'oh_ocilb_construction') {

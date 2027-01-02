@@ -8,6 +8,12 @@ interface WorkerModule {
   buildCandidates: (rows: string[][], config: Record<string, unknown>, now?: Date, sourceKey?: string) => { scanned: number; candidates: Record<string, any>[] };
   buildSbaCandidates: (rows: string[][], config: Record<string, unknown>, now?: Date) => { scanned: number; candidates: Record<string, any>[] };
   resolveSbaUrls: (fetchImpl?: typeof fetch) => Promise<string[]>;
+  parseJobBoardSpec: (spec: string) => { provider: string; token: string; label: string; url: string } | null;
+  decodeAtsBoard: (board: Record<string, any>, payload: unknown) => Record<string, any>[];
+  buildJobPostCandidates: (jobs: Record<string, any>[], config: Record<string, unknown>, now?: Date) => { scanned: number; candidates: Record<string, any>[] };
+  buildGdeltUrl: (config: Record<string, unknown>) => string;
+  decodeNewsArticle: (article: Record<string, any>, config: Record<string, unknown>, now?: Date) => Record<string, any> | null;
+  buildNewsCandidates: (articles: Record<string, any>[], config: Record<string, unknown>, now?: Date) => { scanned: number; candidates: Record<string, any>[] };
   runJob: (
     job: { run_id: string; source_key: string; dataset_url: string; config: Record<string, unknown> },
     fetchImpl?: typeof fetch,
@@ -509,6 +515,122 @@ describe('SBA 7(a) and 504 loan candidate detection', () => {
   });
 });
 
+describe('public job board candidate detection', () => {
+  it('parses Greenhouse, Ashby and Lever board specs and rejects other hosts', () => {
+    expect(worker.parseJobBoardSpec('greenhouse:stripe')).toMatchObject({
+      provider: 'greenhouse', token: 'stripe', label: 'Stripe',
+      url: 'https://boards-api.greenhouse.io/v1/boards/stripe/jobs?content=false',
+    });
+    expect(worker.parseJobBoardSpec('ashby:openai|OpenAI')).toMatchObject({
+      provider: 'ashby', token: 'openai', label: 'OpenAI',
+      url: 'https://api.ashbyhq.com/posting-api/job-board/openai',
+    });
+    expect(worker.parseJobBoardSpec('https://api.lever.co/v0/postings/acme?mode=json')).toMatchObject({
+      provider: 'lever', token: 'acme', url: 'https://api.lever.co/v0/postings/acme?mode=json',
+    });
+    expect(worker.parseJobBoardSpec('https://example.com/jobs')).toBeNull();
+    expect(worker.parseJobBoardSpec('greenhouse:')).toBeNull();
+  });
+
+  const board = { provider: 'greenhouse', token: 'stripe', label: 'Stripe', url: 'https://boards-api.greenhouse.io/v1/boards/stripe/jobs?content=false' };
+  const payload = {
+    jobs: [
+      { id: 1, title: 'Director of Operations', company_name: 'Acme Builders', location: { name: 'Tampa, FL' }, first_published: '2026-12-20T10:00:00-05:00', absolute_url: 'https://example.test/job/1' },
+      { id: 2, title: 'Account Executive', company_name: 'Acme Builders', location: { name: 'Tampa, FL' }, first_published: '2026-12-20T10:00:00-05:00', absolute_url: 'https://example.test/job/2' },
+      { id: 3, title: 'Chief Financial Officer', company_name: 'Old Co', location: { name: 'Tampa, FL' }, first_published: '2026-10-01T10:00:00-05:00', absolute_url: 'https://example.test/job/3' },
+      { id: 4, title: 'Vice President of Sales', company_name: 'Sales Co', location: { name: 'Tampa, FL' }, first_published: '2026-12-20T10:00:00-05:00', absolute_url: 'https://example.test/job/4' },
+      { id: 5, title: 'President', company_name: 'Remote Co', location: { name: 'Remote' }, first_published: '2026-12-20T10:00:00-05:00', absolute_url: 'https://example.test/job/5' },
+    ],
+  };
+
+  it('finds executive job posts and skips other roles, old posts and outside areas', () => {
+    const jobs = worker.decodeAtsBoard(board, payload);
+    expect(jobs).toHaveLength(5);
+    const config = { cities: ['TAMPA'], zips: [], include_new_license: true, new_license_days: 30, include_long_tenure: false };
+    const { candidates } = worker.buildJobPostCandidates(jobs, config, NOW);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({
+      type: 'job_post',
+      business_name: 'Acme Builders',
+      job_title: 'Director of Operations',
+      city: 'Tampa',
+      state: 'FL',
+      event_date: '2026-12-20',
+      scores: { key_person: 75, buy_sell: 35 },
+      source_url: 'https://example.test/job/1',
+    });
+    expect(candidates[0].evidence_text).toContain('Greenhouse');
+    // With no area filter, both Tampa and Remote executive roles qualify.
+    const all = worker.buildJobPostCandidates(jobs, { ...config, cities: [], zips: [] }, NOW);
+    expect(all.candidates.map((c) => c.business_name).sort()).toEqual(['Acme Builders', 'Remote Co']);
+  });
+
+  it('decodes Ashby jobs and keeps the board label as the company name', () => {
+    const ashby = { provider: 'ashby', token: 'openai', label: 'OpenAI', url: 'https://api.ashbyhq.com/posting-api/job-board/openai' };
+    const jobs = worker.decodeAtsBoard(ashby, { jobs: [{ id: 'abc', title: 'Chief Operating Officer', location: 'Tampa, FL', publishedAt: '2026-12-21T12:00:00Z', jobUrl: 'https://jobs.ashbyhq.com/openai/abc' }] });
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({ company: 'OpenAI', posted_date: '2026-12-21', board: 'Ashby', url: 'https://jobs.ashbyhq.com/openai/abc' });
+  });
+});
+
+describe('GDELT business news candidate detection', () => {
+  const config = { cities: ['TAMPA'], zips: [], new_license_days: 14, include_long_tenure: false };
+
+  it('builds a GDELT DOC 2.0 query for the target city and day window', () => {
+    const url = worker.buildGdeltUrl(config);
+    expect(url.startsWith('https://api.gdeltproject.org/api/v2/doc/doc?')).toBe(true);
+    expect(url).toContain('mode=artlist');
+    expect(url).toContain('format=json');
+    expect(url).toContain('timespan=14d');
+    expect(url).toContain('TAMPA');
+  });
+
+  it('decodes executive, acquisition and funding headlines with product scores', () => {
+    const exec = worker.decodeNewsArticle({
+      url: 'https://news.test/acme-ceo',
+      title: 'Tampa-based Acme Builders names Jane Doe as CEO',
+      seendate: '20261230T120000Z',
+      domain: 'news.test',
+    }, config, NOW);
+    expect(exec).toMatchObject({
+      type: 'news_event',
+      business_name: 'Acme Builders',
+      news_kind: 'new_executive',
+      city: 'Tampa',
+      event_date: '2026-12-30',
+      scores: { key_person: 75, buy_sell: 35 },
+      source_url: 'https://news.test/acme-ceo',
+    });
+    expect(exec?.evidence_text).toContain('News headline');
+
+    const deal = worker.decodeNewsArticle({
+      url: 'https://news.test/beta-deal',
+      title: 'Beta Roofing acquires Gamma Solar',
+      seendate: '20261229T090000Z',
+      domain: 'news.test',
+    }, config, NOW);
+    expect(deal).toMatchObject({ business_name: 'Beta Roofing', news_kind: 'merger_acquisition', scores: { buy_sell: 70, key_person: 45 } });
+
+    const funding = worker.decodeNewsArticle({
+      url: 'https://news.test/funding',
+      title: 'Delta HVAC raises $5 million in growth funding',
+      seendate: '20261228T090000Z',
+      domain: 'news.test',
+    }, config, NOW);
+    expect(funding).toMatchObject({ business_name: 'Delta HVAC', news_kind: 'funding', scores: { buy_sell: 55, key_person: 50 } });
+  });
+
+  it('skips unrelated, old and missing-field news rows', () => {
+    const rows = [
+      { url: 'https://news.test/a', title: 'Tampa weather stays warm this week', seendate: '20261230T120000Z' },
+      { url: 'https://news.test/b', title: 'Old Co names new CEO', seendate: '20261101T120000Z' },
+      { url: '', title: 'No URL Co acquires Other Co', seendate: '20261230T120000Z' },
+      { url: 'https://news.test/c', title: 'Tampa company names new CEO', seendate: '20261230T120000Z' },
+    ];
+    expect(worker.buildNewsCandidates(rows, config, NOW).candidates).toEqual([]);
+  });
+});
+
 describe('signal worker runJob', () => {
   it('downloads the public file and returns a done payload with the proof URL filled in', async () => {
     const csv = '"06","CBC","DOE, JANE","NEW BUILDERS LLC","","1 MAIN ST","","","TAMPA","FL","33601","52","0000001","C","A","12/15/2026","12/15/2026","08/31/2028","","","CBC099001",""\r\n';
@@ -567,6 +689,32 @@ describe('signal worker runJob', () => {
     expect(result.candidates.map((c) => c.business_name)).toEqual(['BAY, BUILDERS LLC', 'BAY 504 LLC']);
     expect(result.candidates[0]).toMatchObject({ type: 'sba_loan', loan_amount: 450000, source_url: 'https://data.sba.gov/7a.csv' });
     expect(result.candidates[1]).toMatchObject({ type: 'sba_loan', loan_program: '504', loan_amount: 900000, source_url: 'https://data.sba.gov/504.csv' });
+  });
+
+  it('downloads a public job board and returns executive job-post candidates', async () => {
+    const payload = { jobs: [{ id: 1, title: 'General Manager', company_name: 'Acme Builders', location: { name: 'Tampa, FL' }, first_published: '2026-12-20T10:00:00-05:00', absolute_url: 'https://example.test/job/1' }] };
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    const result = await worker.runJob(
+      { run_id: 'r4', source_key: 'public_job_boards', dataset_url: 'https://boards-api.greenhouse.io/v1/boards/', config: { job_boards: ['greenhouse:acme|Acme Builders'], include_new_license: true, new_license_days: 30 } },
+      fetchMock as unknown as typeof fetch,
+      NOW,
+    );
+    expect(result.status).toBe('done');
+    expect(result.rows_scanned).toBe(1);
+    expect(result.candidates[0]).toMatchObject({ type: 'job_post', business_name: 'Acme Builders', job_title: 'General Manager', scores: { key_person: 75, buy_sell: 35 } });
+  });
+
+  it('downloads GDELT news and returns news candidates', async () => {
+    const payload = { articles: [{ url: 'https://news.test/acme-ceo', title: 'Acme Builders names Jane Doe as CEO', seendate: '20261230T120000Z', domain: 'news.test' }] };
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    const result = await worker.runJob(
+      { run_id: 'r5', source_key: 'gdelt_business_news', dataset_url: 'https://api.gdeltproject.org/api/v2/doc/doc', config: { cities: ['TAMPA'], new_license_days: 14, include_long_tenure: false } },
+      fetchMock as unknown as typeof fetch,
+      NOW,
+    );
+    expect(result.status).toBe('done');
+    expect(result.rows_scanned).toBe(1);
+    expect(result.candidates[0]).toMatchObject({ type: 'news_event', business_name: 'Acme Builders', news_kind: 'new_executive' });
   });
 
   it('throws when the download fails', async () => {

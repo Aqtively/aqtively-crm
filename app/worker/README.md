@@ -52,6 +52,18 @@ node worker/email_worker.mjs
 - The worker claims one job at a time, sends it, then reports `ok` or the error. When the queue is empty it waits `EMAIL_POLL_MS` (default 15000) and asks again.
 - Warm-up is off in the CRM until you turn it on. Warm-up only sends from a sender mailbox to your seed mailboxes. Reply by hand from the seed inboxes.
 - Use an app password, not your normal login password, where your provider offers one.
+- **Automatic reply detection (optional):** add `IMAP_ACCOUNTS` to the email worker.
+  ```bash
+  export IMAP_ACCOUNTS='{"walter@yourdomain.com":{"imap_host":"imap.yourprovider.com","imap_port":993,"imap_secure":true,"imap_user":"walter@yourdomain.com","imap_pass":"app-password"}}'
+  export IMAP_POLL_MS=600000
+  ```
+  The worker checks unread mail every 10 minutes by default. A message with `In-Reply-To`,
+  `References` or a `Re:` subject posts `POST /api/email/events` with `type: "reply"` and is
+  marked as read. Auto-replies, newsletters and mail from the sender address are skipped.
+  The CRM stops active sequences and cancels queued email for that address. It does not add the
+  address to the suppression list. Use port 993 with TLS, or port 143 with STARTTLS. Password
+  login must be allowed by your mail host; Microsoft 365 needs OAuth and is not supported by
+  this password login.
 
 ## Signal worker (Business Protection: Signals & Outbound, phase 0)
 
@@ -93,12 +105,23 @@ node worker/signal_worker.mjs
   overwritten. FL and VA have no phone; FL has no email.
 - The signals feed on the Business Protection screen has checkboxes and **Dismiss selected**, so
   many signals can be dismissed at once.
-- **SBA 7(a) and 504 loans** is a national source. It reads the current quarterly FOIA CSV files
-  from `data.sba.gov`, streams rows, and keeps new loan approvals in the chosen cities or ZIP
-  codes. Default window is 120 days. You can set a minimum or maximum loan amount. Scores are
-  80 for loan protection and 60 for buy-sell. The file has no phone or email.
-- Email replies stop active signal sequences. Send `POST /api/email/events` with the email token
-  and `{ "email": "buyer@example.com", "type": "reply", "detail": "..." }`. A reply cancels
+- **SBA 7(a) and 504 loans** (`sba_7a_504_loans`) is a national source. It reads the current
+  quarterly FOIA CSV files from `data.sba.gov`, streams rows, and keeps new loan approvals in
+  the chosen cities or ZIP codes. Default window is 120 days. You can set a minimum or maximum
+  loan amount. Scores are 80 for loan protection and 60 for buy-sell. The file has no phone or
+  email.
+- **Public job boards** (`public_job_boards`) reads free public JSON from Greenhouse, Ashby and
+  Lever. Add boards with a token or full URL in the source settings, for example
+  `greenhouse:stripe`, `ashby:openai|OpenAI` or `lever:company`. Only official ATS hosts are
+  allowed. It keeps new executive job posts in the last 30 days and scores key person 75,
+  buy-sell 35. City and ZIP filters are optional.
+- **GDELT business news** (`gdelt_business_news`) reads the free public GDELT DOC 2.0 API. Add
+  at least one city. It keeps headlines in the last 14 days about new executives, acquisitions,
+  funding and expansion. No key is needed. Respect the one-request-every-5-seconds limit; the
+  worker makes one request per run and reports HTTP 429 as a clear error.
+- Email replies stop active signal sequences. Use `IMAP_ACCOUNTS` on the email worker for
+  automatic detection, or send `POST /api/email/events` with the email token and
+  `{ "email": "buyer@example.com", "type": "reply", "detail": "..." }`. A reply cancels
   queued email and stops the sequence, but it does not add the address to the suppression list.
 
 ### Weekly run with GitHub Actions (free)

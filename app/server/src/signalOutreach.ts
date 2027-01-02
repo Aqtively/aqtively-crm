@@ -83,7 +83,11 @@ function fillTokens(text: string, outreach: OutreachRow): string {
     ? 'The business has a long license history in the state public record'
     : outreach.signal_type === 'sba_loan'
       ? 'The business has a new SBA loan in the public record'
-      : 'The license is new in the state public record';
+      : outreach.signal_type === 'job_post'
+        ? 'The business has a new executive job post in the public record'
+        : outreach.signal_type === 'news_event'
+          ? 'The business has a recent business news event in the public record'
+          : 'The license is new in the state public record';
   return text
     .replace(/\{\s*business_name\s*\}/gi, outreach.business_name)
     .replace(/\{\s*person_name\s*\}/gi, outreach.recipient_name ?? outreach.business_name)

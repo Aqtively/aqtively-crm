@@ -10,16 +10,21 @@
  *   CRM_EMAIL_WORKER_TOKEN   same value as EMAIL_WORKER_TOKEN on the CRM
  *   EMAIL_ACCOUNTS           JSON object: { "you@domain.com": { "smtp_host": "...", "smtp_port": 587, "smtp_secure": false, "smtp_user": "...", "smtp_pass": "..." } }
  *   EMAIL_POLL_MS            optional, default 15000
+ *   IMAP_ACCOUNTS            optional JSON object for automatic reply detection (see imapReplies.mjs)
+ *   IMAP_POLL_MS             optional, default 600000 (10 minutes)
  *
- * Free example: Microsoft 365 / Google Workspace / any SMTP account you own.
+ * Free example: Google Workspace / any SMTP account you own.
  */
 
 import nodemailer from 'nodemailer';
+import { parseImapAccounts, pollImapAccount } from './imapReplies.mjs';
 
 const CRM_URL = (process.env.CRM_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '');
 const TOKEN = (process.env.CRM_EMAIL_WORKER_TOKEN || process.env.EMAIL_WORKER_TOKEN || '').trim();
 const POLL_MS = Math.max(3000, Number(process.env.EMAIL_POLL_MS || 15000));
+const IMAP_POLL_MS = Math.max(30000, Number(process.env.IMAP_POLL_MS || 600000));
 const WORKER_ID = process.env.EMAIL_WORKER_ID || `email-worker-${process.pid}`;
+const imapAccounts = parseImapAccounts(process.env.IMAP_ACCOUNTS || '');
 
 function loadAccounts() {
   try {
@@ -109,8 +114,37 @@ async function tick() {
   return true;
 }
 
+let imapBusy = false;
+async function pollRepliesOnce() {
+  if (imapBusy || imapAccounts.length === 0) return;
+  imapBusy = true;
+  try {
+    for (const account of imapAccounts) {
+      try {
+        const result = await pollImapAccount(account, { crmUrl: CRM_URL, token: TOKEN, log: console });
+        if (result.replies > 0) {
+          console.log(`Reply check ${account.email}: ${result.replies} reply(s) stopped in the CRM.`);
+        }
+      } catch (err) {
+        console.error(`Reply check failed for ${account.email}:`, err.message);
+      }
+    }
+  } finally {
+    imapBusy = false;
+  }
+}
+
 async function loop() {
   console.log(`Email worker ${WORKER_ID} started for ${CRM_URL} (${Object.keys(accounts).length} mailbox account(s)).`);
+  if (imapAccounts.length > 0) {
+    console.log(`Reply detection started for ${imapAccounts.length} mailbox(es) every ${Math.round(IMAP_POLL_MS / 1000)}s.`);
+    void pollRepliesOnce();
+    setInterval(() => {
+      void pollRepliesOnce();
+    }, IMAP_POLL_MS);
+  } else if ((process.env.IMAP_ACCOUNTS || '').trim()) {
+    console.error('IMAP_ACCOUNTS is set but has no valid mailbox entries.');
+  }
   for (;;) {
     try {
       const worked = await tick();
